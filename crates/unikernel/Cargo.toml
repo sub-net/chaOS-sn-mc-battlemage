@@ -1,0 +1,13 @@
+[package]
+name = "chaos-sn-mc-battlemage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS inference/compute module for Intel Arc Pro B70 / Battlemage (BMG-G31 / Xe2-HPG)"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[dependencies]
+chaos.workspace = true

@@ -1,0 +1,6 @@
+[package]
+name = "inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std Xe2-HPG (BMG-G31) inference and compute kernel dispatch scaffold"

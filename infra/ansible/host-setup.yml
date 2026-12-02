@@ -1,0 +1,127 @@
+---
+# Sanitized example Ansible playbook for a Proxmox VE host running chaOS-sn-mc-battlemage
+# on Intel Arc Pro B70 (BMG-G31, 8086:e223 + audio 8086:e2f7).
+# Zero tasks touch the unikernel VM. Keep real inventories and host variables in a private repo.
+- name: Prepare Proxmox host for chaOS-sn-mc-battlemage VFIO, 32 GiB ReBAR, and ivshmem IPC
+  hosts: proxmox_gpu_hosts
+  become: true
+
+  vars:
+    # Intel Arc Pro B70 32 GB (BMG-G31) = 8086:e223, audio function = 8086:e2f7
+    vfio_pci_ids: "8086:e223,8086:e2f7"
+    # Example PCIe slot for ReBAR BAR2 resize (15 -> 32 GiB; override in private host_vars)
+    b70_pci_slot: "0000:01:00.0"
+    b70_rebar_size_code: "15"
+    ivshmem_path: "/dev/shm/chaos-battlemage-ipc"
+    ivshmem_size_mib: 16
+
+  tasks:
+    - name: Bind Intel Arc Pro B70 PCI IDs to vfio-pci early at boot
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/chaos-battlemage-vfio.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          options vfio-pci ids={{ vfio_pci_ids }}
+          softdep xe pre: vfio-pci
+          softdep i915 pre: vfio-pci
+          softdep snd_hda_intel pre: vfio-pci
+      notify: Update initramfs
+
+    - name: Ensure VFIO kernel modules load in initramfs
+      ansible.builtin.lineinfile:
+        path: /etc/initramfs-tools/modules
+        line: "{{ item }}"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - vfio
+        - vfio_iommu_type1
+        - vfio_pci
+      notify: Update initramfs
+
+    - name: Install boot-time systemd unit to resize Arc Pro B70 BAR2 (LMEMBAR) to 32 GiB
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/chaos-b70-rebar.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Resize Intel Arc Pro B70 BAR2 (LMEMBAR) to 32 GiB before PVE guests start
+          After=local-fs.target
+          Before=pve-guests.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c 'echo {{ b70_rebar_size_code }} > /sys/bus/pci/devices/{{ b70_pci_slot }}/resource2_resize'
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Reload systemd daemon
+
+    - name: Create tmpfiles rule for ivshmem-plain shared-memory backing file
+      ansible.builtin.copy:
+        dest: /etc/tmpfiles.d/chaos-battlemage-ipc.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          f {{ ivshmem_path }} 0660 root kvm -
+      notify: Apply tmpfiles
+
+    - name: Install boot-time systemd unit to pre-size ivshmem-plain backing file
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/chaos-battlemage-ipc.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Pre-size chaOS-sn-mc-battlemage ivshmem-plain backing file
+          After=systemd-tmpfiles-setup.service
+          Before=pve-guests.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/bin/truncate -s {{ ivshmem_size_mib }}M {{ ivshmem_path }}
+          ExecStart=/usr/bin/chown root:kvm {{ ivshmem_path }}
+          ExecStart=/usr/bin/chmod 0660 {{ ivshmem_path }}
+
+          [Install]
+          WantedBy=multi-user.target
+      notify:
+        - Reload systemd daemon
+        - Restart ivshmem sizing
+
+    - name: Enable ivshmem sizing unit
+      ansible.builtin.systemd_service:
+        name: chaos-battlemage-ipc.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Update initramfs
+      ansible.builtin.command:
+        cmd: update-initramfs -u -k all
+      changed_when: true
+
+    - name: Apply tmpfiles
+      ansible.builtin.command:
+        cmd: systemd-tmpfiles --create /etc/tmpfiles.d/chaos-battlemage-ipc.conf
+      changed_when: true
+
+    - name: Reload systemd daemon
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Restart ivshmem sizing
+      ansible.builtin.systemd_service:
+        name: chaos-battlemage-ipc.service
+        state: restarted
