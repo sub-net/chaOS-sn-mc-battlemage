@@ -15,18 +15,36 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln};
 
+#[cfg(feature = "uefi")]
 const FW_GUC_BIN: &str = "\\EFI\\INTEL\\bmg_guc_70.bin";
 
 struct BattlemageModule;
 
+fn load_guc_firmware(ctx: &BootContext) -> Option<&'static [u8]> {
+    #[cfg(feature = "uefi")]
+    if let Some(raw) = ctx.staged_file(FW_GUC_BIN) {
+        return Some(raw);
+    }
+    #[cfg(feature = "pvh")]
+    if let Some(raw) = ctx.initrd {
+        return Some(raw);
+    }
+    let _ = ctx;
+    None
+}
+
 impl Module for BattlemageModule {
     const NAME: &'static str = "chaOS-sn-mc-battlemage";
     const VERSION: &'static str = "0.1.0-m2";
+    #[cfg(feature = "uefi")]
     const STAGED_FILES: &'static [&'static str] = &[FW_GUC_BIN];
 
     fn run(ctx: &mut BootContext) -> ! {
         let dma_mib = (ctx.dma.total_bytes() / (1024 * 1024)) as u32;
-        if ctx.staged_file_count() == 0 {
+        if load_guc_firmware(ctx).is_none() {
+            #[cfg(feature = "pvh")]
+            kprintln!("[fw]   no Intel GuC firmware passed via -initrd (bmg_guc_70.bin)");
+            #[cfg(all(feature = "uefi", not(feature = "pvh")))]
             kprintln!("[fw]   no Intel GuC firmware staged on ESP (\\EFI\\INTEL\\bmg_guc_70.bin)");
         }
 
@@ -133,8 +151,8 @@ impl Module for BattlemageModule {
 }
 
 fn try_boot_guc(ctx: &mut BootContext, bar0: &MmioRegion, vram_bytes: u64) -> GspState {
-    let Some(guc_raw) = ctx.staged_file(FW_GUC_BIN) else {
-        kprintln!("[guc]  skipping GuC DMA boot (stage \\EFI\\INTEL\\bmg_guc_70.bin on ESP)");
+    let Some(guc_raw) = load_guc_firmware(ctx) else {
+        kprintln!("[guc]  skipping GuC DMA boot (provide bmg_guc_70.bin via ESP or -initrd)");
         return GspState::Skipped;
     };
 
