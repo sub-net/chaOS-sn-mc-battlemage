@@ -165,7 +165,7 @@ fn try_boot_guc(ctx: &mut BootContext, bar0: &MmioRegion, vram_bytes: u64) -> Gs
     };
 
     let mut sink = ctx.log_writer();
-    match guc::boot_guc(bar0, &mut ctx.dma, &fw, vram_bytes, &mut sink, 50_000_000) {
+    match guc::boot_guc(bar0, &mut ctx.dma, &fw, vram_bytes, &mut sink, 200_000) {
         Ok(_) => GspState::Ready,
         Err(err) => {
             kprintln!("[guc]  boot failed: {:?}", err);
