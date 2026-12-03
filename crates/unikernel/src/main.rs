@@ -110,7 +110,7 @@ impl Module for BattlemageModule {
 
                     gpu_vram_bytes = gpu::infer_vram_bytes(g.pci.device_id, g.bar2);
                     if g.gmd.is_xe2_hpg() {
-                        uc_state = try_boot_guc(ctx, &bar0, gpu_vram_bytes);
+                        uc_state = try_boot_guc(ctx, &bar0, g.pci.device_id, gpu_vram_bytes);
                     }
                     Some(g)
                 }
@@ -150,7 +150,12 @@ impl Module for BattlemageModule {
     }
 }
 
-fn try_boot_guc(ctx: &mut BootContext, bar0: &MmioRegion, vram_bytes: u64) -> GspState {
+fn try_boot_guc(
+    ctx: &mut BootContext,
+    bar0: &MmioRegion,
+    device_id: u16,
+    vram_bytes: u64,
+) -> GspState {
     let Some(guc_raw) = load_guc_firmware(ctx) else {
         kprintln!("[guc]  skipping GuC DMA boot (provide bmg_guc_70.bin via ESP or -initrd)");
         return GspState::Skipped;
@@ -165,7 +170,7 @@ fn try_boot_guc(ctx: &mut BootContext, bar0: &MmioRegion, vram_bytes: u64) -> Gs
     };
 
     let mut sink = ctx.log_writer();
-    match guc::boot_guc(bar0, &mut ctx.dma, &fw, vram_bytes, &mut sink, 200_000) {
+    match guc::boot_guc(bar0, &mut ctx.dma, &fw, device_id, vram_bytes, &mut sink, 200_000) {
         Ok(_) => GspState::Ready,
         Err(err) => {
             kprintln!("[guc]  boot failed: {:?}", err);

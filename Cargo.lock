@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 dependencies = [
  "chaos-crc32",
  "chaos-dma",
@@ -18,17 +18,17 @@ dependencies = [
 [[package]]
 name = "chaos-crc32"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 
 [[package]]
 name = "chaos-drv-bmg"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 dependencies = [
  "chaos-dma",
  "chaos-pci",
@@ -37,12 +37,12 @@ dependencies = [
 [[package]]
 name = "chaos-ipc"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#9b2423e5db0ce8938f859dc9e04cc05bf535fbb8"
+source = "git+https://github.com/sub-net/chaOS#a964b12b79e6df55fbf55abcb4e54e6197425338"
 
 [[package]]
 name = "chaos-sn-mc-battlemage"
