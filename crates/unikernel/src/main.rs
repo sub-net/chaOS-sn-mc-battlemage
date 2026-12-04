@@ -287,8 +287,12 @@ fn b70_service_loop(
             }
             let mut reply_count = 0usize;
             let mut handled_any = false;
+            let my_mac = fabric.mac();
             let _ = fabric.poll_recv(|frame| {
                 if frame.cluster_id != B70_CLUSTER_ID || reply_count >= 4 {
+                    return;
+                }
+                if frame.dst_mac != my_mac && frame.dst_mac != chaos::l2::BROADCAST_MAC {
                     return;
                 }
                 handled_any = true;
