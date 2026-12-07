@@ -40,10 +40,12 @@ __kernel void xmx_gemm(
     int tile_n = (int)(get_group_id(0) * 32u);
     int tile_m = (int)(get_group_id(1) * 32u);
 
-    int a_w = K * 2 - 1;
-    int a_h = M - 1;
-    int b_w = N * 2 - 1;
-    int b_h = K - 1;
+    // Note: IGC's `intel_sub_group_2d_block_read_*` builtins subtract 1 internally
+    // when encoding hardware `load_block2d` surface width/height/pitch descriptors.
+    int a_w = K * 2;
+    int a_h = M;
+    int b_w = N * 2;
+    int b_h = K;
 
     float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f);
     float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f);
