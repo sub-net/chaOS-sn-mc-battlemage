@@ -11,12 +11,19 @@
 mod b70_proto;
 
 use b70_proto::{
-    B70_CLUSTER_ID, B70Telemetry, MSG_AI_FLOW_REQ, MSG_AI_FLOW_RESP, MSG_B70_PING_REQ,
-    MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, VRAM_SELFTEST_OFF,
+    B70_CLUSTER_ID, B70Telemetry, HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_VECADD_OK, HW_FLAG_CTB_OK,
+    HW_FLAG_GPU_STORE_OK, MSG_AI_FLOW_REQ, MSG_AI_FLOW_RESP, MSG_B70_PING_REQ, MSG_B70_PING_RESP,
+    MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, VRAM_SELFTEST_OFF,
 };
+use chaos::bmg::ccs;
+use chaos::bmg::ctb::GucCtb;
 use chaos::bmg::firmware::UcCssView;
+use chaos::bmg::ggtt::GgttAllocator;
 use chaos::bmg::gpu::{self, ProbedGpu};
 use chaos::bmg::guc;
+use chaos::bmg::lrc::{EngineKind, Xe2Lrc};
+use chaos::bmg::ppgtt::{Ppgtt, VRAM_PPGTT_BASE};
+use chaos::bmg::submit;
 use chaos::ipc::{GspState, GuestState, Message, MsgType, ShmLayout};
 use chaos::l2::L2Fabric;
 use chaos::pci::MmioRegion;
@@ -25,6 +32,8 @@ use chaos::{BootContext, Module, kprintln};
 
 #[cfg(feature = "uefi")]
 const FW_GUC_BIN: &str = "\\EFI\\INTEL\\bmg_guc_70.bin";
+#[cfg(feature = "uefi")]
+const KERNEL_VECADD_BIN: &str = "\\EFI\\INTEL\\vecadd.bin";
 
 struct BattlemageModule;
 
@@ -41,11 +50,20 @@ fn load_guc_firmware(ctx: &BootContext) -> Option<&'static [u8]> {
     None
 }
 
+fn load_vecadd_kernel(ctx: &BootContext) -> Option<&'static [u8]> {
+    #[cfg(feature = "uefi")]
+    if let Some(raw) = ctx.staged_file(KERNEL_VECADD_BIN) {
+        return Some(raw);
+    }
+    let _ = ctx;
+    None
+}
+
 impl Module for BattlemageModule {
     const NAME: &'static str = "chaOS-sn-mc-battlemage";
-    const VERSION: &'static str = "0.2.0-m3-l2";
+    const VERSION: &'static str = "0.3.0-m4-exec";
     #[cfg(feature = "uefi")]
-    const STAGED_FILES: &'static [&'static str] = &[FW_GUC_BIN];
+    const STAGED_FILES: &'static [&'static str] = &[FW_GUC_BIN, KERNEL_VECADD_BIN];
 
     fn run(ctx: &mut BootContext) -> ! {
         let dma_mib = (ctx.dma.total_bytes() / (1024 * 1024)) as u32;
@@ -70,6 +88,7 @@ impl Module for BattlemageModule {
         let mut gpu_vram_bytes = 0u64;
         let mut guc_status = 0u32;
         let mut hwconfig_bytes = 0u32;
+        let mut hw_exec_flags = 0u32;
         let mut vram_ok = false;
         let mut vram_checksum = 0u64;
 
@@ -122,14 +141,8 @@ impl Module for BattlemageModule {
                     );
 
                     gpu_vram_bytes = gpu::infer_vram_bytes(g.pci.device_id, g.bar2);
-                    if g.gmd.is_xe2_hpg() {
-                        let (st, raw_st, hwcfg) =
-                            try_boot_guc(ctx, &bar0, g.pci.device_id, gpu_vram_bytes);
-                        uc_state = st;
-                        guc_status = raw_st;
-                        hwconfig_bytes = hwcfg;
-                    }
 
+                    // Run BAR2 CPU VRAM selftest before GPU execution so we know LMEMBAR is healthy.
                     if let Some(bar2) = g.bar2 {
                         match unsafe {
                             guc::vram_selftest(bar2.addr, bar2.size, VRAM_SELFTEST_OFF, 512)
@@ -147,6 +160,21 @@ impl Module for BattlemageModule {
                                 kprintln!("[vram] BAR2 LMEMBAR selftest FAILED at qword {}", idx);
                             }
                         }
+                    }
+
+                    if g.gmd.is_xe2_hpg() {
+                        let (st, raw_st, hwcfg, exec_flags) = try_boot_and_prove_gpu(
+                            ctx,
+                            &bar0,
+                            g.bar2.map_or(0, |b| b.addr),
+                            g.bar2.map_or(0, |b| b.size),
+                            g.pci.device_id,
+                            gpu_vram_bytes,
+                        );
+                        uc_state = st;
+                        guc_status = raw_st;
+                        hwconfig_bytes = hwcfg;
+                        hw_exec_flags = exec_flags;
                     }
 
                     Some(g)
@@ -190,6 +218,7 @@ impl Module for BattlemageModule {
             vram_ok,
             guc_status,
             hwconfig_bytes,
+            hw_exec_flags,
             vram_mib: (gpu_vram_bytes / (1024 * 1024)) as u32,
             bar2_addr: probed_gpu.and_then(|g| g.bar2).map_or(0, |b| b.addr),
             bar2_size: probed_gpu.and_then(|g| g.bar2).map_or(0, |b| b.size),
@@ -225,45 +254,218 @@ impl Module for BattlemageModule {
     }
 }
 
-fn try_boot_guc(
+fn try_boot_and_prove_gpu(
     ctx: &mut BootContext,
     bar0: &MmioRegion,
+    bar2_addr: u64,
+    bar2_size: u64,
     device_id: u16,
     vram_bytes: u64,
-) -> (GspState, u32, u32) {
+) -> (GspState, u32, u32, u32) {
     let Some(guc_raw) = load_guc_firmware(ctx) else {
         kprintln!("[guc]  skipping GuC DMA boot (provide bmg_guc_70.bin via ESP or -initrd)");
-        return (GspState::Skipped, 0, 0);
+        return (GspState::Skipped, 0, 0, 0);
     };
 
     let fw = match UcCssView::parse(guc_raw) {
         Ok(v) => v,
         Err(err) => {
             kprintln!("[fw]   invalid bmg_guc_70.bin CSS header: {:?}", err);
-            return (GspState::Failed, 0, 0);
+            return (GspState::Failed, 0, 0, 0);
         }
     };
 
     let mut sink = ctx.log_writer();
-    match guc::boot_guc(bar0, &mut ctx.dma, &fw, device_id, vram_bytes, &mut sink, 200_000) {
-        Ok(sess) => {
-            let hwcfg = match guc::query_hwconfig_size(bar0, 200_000) {
-                Ok(bytes) => {
-                    kprintln!("[guc]  H2G GET_HWCONFIG OK: size={} bytes", bytes);
-                    bytes
-                }
-                Err(err) => {
-                    kprintln!("[guc]  H2G GET_HWCONFIG failed: {:?}", err);
-                    0
-                }
-            };
-            (GspState::Ready, sess.status.raw_status, hwcfg)
-        }
+    let sess = match guc::boot_guc(bar0, &mut ctx.dma, &fw, device_id, vram_bytes, &mut sink, 200_000) {
+        Ok(s) => s,
         Err(err) => {
             kprintln!("[guc]  boot failed: {:?}", err);
-            (GspState::Failed, guc::read_diagnostics(bar0).raw_status, 0)
+            return (GspState::Failed, guc::read_diagnostics(bar0).raw_status, 0, 0);
+        }
+    };
+
+    let topo = sess.topology;
+    let mut flags: u32 = (((topo.ccs_mask & 0xF) as u32) << 8)
+        | (((topo.bcs_mask & 0xF) as u32) << 12);
+
+    let mut ggtt = match GgttAllocator::new(bar0.len()) {
+        Ok(g) => g,
+        Err(err) => {
+            kprintln!("[bmg]  GGTT allocator init failed: {:?}", err);
+            return (GspState::Ready, sess.status.raw_status, 0, flags);
+        }
+    };
+
+    // Gate M4A.1: Full GET_HWCONFIG KLV blob fetch + parse.
+    let hwcfg_bytes = match guc::fetch_hwconfig(bar0, &mut ctx.dma, &mut ggtt, 200_000) {
+        Ok(hc) => {
+            flags |= ((hc.entry_count & 0xFFFF) as u32) << 16;
+            kprintln!(
+                "[guc]  H2G GET_HWCONFIG OK: size={}B entries={} slices={} dss={} eu/dss={} rcs={} ccs={} bcs={} l3={}KB",
+                hc.raw_bytes,
+                hc.entry_count,
+                hc.max_slices,
+                hc.max_subslices,
+                hc.max_eu_per_dss,
+                hc.max_rcs,
+                hc.max_ccs,
+                hc.max_bcs,
+                hc.l3_cache_kb
+            );
+            hc.raw_bytes
+        }
+        Err(err) => {
+            kprintln!("[guc]  H2G GET_HWCONFIG failed: {:?}", err);
+            0
+        }
+    };
+
+    // Gate M4A.2: Register coherent H2G/G2H CTB channel and verify live CTB round-trip.
+    let mut ctb = match GucCtb::init(bar0, &mut ctx.dma, &mut ggtt, 200_000) {
+        Ok(c) => c,
+        Err(err) => {
+            kprintln!("[bmg]  ctb=FAIL init {:?}", err);
+            return (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags);
+        }
+    };
+    match ctb.selftest_roundtrip(bar0, 500_000) {
+        Ok(resp) => {
+            flags |= HW_FLAG_CTB_OK;
+            kprintln!(
+                "[bmg]  ctb=OK self_cfg={} ggtt={:#010x} resp_hdr={:#010x}",
+                ctb.registered_via_self_cfg,
+                ctb.ggtt_base(),
+                resp.dwords[0]
+            );
+        }
+        Err(err) => {
+            let (hh, ht, hs, gh, gt, gs) = ctb.snapshot_descs();
+            kprintln!(
+                "[bmg]  ctb=FAIL roundtrip {:?} h2g=({}/{}/{:#x}) g2h=({}/{}/{:#x})",
+                err, hh, ht, hs, gh, gt, gs
+            );
+            return (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags);
         }
     }
+
+    // Gate M4B: Build 5-level VRAM-backed Xe2 PPGTT + Xe2 LRCs for BCS0 and active CCS.
+    let mut ppgtt = match unsafe { Ppgtt::new_in_vram(bar2_addr, bar2_size, VRAM_PPGTT_BASE) } {
+        Ok(p) => p,
+        Err(err) => {
+            kprintln!("[bmg]  ppgtt=FAIL {:?}", err);
+            return (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags);
+        }
+    };
+    let pdp4 = ppgtt.pdp4_descriptor();
+    let mut bcs_lrc = match Xe2Lrc::create(
+        bar0,
+        &mut ctx.dma,
+        &mut ggtt,
+        EngineKind::Bcs0,
+        0,
+        pdp4,
+        1,
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            kprintln!("[bmg]  bcs0_lrc=FAIL {:?}", err);
+            return (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags);
+        }
+    };
+    let mut ccs_lrc = if let Some(ccs_inst) = topo.first_ccs_instance() {
+        match Xe2Lrc::create(
+            bar0,
+            &mut ctx.dma,
+            &mut ggtt,
+            EngineKind::Ccs(ccs_inst),
+            1,
+            pdp4,
+            1,
+        ) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                kprintln!("[bmg]  ccs_lrc=FAIL {:?}", err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = guc::enable_hw_engines(
+        bar0,
+        &topo,
+        bcs_lrc.hwsp_ggtt(),
+        ccs_lrc.as_ref().map(|l| l.hwsp_ggtt()),
+    ) {
+        kprintln!("[bmg]  enable_hw_engines=FAIL {:?}", err);
+        return (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags);
+    }
+
+    // Execute real Xe2 GPU command submission on BCS0 (`MI_STORE_DATA_IMM` + `XY_FAST_COPY_BLT`).
+    match unsafe {
+        submit::selftest_bcs_gpu_exec(
+            bar0,
+            bar2_addr,
+            bar2_size,
+            &mut ctx.dma,
+            &mut ctb,
+            &mut ppgtt,
+            &mut bcs_lrc,
+            &mut sink,
+            2_000_000,
+        )
+    } {
+        Ok(rep) => {
+            if rep.gpu_store_ok {
+                flags |= HW_FLAG_GPU_STORE_OK;
+            }
+            if rep.blt_copy_ok {
+                flags |= HW_FLAG_BLT_COPY_OK;
+            }
+        }
+        Err(err) => {
+            kprintln!("[bmg]  gpu_exec=FAIL {:?}", err);
+        }
+    }
+
+    // Gate M4C: Execute real Xe2-HPG compute shader (`vecadd.bin`) on CCS0 if staged on ESP!
+    if let (Some(ccs_lrc), Some(vecadd_bin)) = (ccs_lrc.as_mut(), load_vecadd_kernel(ctx)) {
+        match ccs::selftest_ccs_vecadd(
+            bar0,
+            &mut ctx.dma,
+            &mut ctb,
+            &mut ppgtt,
+            ccs_lrc,
+            vecadd_bin,
+            &mut sink,
+            2_000_000,
+        ) {
+            Ok(_rep) => {
+                flags |= HW_FLAG_CCS_VECADD_OK;
+            }
+            Err(err) => {
+                kprintln!("[bmg]  ccs_vecadd=FAIL {:?}", err);
+            }
+        }
+    } else {
+        kprintln!(
+            "[bmg]  ccs_vecadd=SKIP (ccs_lrc={} vecadd_staged={})",
+            ccs_lrc.is_some(),
+            load_vecadd_kernel(ctx).is_some()
+        );
+    }
+
+    kprintln!(
+        "[bmg]  M4 summary flags={:#010x} (ctb={} store={} blt={} ccs_vecadd={})",
+        flags,
+        (flags & HW_FLAG_CTB_OK) != 0,
+        (flags & HW_FLAG_GPU_STORE_OK) != 0,
+        (flags & HW_FLAG_BLT_COPY_OK) != 0,
+        (flags & HW_FLAG_CCS_VECADD_OK) != 0
+    );
+
+    (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags)
 }
 
 fn b70_service_loop(
@@ -348,7 +550,9 @@ fn b70_service_loop(
             if handled_any {
                 did_work = true;
             }
-            for (slot, &(dst_mac, msg_type, len)) in pending_replies.iter().take(reply_count).enumerate() {
+            for (slot, &(dst_mac, msg_type, len)) in
+                pending_replies.iter().take(reply_count).enumerate()
+            {
                 let _ = fabric.send(dst_mac, B70_CLUSTER_ID, msg_type, &reply_bufs[slot][..len]);
             }
         }
@@ -370,7 +574,7 @@ fn b70_service_loop(
                         let reply = Message::new(
                             MsgType::InfoResponse,
                             msg.seq,
-                            b"chaOS-sn-mc-battlemage-v0.2-l2",
+                            b"chaOS-sn-mc-battlemage-v0.3-m4",
                         );
                         while shm.g2h.try_push(reply).is_err() {
                             core::hint::spin_loop();

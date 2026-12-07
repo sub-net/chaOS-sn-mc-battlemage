@@ -15,8 +15,14 @@ pub const REALM_DEV: u32 = 1;
 pub const REALM_PROD: u32 = 2;
 
 /// Fixed Proxmox NIC MACs on `vmbr3120` for strict dev/prod isolation on the shared L2 VLAN.
-pub const MAC_B70_DEV: [u8; 6] = [0xBC, 0x24, 0x11, 0x56, 0x0C, 0x3B];
-pub const MAC_B70_PROD: [u8; 6] = [0xBC, 0x24, 0x11, 0xFF, 0x1C, 0x74];
+pub const MAC_B70_DEV: [u8; 6] = [0xBC, 0x24, 0x11, 0x91, 0x45, 0x79];
+pub const MAC_B70_PROD: [u8; 6] = [0xBC, 0x24, 0x11, 0x2D, 0x36, 0xA4];
+
+/// `B70Telemetry.hw_exec_flags` bit flags reported in `MSG_B70_PING_RESP` bytes `28..32`.
+pub const HW_FLAG_CTB_OK: u32 = 1 << 0;
+pub const HW_FLAG_GPU_STORE_OK: u32 = 1 << 1;
+pub const HW_FLAG_BLT_COPY_OK: u32 = 1 << 2;
+pub const HW_FLAG_CCS_VECADD_OK: u32 = 1 << 3;
 
 pub const MAX_ECO_TILES: usize = 64;
 pub const MAX_AI_AGENTS: usize = 64;
@@ -61,6 +67,7 @@ pub struct B70Telemetry {
     pub vram_ok: bool,
     pub guc_status: u32,
     pub hwconfig_bytes: u32,
+    pub hw_exec_flags: u32,
     pub vram_mib: u32,
     pub bar2_addr: u64,
     pub bar2_size: u64,
@@ -194,7 +201,7 @@ pub fn encode_ping_resp(
     write_u32(dst, 16, tel.guc_status);
     write_u32(dst, 20, tel.hwconfig_bytes);
     write_u32(dst, 24, tel.vram_mib);
-    write_u32(dst, 28, 0);
+    write_u32(dst, 28, tel.hw_exec_flags);
     write_u64(dst, 32, tel.jobs_served);
     write_u32(dst, 40, tel.eco_tiles_in_vram);
     write_u32(dst, 44, tel.last_job_us);
