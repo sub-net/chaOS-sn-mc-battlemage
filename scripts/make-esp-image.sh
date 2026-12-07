@@ -70,13 +70,15 @@ if [[ -n "$FW_DIR" ]]; then
         echo "error: missing $FW_DIR/bmg_guc_70.bin" >&2
         exit 1
     fi
-    echo "[3/3] Staging local Intel GuC firmware into /EFI/INTEL/..."
+    echo "[3/3] Staging local Intel GuC firmware and optional Xe2 ZEBin kernels into /EFI/INTEL/..."
     mmd -i "$TMP_FAT" ::/EFI/INTEL
     mcopy -i "$TMP_FAT" "$FW_DIR/bmg_guc_70.bin" "::/EFI/INTEL/bmg_guc_70.bin"
-    if [[ -f "$FW_DIR/vecadd.bin" ]]; then
-        echo "      Staging compiled Xe2 vecadd ZEBin into /EFI/INTEL/vecadd.bin..."
-        mcopy -i "$TMP_FAT" "$FW_DIR/vecadd.bin" "::/EFI/INTEL/vecadd.bin"
-    fi
+    for kbin in vecadd.bin eco_step.bin ai_flow.bin xmx_gemm.bin; do
+        if [[ -f "$FW_DIR/$kbin" ]]; then
+            echo "      Staging compiled Xe2 ZEBin into /EFI/INTEL/$kbin..."
+            mcopy -i "$TMP_FAT" "$FW_DIR/$kbin" "::/EFI/INTEL/$kbin"
+        fi
+    done
 else
     echo "[3/3] No --fw-dir passed; built Milestone 1/2 bootloader ESP without firmware blobs."
 fi

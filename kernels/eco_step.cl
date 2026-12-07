@@ -1,0 +1,148 @@
+/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Spatial Ecology Step compute kernel.
+ *
+ * Exact Q16.16 Filippov-refuge Lotka-Volterra + 4-neighbor spatial dispersal kernel
+ * matching `handle_eco_step` in `crates/unikernel/src/b70_proto.rs` bit-for-bit.
+ *
+ * Input layout (`in_tiles`, 7 u32s = 28 bytes per tile, matches `EcoTileWork`):
+ *   [0] = (tx: i16) | ((tz: i16) << 16)
+ *   [1] = forage (Q16.16 u32)
+ *   [2] = prey   (Q16.16 u32)
+ *   [3] = pred   (Q16.16 u32)
+ *   [4] = h_forage
+ *   [5] = h_prey
+ *   [6] = h_pred
+ *
+ * Output layout (`out_tiles`, 4 u32s = 16 bytes per tile, matches `ECO_TILE_OUT_BYTES`):
+ *   [0] = (tx: i16) | ((tz: i16) << 16)
+ *   [1] = next_forage (Q16.16 u32)
+ *   [2] = next_prey   (Q16.16 u32)
+ *   [3] = next_pred   (Q16.16 u32)
+ *
+ * Compile for Intel Arc Pro B70 (`bmg`) with Intel `ocloc` (never commit `.bin`/`.spv`):
+ *   ocloc compile -file kernels/eco_step.cl -device bmg \
+ *     -options "-cl-std=CL2.0 -cl-intel-greater-than-4GB-buffer-required" \
+ *     -output /tmp/eco_step -output_no_suffix
+ * Stage onto UEFI ESP at `\EFI\INTEL\eco_step.bin`.
+ */
+
+#define Q16_ONE       65536L
+#define REFUGE_Q16    16384L
+#define ETA_Q16       58982L
+#define DISP_RATE_Q16 5243L
+
+static inline long qmul(long a, long b) {
+    return (a * b) >> 16;
+}
+
+static inline uint clamp_q16_u32(long v) {
+    if (v <= 0L) return 0u;
+    if (v >= Q16_ONE) return (uint)Q16_ONE;
+    return (uint)v;
+}
+
+static inline long clamp_i64(long v, long lo, long hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+__attribute__((intel_reqd_sub_group_size(32)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__kernel void eco_step(
+    __global const uint *in_tiles,
+    __global uint *out_tiles,
+    uint count
+) {
+    __local long next_f[64];
+    __local long next_p[64];
+    __local long next_r[64];
+    __local int  tile_tx[64];
+    __local int  tile_tz[64];
+    __local uint tile_xy[64];
+
+    uint lid = get_sub_group_local_id();
+    uint n = count > 64u ? 64u : count;
+
+    // Pass 1: Local Q16.16 logistic regrowth + Lotka-Volterra predation + Filippov refuge harvest.
+    for (uint i = lid; i < n; i += 32u) {
+        uint base = i * 7u;
+        uint xy = in_tiles[base + 0u];
+        tile_xy[i] = xy;
+        tile_tx[i] = (int)(short)(xy & 0xFFFFu);
+        tile_tz[i] = (int)(short)(xy >> 16);
+
+        long f     = (long)in_tiles[base + 1u];
+        long p     = (long)in_tiles[base + 2u];
+        long r     = (long)in_tiles[base + 3u];
+        long hf_in = (long)in_tiles[base + 4u];
+        long hp_in = (long)in_tiles[base + 5u];
+        long hr_in = (long)in_tiles[base + 6u];
+
+        long df_grow = qmul(3932L, qmul(f, Q16_ONE - f));
+        long graze   = qmul(2621L, qmul(f, p));
+        long p_cap   = f - (p / 2L);
+        if (p_cap < 0L) p_cap = 0L;
+        long dp_grow = qmul(2621L, qmul(p, p_cap));
+        long hunt    = qmul(3277L, qmul(p, r));
+        long dr_grow = qmul(1966L, qmul(r, p)) - qmul(1311L, r);
+
+        long hf_lim = f - REFUGE_Q16; if (hf_lim < 0L) hf_lim = 0L;
+        long hp_lim = p - REFUGE_Q16; if (hp_lim < 0L) hp_lim = 0L;
+        long hr_lim = r - REFUGE_Q16; if (hr_lim < 0L) hr_lim = 0L;
+
+        long hf = hf_in < hf_lim ? hf_in : hf_lim;
+        long hp = hp_in < hp_lim ? hp_in : hp_lim;
+        long hr = hr_in < hr_lim ? hr_in : hr_lim;
+
+        next_f[i] = clamp_i64(f + df_grow - graze - hf, REFUGE_Q16 / 2L, Q16_ONE);
+        next_p[i] = clamp_i64(p + dp_grow - hunt - hp,  REFUGE_Q16 / 2L, Q16_ONE);
+        next_r[i] = clamp_i64(r + dr_grow - hr,         REFUGE_Q16 / 4L, Q16_ONE);
+    }
+
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Pass 2: 4-neighbor spatial dispersal with survival factor eta = 0.90.
+    for (uint i = lid; i < n; i += 32u) {
+        int txi = tile_tx[i];
+        int tzi = tile_tz[i];
+        long nfi = next_f[i];
+        long npi = next_p[i];
+        long nri = next_r[i];
+
+        long df_in = 0L;
+        long dp_in = 0L;
+        long dr_in = 0L;
+        long neighbors = 0L;
+
+        for (uint j = 0u; j < n; j++) {
+            if (i == j) continue;
+            int dx = txi - tile_tx[j];
+            int dz = tzi - tile_tz[j];
+            if (dx < 0) dx = -dx;
+            if (dz < 0) dz = -dz;
+            if (dx + dz == 1) {
+                neighbors += 1L;
+                df_in += qmul(ETA_Q16, next_f[j]) - nfi;
+                dp_in += qmul(ETA_Q16, next_p[j]) - npi;
+                dr_in += qmul(ETA_Q16, next_r[j]) - nri;
+            }
+        }
+
+        uint out_f, out_p, out_r;
+        if (neighbors > 0L) {
+            out_f = clamp_q16_u32(nfi + qmul(DISP_RATE_Q16, df_in / neighbors));
+            out_p = clamp_q16_u32(npi + qmul(DISP_RATE_Q16, dp_in / neighbors));
+            out_r = clamp_q16_u32(nri + qmul(DISP_RATE_Q16, dr_in / neighbors));
+        } else {
+            out_f = clamp_q16_u32(nfi);
+            out_p = clamp_q16_u32(npi);
+            out_r = clamp_q16_u32(nri);
+        }
+
+        uint ob = i * 4u;
+        out_tiles[ob + 0u] = tile_xy[i];
+        out_tiles[ob + 1u] = out_f;
+        out_tiles[ob + 2u] = out_p;
+        out_tiles[ob + 3u] = out_r;
+    }
+}
