@@ -1,10 +1,7 @@
 //! Raw Layer-2 (`0x88B5`, MTU 9000) protocol & Xe2 CCS0 GPU / VRAM-backed compute kernels for the
 //! Intel Arc Pro B70 (`chaOS-sn-mc-battlemage`) Spatial Ecology & AI Coprocessor.
 
-use chaos::bmg::ccs::{
-    CcsError, CcsRuntime, DispatchMetrics, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE,
-    VRAM_CCS_ARENA_BASE,
-};
+use chaos::bmg::ccs::{CcsError, CcsRuntime, DispatchMetrics, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE};
 
 pub const B70_CLUSTER_ID: u16 = 0xB700;
 
@@ -344,12 +341,10 @@ pub fn eco_step_gpu(
         in_words[base + 6] = t.h_pred;
     }
 
-    let in_vram = VRAM_CCS_ARENA_BASE + ARENA_ECO_IN_OFF;
-    let out_vram = VRAM_CCS_ARENA_BASE + ARENA_ECO_OUT_OFF;
     let in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_ECO_IN_OFF;
     let out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_ECO_OUT_OFF;
 
-    ccs.write_vram_u32(in_vram, &in_words[..count * 7])?;
+    ccs.write_arena_u32(ARENA_ECO_IN_OFF, &in_words[..count * 7])?;
     let inline_data: [u32; 8] = [
         in_va as u32,
         (in_va >> 32) as u32,
@@ -370,7 +365,7 @@ pub fn eco_step_gpu(
         },
         now_us,
     )?;
-    ccs.read_vram_u32(out_vram, &mut out_words[..count * 4])?;
+    ccs.read_arena_u32(ARENA_ECO_OUT_OFF, &mut out_words[..count * 4])?;
     Ok(metrics)
 }
 
@@ -456,12 +451,10 @@ pub fn ai_flow_gpu(
         in_words[base + 3] = a.z_mm as u32;
     }
 
-    let in_vram = VRAM_CCS_ARENA_BASE + ARENA_AI_IN_OFF;
-    let out_vram = VRAM_CCS_ARENA_BASE + ARENA_AI_OUT_OFF;
     let in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_IN_OFF;
     let out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_OUT_OFF;
 
-    ccs.write_vram_u32(in_vram, &in_words[..count * 4])?;
+    ccs.write_arena_u32(ARENA_AI_IN_OFF, &in_words[..count * 4])?;
     // `ai_flow.cl` stages all <=64 agents into 1,024 B SLM inside a single 32-lane workgroup.
     let inline_data: [u32; 8] = [
         in_va as u32,
@@ -483,7 +476,7 @@ pub fn ai_flow_gpu(
         },
         now_us,
     )?;
-    ccs.read_vram_u32(out_vram, &mut out_words[..count * 4])?;
+    ccs.read_arena_u32(ARENA_AI_OUT_OFF, &mut out_words[..count * 4])?;
     Ok(metrics)
 }
 

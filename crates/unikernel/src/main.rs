@@ -19,8 +19,7 @@ use b70_proto::{
     SLOT_ECO_STEP, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF,
 };
 use chaos::bmg::ccs::{
-    self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig,
-    SimdWidth, VRAM_CCS_ARENA_BASE,
+    self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig, SimdWidth,
 };
 use chaos::bmg::ctb::GucCtb;
 use chaos::bmg::firmware::UcCssView;
@@ -809,12 +808,12 @@ fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
     let ai_in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_IN_OFF;
     let ai_out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_OUT_OFF;
 
-    if rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_IN_OFF, &eco_in).is_err()
-        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_OUT_OFF, &zeros).is_err()
-        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_IN_OFF, &ai_in).is_err()
-        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_OUT_OFF, &zeros).is_err()
+    if rt.write_arena_u32(ARENA_ECO_IN_OFF, &eco_in).is_err()
+        || rt.write_arena_u32(ARENA_ECO_OUT_OFF, &zeros).is_err()
+        || rt.write_arena_u32(ARENA_AI_IN_OFF, &ai_in).is_err()
+        || rt.write_arena_u32(ARENA_AI_OUT_OFF, &zeros).is_err()
     {
-        kprintln!("[bmg]  ccs_chain=FAIL vram_stage");
+        kprintln!("[bmg]  ccs_chain=FAIL arena_stage");
         return false;
     }
 
@@ -861,8 +860,8 @@ fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
 
     let mut eco_gpu = [0u32; 48 * 4];
     let mut ai_gpu = [0u32; 48 * 4];
-    let _ = rt.read_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_OUT_OFF, &mut eco_gpu);
-    let _ = rt.read_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_OUT_OFF, &mut ai_gpu);
+    let _ = rt.read_arena_u32(ARENA_ECO_OUT_OFF, &mut eco_gpu);
+    let _ = rt.read_arena_u32(ARENA_AI_OUT_OFF, &mut ai_gpu);
     if eco_gpu != eco_cpu || ai_gpu != ai_cpu {
         kprintln!("[bmg]  ccs_chain=FAIL parity mismatch");
         return false;
