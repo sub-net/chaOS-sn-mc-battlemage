@@ -967,16 +967,9 @@ const fn gemm_b_q(k: usize, n: usize) -> i32 {
     (((k * 5 + n * 11) & 7) as i32) - 4 // -4..=3
 }
 
-/// Boot Xe2 XMX DPAS FP16 GEMM benchmark (`M=N=K=2048`, 17.18 GFLOP per GEMM, 32 MiB via 2 MiB PPGTT pages).
+/// Boot Xe2 XMX DPAS FP16 GEMM benchmark (`2048^3` = 17.18 GFLOP and `4096^3` = 137.44 GFLOP,
+/// mapped via 2 MiB PPGTT huge pages).
 fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8]) -> bool {
-    const M: usize = 2048;
-    const N: usize = 2048;
-    const K: usize = 2048;
-    const A_BYTES: usize = M * K * 2; // 8 MiB
-    const B_BYTES: usize = K * N * 2; // 8 MiB
-    const C_BYTES: usize = M * N * 4; // 16 MiB
-    const TOTAL_BYTES: usize = A_BYTES + B_BYTES + C_BYTES; // 32 MiB (16 x 2 MiB huge pages)
-
     // 32 SIMD16 subgroups/WG (`local=[16, 8, 4]`, 256x256 macro-tile filling one Xe2-core at
     // 256 GRF), systolic XMX enabled, L1 WBP cached.
     let xmx_cfg = KernelConfig {
@@ -999,23 +992,55 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
     };
     let ze = rt.kernel_ze_info(SLOT_XMX_GEMM).unwrap_or_default();
 
+    // Pre-map 128 MiB (64 x 2 MiB huge pages) once to cover both 2048^3 (32 MiB) and 4096^3 (128 MiB).
+    const MAX_TOTAL_BYTES: usize = 4096 * 4096 * (2 + 2 + 4); // 128 MiB
     let pt_before = rt.pt_pages_used();
-    if let Err(err) = rt.map_vram_region(GPU_VA_XMX_GEMM_BASE, VRAM_XMX_GEMM_BASE, TOTAL_BYTES, true)
+    if let Err(err) =
+        rt.map_vram_region(GPU_VA_XMX_GEMM_BASE, VRAM_XMX_GEMM_BASE, MAX_TOTAL_BYTES, true)
     {
         kprintln!("[bmg]  ccs_xmx_gemm=FAIL ppgtt map {:?}", err);
         return false;
     }
-    let pt_after = rt.pt_pages_used();
+    let pt_delta = rt.pt_pages_used().saturating_sub(pt_before);
+
+    if !run_single_xmx_gemm_case(rt, bar0, isa_bytes, ze.grf_count, ze.spill_mem_size, pt_delta, 2048, 8) {
+        return false;
+    }
+    if !run_single_xmx_gemm_case(rt, bar0, isa_bytes, ze.grf_count, ze.spill_mem_size, pt_delta, 4096, 8) {
+        return false;
+    }
+    true
+}
+
+fn run_single_xmx_gemm_case(
+    rt: &mut CcsRuntime,
+    bar0: &MmioRegion,
+    isa_bytes: usize,
+    grf_count: u16,
+    spill_mem_size: u32,
+    pt_delta: usize,
+    dim: usize,
+    runs: usize,
+) -> bool {
+    let m_dim = dim;
+    let n_dim = dim;
+    let k_dim = dim;
+    let a_bytes = m_dim * k_dim * 2;
+    let b_bytes = k_dim * n_dim * 2;
 
     let a_vram = VRAM_XMX_GEMM_BASE;
-    let b_vram = a_vram + A_BYTES as u64;
-    let c_vram = b_vram + B_BYTES as u64;
+    let b_vram = a_vram + a_bytes as u64;
+    let c_vram = b_vram + b_bytes as u64;
 
     let a_va = GPU_VA_XMX_GEMM_BASE;
-    let b_va = a_va + A_BYTES as u64;
-    let c_va = b_va + B_BYTES as u64;
+    let b_va = a_va + a_bytes as u64;
+    let c_va = b_va + b_bytes as u64;
 
-    const SAMPLES: [(usize, usize); 32] = [
+    let last = dim - 1;
+    let mid = dim / 2;
+    let q1 = dim / 4;
+    let q3 = (dim * 3) / 4;
+    let samples: [(usize, usize); 32] = [
         (0, 0),
         (0, 1),
         (0, 15),
@@ -1033,55 +1058,66 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         (127, 127),
         (128, 128),
         (255, 256),
+        (256, 255),
         (333, 777),
-        (511, 511),
-        (512, 1024),
+        (q1 - 1, q1 - 1),
+        (q1, mid),
         (600, 123),
-        (768, 1536),
-        (1023, 1023),
-        (1024, 1024),
-        (1234, 1567),
-        (1535, 1999),
-        (1919, 1919),
-        (1920, 1920),
-        (2000, 2000),
-        (2047, 0),
-        (0, 2047),
-        (2047, 2047),
+        (768, q3),
+        (mid - 1, mid - 1),
+        (mid, mid),
+        (mid + 123, q3 + 45),
+        (q3 - 1, last - 7),
+        (last - 128, last - 128),
+        (last - 64, last - 64),
+        (last, 0),
+        (0, last),
+        (last, last),
     ];
 
-    // Populate A[M, K] and B[K, N] in BAR2 GDDR6 VRAM (32-bit packed pairs for fast PCIe writes)
-    // and clear sample coordinates of C to prove fresh GPU writes.
+    // Populate A[M, K] and B[K, N] in BAR2 GDDR6 VRAM using 64-bit quad writes (4 FP16/write).
     let bar2 = rt.bar2_addr();
     unsafe {
-        let a_ptr = (bar2 + a_vram) as usize as *mut u32;
-        for m in 0..M {
-            let row_base = m * (K / 2);
-            for k2 in 0..(K / 2) {
-                let lo = exact_quarter_f16(gemm_a_q(m, k2 * 2)) as u32;
-                let hi = exact_quarter_f16(gemm_a_q(m, k2 * 2 + 1)) as u32;
-                core::ptr::write_volatile(a_ptr.add(row_base + k2), lo | (hi << 16));
+        let a_ptr = (bar2 + a_vram) as usize as *mut u64;
+        for m in 0..m_dim {
+            let row_base = m * (k_dim / 4);
+            for k4 in 0..(k_dim / 4) {
+                let k = k4 * 4;
+                let w0 = exact_quarter_f16(gemm_a_q(m, k)) as u64;
+                let w1 = exact_quarter_f16(gemm_a_q(m, k + 1)) as u64;
+                let w2 = exact_quarter_f16(gemm_a_q(m, k + 2)) as u64;
+                let w3 = exact_quarter_f16(gemm_a_q(m, k + 3)) as u64;
+                core::ptr::write_volatile(
+                    a_ptr.add(row_base + k4),
+                    w0 | (w1 << 16) | (w2 << 32) | (w3 << 48),
+                );
             }
         }
-        let b_ptr = (bar2 + b_vram) as usize as *mut u32;
-        for k in 0..K {
-            let row_base = k * (N / 2);
-            for n2 in 0..(N / 2) {
-                let lo = exact_quarter_f16(gemm_b_q(k, n2 * 2)) as u32;
-                let hi = exact_quarter_f16(gemm_b_q(k, n2 * 2 + 1)) as u32;
-                core::ptr::write_volatile(b_ptr.add(row_base + n2), lo | (hi << 16));
+        let b_ptr = (bar2 + b_vram) as usize as *mut u64;
+        for k in 0..k_dim {
+            let row_base = k * (n_dim / 4);
+            for n4 in 0..(n_dim / 4) {
+                let n = n4 * 4;
+                let w0 = exact_quarter_f16(gemm_b_q(k, n)) as u64;
+                let w1 = exact_quarter_f16(gemm_b_q(k, n + 1)) as u64;
+                let w2 = exact_quarter_f16(gemm_b_q(k, n + 2)) as u64;
+                let w3 = exact_quarter_f16(gemm_b_q(k, n + 3)) as u64;
+                core::ptr::write_volatile(
+                    b_ptr.add(row_base + n4),
+                    w0 | (w1 << 16) | (w2 << 32) | (w3 << 48),
+                );
             }
         }
         let c_ptr = (bar2 + c_vram) as usize as *mut u32;
-        for &(m, n) in &SAMPLES {
-            core::ptr::write_volatile(c_ptr.add(m * N + n), 0xDEAD_BEEF);
+        for &(m, n) in &samples {
+            core::ptr::write_volatile(c_ptr.add(m * n_dim + n), 0xDEAD_BEEF);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let _ = core::ptr::read_volatile(c_ptr);
     }
 
     let dims_packed: u32 =
-        ((M / 128) as u32) | (((N / 128) as u32) << 10) | (((K / 16) as u32) << 20);
+        ((m_dim / 128) as u32) | (((n_dim / 128) as u32) << 10) | (((k_dim / 16) as u32) << 20);
     let inline_data: [u32; 8] = [
         a_va as u32,
         (a_va >> 32) as u32,
@@ -1093,26 +1129,25 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         0,
     ];
     let params = DispatchParams {
-        num_groups: [(N / 256) as u32, (M / 256) as u32, 1],
+        num_groups: [(n_dim / 256) as u32, (m_dim / 256) as u32, 1],
         inline_data,
         indirect_data: &[],
-        max_polls: 40_000_000,
+        max_polls: 80_000_000,
     };
 
     // 1. Warm-up dispatch (brings clocks up + warms L2/L3 caches).
     if let Err(err) = rt.dispatch(SLOT_XMX_GEMM, &params, chaos::time::now_us) {
-        kprintln!("[bmg]  ccs_xmx_gemm=FAIL warmup {:?}", err);
+        kprintln!("[bmg]  ccs_xmx_gemm=FAIL dim={} warmup {:?}", dim, err);
         return false;
     }
 
-    // 2. Timed benchmark (8 consecutive GEMMs, report best & avg steady-state throughput).
-    const RUNS: usize = 8;
+    // 2. Timed benchmark (steady-state single-dispatch latency & throughput).
     let mut best_ns = u64::MAX;
     let mut sum_ns = 0u64;
-    for r in 0..RUNS {
+    for r in 0..runs {
         let t0 = chaos::time::now_ns();
         if let Err(err) = rt.dispatch(SLOT_XMX_GEMM, &params, chaos::time::now_us) {
-            kprintln!("[bmg]  ccs_xmx_gemm=FAIL run={} err={:?}", r, err);
+            kprintln!("[bmg]  ccs_xmx_gemm=FAIL dim={} run={} err={:?}", dim, r, err);
             return false;
         }
         let dt_ns = chaos::time::now_ns().saturating_sub(t0).max(1);
@@ -1127,12 +1162,12 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let c_ptr = (bar2 + c_vram) as usize as *const f32;
     let mut max_err: f32 = 0.0;
-    for &(m, n) in &SAMPLES {
+    for &(m, n) in &samples {
         let mut expected: f32 = 0.0;
-        for k in 0..K {
+        for k in 0..k_dim {
             expected += exact_quarter_f32(gemm_a_q(m, k)) * exact_quarter_f32(gemm_b_q(k, n));
         }
-        let observed = unsafe { core::ptr::read_volatile(c_ptr.add(m * N + n)) };
+        let observed = unsafe { core::ptr::read_volatile(c_ptr.add(m * n_dim + n)) };
         let err = if observed >= expected {
             observed - expected
         } else {
@@ -1143,7 +1178,8 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         }
         if err > 0.001 || observed.is_nan() {
             kprintln!(
-                "[bmg]  ccs_xmx_gemm=FAIL mismatch at ({},{}) expected={} observed={} err={}",
+                "[bmg]  ccs_xmx_gemm=FAIL dim={} mismatch at ({},{}) expected={} observed={} err={}",
+                dim,
                 m,
                 n,
                 expected,
@@ -1154,10 +1190,9 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         }
     }
 
-    // 2 * M * N * K FLOPs = 17,179,869,184 FLOPs for 2048^3.
-    let flops: u128 = 2u128 * (M as u128) * (N as u128) * (K as u128);
+    let flops: u128 = 2u128 * (m_dim as u128) * (n_dim as u128) * (k_dim as u128);
     let best_us = best_ns / 1_000;
-    let avg_ns = sum_ns / (RUNS as u64);
+    let avg_ns = sum_ns / (runs as u64);
     let avg_us = avg_ns / 1_000;
     let gflops_x10 = (flops * 10) / (best_ns as u128);
     let tflops_x100 = (flops * 100) / ((best_ns as u128) * 1_000);
@@ -1166,11 +1201,11 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
 
     kprintln!(
         "[bmg]  ccs_xmx_gemm=OK M=N=K={} isa={}B grf={} spill={} pt_delta={} best_dt={}us avg_dt={}us gflops={}.{} avg_gflops={}.{} (tflops={}.{:02}) gt={}MHz/req={}MHz/lim={:#x} max_err_milli={} samples={}",
-        M,
+        dim,
         isa_bytes,
-        ze.grf_count,
-        ze.spill_mem_size,
-        pt_after.saturating_sub(pt_before),
+        grf_count,
+        spill_mem_size,
+        pt_delta,
         best_us,
         avg_us,
         gflops_x10 / 10,
@@ -1183,7 +1218,7 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         tele_post.req_mhz,
         tele_post.perf_limit_reasons,
         max_err_milli,
-        SAMPLES.len()
+        samples.len()
     );
     true
 }
