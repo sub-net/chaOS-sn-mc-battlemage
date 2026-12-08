@@ -434,33 +434,27 @@ fn try_boot_and_prove_gpu(
         }
     }
 
-    // Telemetry + GuC SLPC boost to fused RP0 so identical B70 cards run at full consistent clocks.
+    // Telemetry + direct RPNSWREQ boost to fused RP0 (`drm/xe` `skip_guc_pc` path) so identical
+    // B70 cards run at full consistent boost clocks without SLPC drift.
     let tele_pre = guc::read_gt_freq_telemetry(&bar0);
+    let target_mhz = if tele_pre.rp0_mhz >= 1000 {
+        tele_pre.rp0_mhz
+    } else {
+        2400
+    };
+    guc::request_manual_gt_freq(&bar0, target_mhz);
+    let tele_boost = guc::read_gt_freq_telemetry(&bar0);
     kprintln!(
-        "[guc]  gt_freq pre: act={}MHz req={}MHz rp0={}MHz rpn={}MHz limits={:#x} cc={}",
+        "[guc]  gt_freq pre=({}MHz/req={}MHz) -> boost=({}MHz/req={}MHz) rp0={}MHz rpn={}MHz limits={:#x} cc={}",
         tele_pre.act_mhz,
         tele_pre.req_mhz,
+        tele_boost.act_mhz,
+        tele_boost.req_mhz,
         tele_pre.rp0_mhz,
         tele_pre.rpn_mhz,
-        tele_pre.perf_limit_reasons,
-        tele_pre.cc_state
+        tele_boost.perf_limit_reasons,
+        tele_boost.cc_state
     );
-    match guc::init_guc_slpc(&bar0, &mut ctx.dma, &mut ggtt, &mut ctb, 0, 0, 500_000) {
-        Ok(slpc) => {
-            kprintln!(
-                "[guc]  slpc=OK ggtt={:#010x} min={}MHz max={}MHz (compute strategy)",
-                slpc.ggtt_addr,
-                slpc.min_mhz,
-                slpc.max_mhz
-            );
-            // Keep the 8 KiB SLPC shared-data buffer permanently pinned in GGTT/DMA for unikernel lifetime.
-            core::mem::forget(slpc);
-        }
-        Err(err) => {
-            kprintln!("[guc]  slpc=WARN {:?}; falling back to manual RPNSWREQ", err);
-            guc::request_manual_gt_freq(&bar0, tele_pre.rp0_mhz.max(2400));
-        }
-    }
 
     // Gate M4B: Build 5-level VRAM-backed Xe2 PPGTT + Xe2 LRCs for BCS0 and active CCS.
     let mut ppgtt = match unsafe { Ppgtt::new_in_vram(bar2_addr, bar2_size, VRAM_PPGTT_BASE) } {
