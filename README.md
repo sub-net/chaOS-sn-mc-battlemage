@@ -1,41 +1,52 @@
 # chaOS-sn-mc-battlemage
 
-Bare-metal Ring-0 inference and compute module built on [chaOS](https://github.com/sub-net/chaOS) for Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPUs — specifically **Intel Arc Pro B70 32 GB** (`8086:e223`) — on Proxmox VE.
+Bare-metal Ring-0 inference and compute module built on [chaOS](https://github.com/sub-net/chaOS) for Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPUs — specifically **Intel Arc Pro B70 32 GB** (`8086:e223`, 32 Xe2-cores / 256 XMX engines, `183.5 TFLOPS` FP16 XMX peak, `608 GB/s` GDDR6) — on Proxmox VE.
+
+## Live Measured Silicon Benchmarks (`v0.6.0`, `1x Intel Arc Pro B70 32 GB`)
+
+All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` scratch buffers, `<= 32 B` inline payload, `0` implicit args, `0` macro self-shadowing, single self-contained `.text` section) and verify exact CPU parity on live B70 hardware:
+
+| Gate / Kernel (`2800 MHz`, `spill=0`) | Shape | Best Latency | Measured Result | Parity |
+|---|---|---:|---:|---|
+| `xmx_gemm` (`256-GRF`, `256x256`, 32 SGs) | `2048^3` FP16 | `203 us` | **`84.56 TFLOPS`** | `max_err_milli=0` (32 samples) |
+| `xmx_gemm` (`256-GRF`, `256x256`, 32 SGs) | `4096^3` FP16 | `1151 us` | **`119.39 TFLOPS`** (`131.6` active) | `max_err_milli=0` (32 samples) |
+| `rmsnorm_rope` (`128-GRF`, SIMD16) | `M=64, H=4096, D=128` | `112 us` | Fused RMSNorm + half-split RoPE | `max_err_milli=2` |
+| `w8a16_gemv` (`128-GRF`, XMX VNNI) | `M=1 & M=8, 4096x4096` | `121 us` (`M=1` & `M=8`) | `138.2 GB/s` e2e (`~1 TB/s` L2-hot) | `M=1 == M=8` `0/4096` diffs, `max_err_milli=0` |
+| `flash_attn_decode` (`128-GRF`, 2 MiB `PagedKvPool`) | `T=2048, Hq=32, Hkv=4, D=128` | `689 us` | `2x2 MiB` PPGTT pages reclaimed | `max_err_milli=0` |
+| `eco_step` + `ai_flow` (`0x88B5` coprocessor) | 48 tiles / 48 agents | `132 us` / `137 us` | Chained 2-walker `311 us`, 272-dispatch wrap | `EXACT` |
 
 ## How It Composes with chaOS
 
 `chaOS` provides the modular Ring-0 Rust OS, and `chaOS-sn-mc-battlemage` enables only the Cargo features this appliance needs:
 
-- Enabled: `serial`, `acpi`, `idt`, `pci`, `dma`, `esp-fs`, `ivshmem`, `gpu-bmg`.
-- Disabled: `ipv6` (zero-network attack surface; host communication runs over lock-free `ivshmem-plain`).
-
-Compiling `chaos-sn-mc-battlemage` binds `BattlemageModule` into `chaOS` via `chaos::entry!(BattlemageModule)` and produces one self-contained `BOOTX64.EFI` binary.
+- Enabled: `serial`, `acpi`, `time`, `idt`, `pci`, `dma`, `esp-fs` (or `pvh`), `ivshmem`, `gpu-bmg`, `l2-fabric`.
+- Disabled: `ipv6` (zero-L3 attack surface; host communication runs over lock-free `ivshmem-plain` and raw Layer-2 `0x88B5`).
 
 ## Layout
 
-- `crates/unikernel/` — `chaos-sn-mc-battlemage` `chaOS` module (`BOOTX64.EFI`): BAR0 (`GTTMMADR`) + BAR2 (`LMEMBAR`) probe, `GMD_ID` (`0x0D8C`) silicon decode, GT Forcewake + GuC WOPCM/DMA bring-up, and `ivshmem-plain` poll loop.
-- `crates/inference/` — `no_std` Xe2-HPG inference/compute workload scaffold.
+- `crates/unikernel/` — `chaos-sn-mc-battlemage` `chaOS` module (`BOOTX64.EFI` / PVH ELF): BAR0 + BAR2 probe, GuC v70.72.1 boot, 4-cslice CCS0 routing, 5-level 2 MiB PPGTT, boot parity/benchmark suite (`llm_bench.rs`), and L2 `0x88B5` + `ivshmem` service loop.
+- `crates/inference/` — `#![no_std]` Ring-0 2 MiB Unified Paged KV Pool (`PagedKvPool`), INT8 VNNI weight packers, and inline-data ABI encoders.
 - `crates/host-proxy/` — Linux host tool (`status`, `ping`, `shutdown`) sharing `chaos-ipc` over `/dev/shm`.
-- `kernels/` — placeholder for clean-room Xe2-HPG compute kernel sources.
-- `infra/tofu/` — sanitized example OpenTofu Proxmox VE VM definition (`q35`, `ovmf`, `hostpci`, `serial0`, `host-phys-bits=true`, `ivshmem-plain`).
-- `infra/ansible/` — sanitized example Proxmox host playbook for early `vfio-pci` binding (`8086:e223,8086:e2f7`), 32 GiB ReBAR (`resource2_resize=15`), and persistent `/dev/shm` sizing.
-- `scripts/run-qemu.sh` — local QEMU + OVMF + `ivshmem-plain` smoke test.
-- `scripts/make-esp-image.sh` — rootless raw FAT32 UEFI ESP image builder (`esp.img`) for Proxmox VE.
+- `kernels/` — 7 clean-room MIT Xe2-HPG (`bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `flash_attn_decode`, `eco_step`, `ai_flow`, `vecadd`).
+- `tools/build_kernels.py` — `ocloc` compiler wrapper with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
+- `infra/tofu/` & `infra/ansible/` — sanitized Proxmox VE VFIO + 32 GiB ReBAR + `ivshmem-plain` setup.
 
-## Run Locally (QEMU + OVMF)
+## Build Kernels and Proxmox ESP Image
 
 ```bash
-./scripts/run-qemu.sh
+# Compile and verify all 7 zero-spill bmg_g31 kernels (locally or via --ssh)
+./tools/build_kernels.py --ssh gpu04 --out-dir /tmp/b70-fw
+cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for BMG-G31
+
+# Package UEFI GPT ESP image with GuC firmware and all 7 kernels
+./scripts/make-esp-image.sh --out /tmp/chaos-battlemage-esp.img --fw-dir /tmp/b70-fw
 ```
 
-## Build a Proxmox ESP Image
+## Run Locally (QEMU)
 
 ```bash
-# Without firmware blobs (PCIe + BMG GMD_ID probe + ivshmem ping-pong)
-./scripts/make-esp-image.sh --out /tmp/chaos-battlemage-esp.img
-
-# With local Intel GuC firmware staged into /EFI/INTEL/bmg_guc_70.bin
-./scripts/make-esp-image.sh --out /tmp/chaos-battlemage-esp.img --fw-dir /lib/firmware/xe
+./scripts/run-qemu.sh       # UEFI + OVMF ivshmem smoke test
+./scripts/run-qemu-pvh.sh   # Direct PVH ELF (~50 ms boot) smoke test
 ```
 
 ## Licensing and Legal Boundaries

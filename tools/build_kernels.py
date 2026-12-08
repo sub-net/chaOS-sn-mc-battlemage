@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -22,17 +23,40 @@ BASE_OPTS = (
     "-cl-intel-greater-than-4GB-buffer-required"
 )
 
-# (kernel_stem, ocloc_options, expected_grf_count)
-KERNELS: list[tuple[str, str, int]] = [
-    ("vecadd", BASE_OPTS, 128),
-    ("eco_step", BASE_OPTS, 128),
-    ("ai_flow", BASE_OPTS, 128),
+# (kernel_stem, ocloc_options, expected_grf_count, expected_has_dpas)
+KERNELS: list[tuple[str, str, int, bool]] = [
+    ("vecadd", BASE_OPTS, 128, False),
+    ("eco_step", BASE_OPTS, 128, False),
+    ("ai_flow", BASE_OPTS, 128, False),
     (
         "xmx_gemm",
         f"{BASE_OPTS} -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
         256,
+        True,
     ),
+    ("rmsnorm_rope", BASE_OPTS, 128, False),
+    ("w8a16_gemv", BASE_OPTS, 128, True),
+    ("flash_attn_decode", BASE_OPTS, 128, False),
 ]
+
+
+def audit_macro_self_shadowing(cl_path: Path) -> None:
+    """Catch OpenCL macro self-shadowing UB (`type var = (var);`) after C preprocessing."""
+    if not shutil.which("gcc"):
+        return
+    r = subprocess.run(
+        ["gcc", "-E", "-P", "-x", "c", str(cl_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    hits = re.findall(
+        r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+"
+        r"([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
+        r.stdout,
+    )
+    if hits:
+        raise ValueError(f"{cl_path.name}: OpenCL macro self-shadowing UB detected: {hits}")
 
 
 def parse_zebin_info(blob: bytes) -> dict[str, object]:
@@ -51,12 +75,15 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     strtab = blob[soff : soff + ssz]
 
     isa_bytes = 0
+    text_sections: list[str] = []
     ze_info_text = ""
     for i in range(shnum):
         nm, _, _, _, off, sz, _, _, _, _ = sh(i)
         name = strtab[nm : strtab.find(b"\0", nm)].decode("ascii", errors="replace")
         if name.startswith(".text."):
-            isa_bytes = sz
+            text_sections.append(name)
+            if isa_bytes == 0:
+                isa_bytes = sz
         elif name == ".ze_info":
             ze_info_text = blob[off : off + sz].decode("utf-8", errors="replace")
 
@@ -82,6 +109,8 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     scratch_size = int(scratch_m.group(1)) if scratch_m else 0
     spill_total = max(spill_size, scratch_size)
 
+    implicit_args = re.findall(r"arg_type:\s*implicit_\w+", ze_info_text)
+
     return {
         "isa_bytes": isa_bytes,
         "grf_count": find_int("grf_count", 128),
@@ -92,6 +121,8 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
         "has_dpas": find_bool("has_dpas"),
         "inline_bytes": find_int("inline_data_payload_size", 0),
         "req_wg": req_wg,
+        "implicit_args": implicit_args,
+        "text_sections": text_sections,
     }
 
 
@@ -150,10 +181,11 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     failed = False
-    print(f"{'kernel':<12} {'isa_B':>7} {'grf':>4} {'simd':>4} {'slm_B':>6} {'spill':>6} {'dpas':>5} {'inline':>6}  req_wg")
-    for name, opts, exp_grf in KERNELS:
+    print(f"{'kernel':<18} {'isa_B':>7} {'grf':>4} {'simd':>4} {'slm_B':>6} {'spill':>6} {'dpas':>5} {'inline':>6}  req_wg")
+    for name, opts, exp_grf, exp_dpas in KERNELS:
         src = kernels_dir / f"{name}.cl"
         dst = out_dir / f"{name}.bin"
+        audit_macro_self_shadowing(src)
         if args.ssh:
             compile_remote(args.ssh, src, dst, opts, args.device)
         else:
@@ -161,7 +193,7 @@ def main() -> int:
 
         info = parse_zebin_info(dst.read_bytes())
         print(
-            f"{name:<12} {info['isa_bytes']:>7} {info['grf_count']:>4} {info['simd_size']:>4} "
+            f"{name:<18} {info['isa_bytes']:>7} {info['grf_count']:>4} {info['simd_size']:>4} "
             f"{info['slm_size']:>6} {info['spill_size']:>6} {str(info['has_dpas']):>5} "
             f"{info['inline_bytes']:>6}  [{info['req_wg']}]"
         )
@@ -171,6 +203,30 @@ def main() -> int:
         if int(info["grf_count"]) != exp_grf:
             print(
                 f"ERROR: {name} compiled at {info['grf_count']} GRF (expected {exp_grf})!",
+                file=sys.stderr,
+            )
+            failed = True
+        if bool(info["has_dpas"]) != exp_dpas:
+            print(
+                f"ERROR: {name} has_dpas={info['has_dpas']} (expected {exp_dpas})!",
+                file=sys.stderr,
+            )
+            failed = True
+        if int(info["inline_bytes"]) > 32:
+            print(
+                f"ERROR: {name} inline_data_payload_size={info['inline_bytes']} > 32 B!",
+                file=sys.stderr,
+            )
+            failed = True
+        if info["implicit_args"]:
+            print(
+                f"ERROR: {name} requires unsupported implicit payload args: {info['implicit_args']}!",
+                file=sys.stderr,
+            )
+            failed = True
+        if len(info["text_sections"]) != 1:
+            print(
+                f"ERROR: {name} must be a single self-contained .text section (got {info['text_sections']})!",
                 file=sys.stderr,
             )
             failed = True

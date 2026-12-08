@@ -49,6 +49,7 @@ name = "chaos-sn-mc-battlemage"
 version = "0.1.0"
 dependencies = [
  "chaos",
+ "inference",
 ]
 
 [[package]]

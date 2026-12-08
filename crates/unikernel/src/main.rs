@@ -9,14 +9,15 @@
 //! MIT `gpu-bmg` driver (`ipv6` is disabled at compile time for a zero-L3 attack surface).
 
 mod b70_proto;
+mod llm_bench;
 
 use b70_proto::{
     ARENA_AI_IN_OFF, ARENA_AI_OUT_OFF, ARENA_ECO_IN_OFF, ARENA_ECO_OUT_OFF, AiAgentWork,
     B70_CLUSTER_ID, B70Telemetry, EcoTileWork, HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK,
     HW_FLAG_CCS_ECO_OK, HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_CTB_OK,
-    HW_FLAG_GPU_STORE_OK, HW_FLAG_RING_WRAP_OK, MSG_AI_FLOW_REQ, MSG_AI_FLOW_RESP,
-    MSG_B70_PING_REQ, MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, SLOT_AI_FLOW,
-    SLOT_ECO_STEP, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF,
+    HW_FLAG_GPU_STORE_OK, HW_FLAG_LLM_DECODE_OK, HW_FLAG_RING_WRAP_OK, MSG_AI_FLOW_REQ,
+    MSG_AI_FLOW_RESP, MSG_B70_PING_REQ, MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP,
+    SLOT_AI_FLOW, SLOT_ECO_STEP, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF,
 };
 use chaos::bmg::ccs::{
     self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig, SimdWidth,
@@ -41,6 +42,9 @@ const KERNEL_VECADD_ESP: &str = "\\EFI\\INTEL\\vecadd.bin";
 const KERNEL_ECO_STEP_ESP: &str = "\\EFI\\INTEL\\eco_step.bin";
 const KERNEL_AI_FLOW_ESP: &str = "\\EFI\\INTEL\\ai_flow.bin";
 const KERNEL_XMX_GEMM_ESP: &str = "\\EFI\\INTEL\\xmx_gemm.bin";
+const KERNEL_RMSNORM_ROPE_ESP: &str = "\\EFI\\INTEL\\rmsnorm_rope.bin";
+const KERNEL_W8A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w8a16_gemv.bin";
+const KERNEL_FLASH_ATTN_ESP: &str = "\\EFI\\INTEL\\flash_attn_decode.bin";
 
 /// BAR2 VRAM base and PPGTT GPU VA for the boot XMX DPAS FP16 GEMM benchmark (2 MiB aligned; 32 MiB for 2048^3).
 const VRAM_XMX_GEMM_BASE: u64 = 0x0200_0000;
@@ -120,7 +124,7 @@ fn load_staged_kernel(ctx: &BootContext, esp_path: &str, tar_name: &str) -> Opti
 
 impl Module for BattlemageModule {
     const NAME: &'static str = "chaOS-sn-mc-battlemage";
-    const VERSION: &'static str = "0.5.0-xe2-tuned";
+    const VERSION: &'static str = "0.6.0-xe2-llm";
     #[cfg(feature = "uefi")]
     const STAGED_FILES: &'static [&'static str] = &[
         FW_GUC_ESP,
@@ -128,6 +132,9 @@ impl Module for BattlemageModule {
         KERNEL_ECO_STEP_ESP,
         KERNEL_AI_FLOW_ESP,
         KERNEL_XMX_GEMM_ESP,
+        KERNEL_RMSNORM_ROPE_ESP,
+        KERNEL_W8A16_GEMV_ESP,
+        KERNEL_FLASH_ATTN_ESP,
     ];
 
     fn run(ctx: &mut BootContext) -> ! {
@@ -624,10 +631,37 @@ fn try_boot_and_prove_gpu(
         } else {
             kprintln!("[bmg]  ccs_xmx_gemm=SKIP (xmx_gemm.bin not staged)");
         }
+
+        // Gate M4 (LLM Inference Primitives): 128-GRF RMSNorm+RoPE, M-invariant W8A16 VNNI XMX
+        // decode GEMV (M=1 vs M=8 exact parity), and 2 MiB PagedKvPool GQA FlashAttention decode.
+        let rms_ok = match load_staged_kernel(ctx, KERNEL_RMSNORM_ROPE_ESP, "rmsnorm_rope.bin") {
+            Some(bin) => llm_bench::run_boot_rmsnorm_rope_parity(rt, bin),
+            None => {
+                kprintln!("[bmg]  ccs_rmsnorm_rope=SKIP (rmsnorm_rope.bin not staged)");
+                false
+            }
+        };
+        let gemv_ok = match load_staged_kernel(ctx, KERNEL_W8A16_GEMV_ESP, "w8a16_gemv.bin") {
+            Some(bin) => llm_bench::run_boot_w8a16_gemv_bench(rt, &bar0, bin),
+            None => {
+                kprintln!("[bmg]  ccs_w8a16_gemv=SKIP (w8a16_gemv.bin not staged)");
+                false
+            }
+        };
+        let attn_ok = match load_staged_kernel(ctx, KERNEL_FLASH_ATTN_ESP, "flash_attn_decode.bin") {
+            Some(bin) => llm_bench::run_boot_flash_attn_decode_bench(rt, bin),
+            None => {
+                kprintln!("[bmg]  ccs_flash_attn=SKIP (flash_attn_decode.bin not staged)");
+                false
+            }
+        };
+        if rms_ok && gemv_ok && attn_ok {
+            flags |= HW_FLAG_LLM_DECODE_OK;
+        }
     }
 
     kprintln!(
-        "[bmg]  M5 summary flags={:#010x} (ctb={} store={} blt={} vecadd={} eco={} ai={} xmx={} wrap={})",
+        "[bmg]  M5 summary flags={:#010x} (ctb={} store={} blt={} vecadd={} eco={} ai={} xmx={} wrap={} llm={})",
         flags,
         (flags & HW_FLAG_CTB_OK) != 0,
         (flags & HW_FLAG_GPU_STORE_OK) != 0,
@@ -637,6 +671,7 @@ fn try_boot_and_prove_gpu(
         (flags & HW_FLAG_CCS_AI_OK) != 0,
         (flags & HW_FLAG_CCS_XMX_OK) != 0,
         (flags & HW_FLAG_RING_WRAP_OK) != 0,
+        (flags & HW_FLAG_LLM_DECODE_OK) != 0,
     );
 
     (GspState::Ready, sess.status.raw_status, hwcfg_bytes, flags, runtime)

@@ -29,11 +29,15 @@ pub const HW_FLAG_CCS_ECO_OK: u32 = 1 << 4;
 pub const HW_FLAG_CCS_AI_OK: u32 = 1 << 5;
 pub const HW_FLAG_CCS_XMX_OK: u32 = 1 << 6;
 pub const HW_FLAG_RING_WRAP_OK: u32 = 1 << 7;
+pub const HW_FLAG_LLM_DECODE_OK: u32 = 1 << 8;
 
 /// Kernel ISA slots inside `CcsRuntime`.
 pub const SLOT_ECO_STEP: usize = 0;
 pub const SLOT_AI_FLOW: usize = 1;
 pub const SLOT_XMX_GEMM: usize = 2;
+pub const SLOT_RMSNORM_ROPE: usize = 3;
+pub const SLOT_W8A16_GEMV: usize = 4;
+pub const SLOT_FLASH_ATTN: usize = 5;
 
 /// Sub-allocations inside `CcsRuntime`'s reusable 512 KiB BAR2 VRAM RPC arena.
 pub const ARENA_ECO_IN_OFF: u64 = 0x0000_0000;

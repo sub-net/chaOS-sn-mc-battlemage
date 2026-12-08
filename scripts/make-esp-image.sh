@@ -73,7 +73,7 @@ if [[ -n "$FW_DIR" ]]; then
     echo "[3/3] Staging local Intel GuC firmware and optional Xe2 ZEBin kernels into /EFI/INTEL/..."
     mmd -i "$TMP_FAT" ::/EFI/INTEL
     mcopy -i "$TMP_FAT" "$FW_DIR/bmg_guc_70.bin" "::/EFI/INTEL/bmg_guc_70.bin"
-    for kbin in vecadd.bin eco_step.bin ai_flow.bin xmx_gemm.bin; do
+    for kbin in vecadd.bin eco_step.bin ai_flow.bin xmx_gemm.bin rmsnorm_rope.bin w8a16_gemv.bin flash_attn_decode.bin; do
         if [[ -f "$FW_DIR/$kbin" ]]; then
             echo "      Staging compiled Xe2 ZEBin into /EFI/INTEL/$kbin..."
             mcopy -i "$TMP_FAT" "$FW_DIR/$kbin" "::/EFI/INTEL/$kbin"
