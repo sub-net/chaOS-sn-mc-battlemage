@@ -977,7 +977,8 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
     const C_BYTES: usize = M * N * 4; // 16 MiB
     const TOTAL_BYTES: usize = A_BYTES + B_BYTES + C_BYTES; // 32 MiB (16 x 2 MiB huge pages)
 
-    // 8 SIMD16 subgroups/WG (`local=[16, 4, 2]`), 256 GRF mode, systolic XMX enabled, L1 WBP cached.
+    // 32 SIMD16 subgroups/WG (`local=[16, 8, 4]`, 256x256 macro-tile filling one Xe2-core at
+    // 256 GRF), systolic XMX enabled, L1 WBP cached.
     let xmx_cfg = KernelConfig {
         simd: SimdWidth::Simd16,
         large_grf: true,
@@ -985,9 +986,9 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         l1_uncached: false,
         slm_bytes: 0,
         num_barriers_enc: 0,
-        threads_per_tg: 8,
+        threads_per_tg: 32,
         max_threads: 2047,
-        local_size: [16, 4, 2],
+        local_size: [16, 8, 4],
     };
     let isa_bytes = match rt.load_kernel(SLOT_XMX_GEMM, xmx_bin, xmx_cfg) {
         Ok(n) => n,
@@ -1092,7 +1093,7 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8
         0,
     ];
     let params = DispatchParams {
-        num_groups: [(N / 128) as u32, (M / 128) as u32, 1],
+        num_groups: [(N / 256) as u32, (M / 256) as u32, 1],
         inline_data,
         indirect_data: &[],
         max_polls: 40_000_000,

@@ -17,13 +17,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-BASE_OPTS = "-cl-std=CL2.0 -cl-intel-greater-than-4GB-buffer-required"
+BASE_OPTS = (
+    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt "
+    "-cl-intel-greater-than-4GB-buffer-required"
+)
 
-KERNELS: list[tuple[str, str]] = [
-    ("vecadd", BASE_OPTS),
-    ("eco_step", BASE_OPTS),
-    ("ai_flow", BASE_OPTS),
-    ("xmx_gemm", f"{BASE_OPTS} -cl-intel-256-GRF-per-thread"),
+# (kernel_stem, ocloc_options, expected_grf_count)
+KERNELS: list[tuple[str, str, int]] = [
+    ("vecadd", BASE_OPTS, 128),
+    ("eco_step", BASE_OPTS, 128),
+    ("ai_flow", BASE_OPTS, 128),
+    (
+        "xmx_gemm",
+        f"{BASE_OPTS} -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
+        256,
+    ),
 ]
 
 
@@ -63,12 +71,23 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     wg_m = re.search(r"^\s*required_work_group_size:\s*\[([^\]]+)\]", ze_info_text, re.MULTILINE)
     req_wg = wg_m.group(1).strip() if wg_m else "-"
 
+    # ocloc ZEBin v1.73+ emits `spill_size:` under `execution_env:` and `type: scratch` / `size:`
+    # under `per_thread_memory_buffers:`; legacy builds used `spill_mem_size:`. Check all three.
+    spill_size = max(find_int("spill_size", 0), find_int("spill_mem_size", 0))
+    scratch_m = re.search(
+        r"per_thread_memory_buffers:.*?type:\s*scratch\b.*?size:\s*(\d+)",
+        ze_info_text,
+        re.S,
+    )
+    scratch_size = int(scratch_m.group(1)) if scratch_m else 0
+    spill_total = max(spill_size, scratch_size)
+
     return {
         "isa_bytes": isa_bytes,
         "grf_count": find_int("grf_count", 128),
         "simd_size": find_int("simd_size", 0),
         "slm_size": find_int("slm_size", 0),
-        "spill_mem_size": find_int("spill_mem_size", 0),
+        "spill_size": spill_total,
         "private_mem_size": find_int("private_mem_size", 0),
         "has_dpas": find_bool("has_dpas"),
         "inline_bytes": find_int("inline_data_payload_size", 0),
@@ -121,7 +140,7 @@ def compile_remote(host: str, src: Path, dst_bin: Path, opts: str, device: str) 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", required=True, help="Output directory for compiled *.bin ZEBins")
-    ap.add_argument("--device", default="bmg", help="ocloc target device (default: bmg)")
+    ap.add_argument("--device", default="bmg_g31", help="ocloc target device (default: bmg_g31)")
     ap.add_argument("--ssh", default="", help="Optional remote host with ocloc (e.g. gpu04)")
     args = ap.parse_args()
 
@@ -132,7 +151,7 @@ def main() -> int:
 
     failed = False
     print(f"{'kernel':<12} {'isa_B':>7} {'grf':>4} {'simd':>4} {'slm_B':>6} {'spill':>6} {'dpas':>5} {'inline':>6}  req_wg")
-    for name, opts in KERNELS:
+    for name, opts, exp_grf in KERNELS:
         src = kernels_dir / f"{name}.cl"
         dst = out_dir / f"{name}.bin"
         if args.ssh:
@@ -143,11 +162,17 @@ def main() -> int:
         info = parse_zebin_info(dst.read_bytes())
         print(
             f"{name:<12} {info['isa_bytes']:>7} {info['grf_count']:>4} {info['simd_size']:>4} "
-            f"{info['slm_size']:>6} {info['spill_mem_size']:>6} {str(info['has_dpas']):>5} "
+            f"{info['slm_size']:>6} {info['spill_size']:>6} {str(info['has_dpas']):>5} "
             f"{info['inline_bytes']:>6}  [{info['req_wg']}]"
         )
-        if int(info["spill_mem_size"]) > 0:
-            print(f"ERROR: {name} has register spills ({info['spill_mem_size']} B)!", file=sys.stderr)
+        if int(info["spill_size"]) > 0:
+            print(f"ERROR: {name} has register spills ({info['spill_size']} B)!", file=sys.stderr)
+            failed = True
+        if int(info["grf_count"]) != exp_grf:
+            print(
+                f"ERROR: {name} compiled at {info['grf_count']} GRF (expected {exp_grf})!",
+                file=sys.stderr,
+            )
             failed = True
 
     return 1 if failed else 0
