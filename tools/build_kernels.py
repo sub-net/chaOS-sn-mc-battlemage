@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Compile Battlemage (Xe2-HPG / BMG-G31) OpenCL kernels via `ocloc` with a hard 0-spill `.ze_info` gate.
+
+Usage:
+    ./tools/build_kernels.py --out-dir /tmp/b70-kernels
+    ./tools/build_kernels.py --ssh gpu04 --out-dir /tmp/b70-kernels
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BASE_OPTS = "-cl-std=CL2.0 -cl-intel-greater-than-4GB-buffer-required"
+
+KERNELS: list[tuple[str, str]] = [
+    ("vecadd", BASE_OPTS),
+    ("eco_step", BASE_OPTS),
+    ("ai_flow", BASE_OPTS),
+    ("xmx_gemm", f"{BASE_OPTS} -cl-intel-256-GRF-per-thread"),
+]
+
+
+def parse_zebin_info(blob: bytes) -> dict[str, object]:
+    if len(blob) < 64 or blob[:4] != b"\x7fELF":
+        raise ValueError("not an ELF64 ZEBin")
+    e_machine = struct.unpack_from("<H", blob, 18)[0]
+    if e_machine != 0xCD:
+        raise ValueError(f"unexpected e_machine={e_machine:#x} (expected 0xcd EM_INTELGT)")
+    shoff = struct.unpack_from("<Q", blob, 40)[0]
+    shent, shnum, shstr = struct.unpack_from("<HHH", blob, 58)
+
+    def sh(idx: int) -> tuple[int, ...]:
+        return struct.unpack_from("<IIQQQQIIQQ", blob, shoff + idx * shent)
+
+    _, _, _, _, soff, ssz, _, _, _, _ = sh(shstr)
+    strtab = blob[soff : soff + ssz]
+
+    isa_bytes = 0
+    ze_info_text = ""
+    for i in range(shnum):
+        nm, _, _, _, off, sz, _, _, _, _ = sh(i)
+        name = strtab[nm : strtab.find(b"\0", nm)].decode("ascii", errors="replace")
+        if name.startswith(".text."):
+            isa_bytes = sz
+        elif name == ".ze_info":
+            ze_info_text = blob[off : off + sz].decode("utf-8", errors="replace")
+
+    def find_int(key: str, default: int = 0) -> int:
+        m = re.search(rf"^\s*{key}:\s*(\d+)", ze_info_text, re.MULTILINE)
+        return int(m.group(1)) if m else default
+
+    def find_bool(key: str) -> bool:
+        m = re.search(rf"^\s*{key}:\s*(true|1)\b", ze_info_text, re.MULTILINE)
+        return bool(m)
+
+    wg_m = re.search(r"^\s*required_work_group_size:\s*\[([^\]]+)\]", ze_info_text, re.MULTILINE)
+    req_wg = wg_m.group(1).strip() if wg_m else "-"
+
+    return {
+        "isa_bytes": isa_bytes,
+        "grf_count": find_int("grf_count", 128),
+        "simd_size": find_int("simd_size", 0),
+        "slm_size": find_int("slm_size", 0),
+        "spill_mem_size": find_int("spill_mem_size", 0),
+        "private_mem_size": find_int("private_mem_size", 0),
+        "has_dpas": find_bool("has_dpas"),
+        "inline_bytes": find_int("inline_data_payload_size", 0),
+        "req_wg": req_wg,
+    }
+
+
+def compile_local(src: Path, dst_bin: Path, opts: str, device: str) -> None:
+    out_prefix = str(dst_bin.with_suffix(""))
+    cmd = [
+        "ocloc",
+        "compile",
+        "-file",
+        str(src),
+        "-device",
+        device,
+        "-options",
+        opts,
+        "-output",
+        out_prefix,
+        "-output_no_suffix",
+    ]
+    subprocess.run(cmd, check=True)
+    # `ocloc -output_no_suffix` appends `.bin` when given a prefix without `.bin`.
+    if not dst_bin.exists():
+        raise FileNotFoundError(f"expected compiled ZEBin at {dst_bin}")
+
+
+def compile_remote(host: str, src: Path, dst_bin: Path, opts: str, device: str) -> None:
+    remote_dir = f"/tmp/b70-ocloc-{os.getpid()}"
+    remote_cl = f"{remote_dir}/{src.name}"
+    remote_out = f"{remote_dir}/{src.stem}"
+    remote_bin = f"{remote_out}.bin"
+    subprocess.run(["ssh", host, f"mkdir -p {remote_dir}"], check=True)
+    try:
+        subprocess.run(["scp", "-q", str(src), f"{host}:{remote_cl}"], check=True)
+        subprocess.run(
+            [
+                "ssh",
+                host,
+                f"ocloc compile -file {remote_cl} -device {device} -options '{opts}' -output {remote_out} -output_no_suffix",
+            ],
+            check=True,
+        )
+        subprocess.run(["scp", "-q", f"{host}:{remote_bin}", str(dst_bin)], check=True)
+    finally:
+        subprocess.run(["ssh", host, f"rm -rf {remote_dir}"], check=False)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out-dir", required=True, help="Output directory for compiled *.bin ZEBins")
+    ap.add_argument("--device", default="bmg", help="ocloc target device (default: bmg)")
+    ap.add_argument("--ssh", default="", help="Optional remote host with ocloc (e.g. gpu04)")
+    args = ap.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    kernels_dir = repo_root / "kernels"
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    failed = False
+    print(f"{'kernel':<12} {'isa_B':>7} {'grf':>4} {'simd':>4} {'slm_B':>6} {'spill':>6} {'dpas':>5} {'inline':>6}  req_wg")
+    for name, opts in KERNELS:
+        src = kernels_dir / f"{name}.cl"
+        dst = out_dir / f"{name}.bin"
+        if args.ssh:
+            compile_remote(args.ssh, src, dst, opts, args.device)
+        else:
+            compile_local(src, dst, opts, args.device)
+
+        info = parse_zebin_info(dst.read_bytes())
+        print(
+            f"{name:<12} {info['isa_bytes']:>7} {info['grf_count']:>4} {info['simd_size']:>4} "
+            f"{info['slm_size']:>6} {info['spill_mem_size']:>6} {str(info['has_dpas']):>5} "
+            f"{info['inline_bytes']:>6}  [{info['req_wg']}]"
+        )
+        if int(info["spill_mem_size"]) > 0:
+            print(f"ERROR: {name} has register spills ({info['spill_mem_size']} B)!", file=sys.stderr)
+            failed = True
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

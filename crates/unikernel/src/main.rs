@@ -11,13 +11,17 @@
 mod b70_proto;
 
 use b70_proto::{
-    AiAgentWork, B70_CLUSTER_ID, B70Telemetry, EcoTileWork, HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK,
+    ARENA_AI_IN_OFF, ARENA_AI_OUT_OFF, ARENA_ECO_IN_OFF, ARENA_ECO_OUT_OFF, AiAgentWork,
+    B70_CLUSTER_ID, B70Telemetry, EcoTileWork, HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK,
     HW_FLAG_CCS_ECO_OK, HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_CTB_OK,
     HW_FLAG_GPU_STORE_OK, HW_FLAG_RING_WRAP_OK, MSG_AI_FLOW_REQ, MSG_AI_FLOW_RESP,
     MSG_B70_PING_REQ, MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, SLOT_AI_FLOW,
     SLOT_ECO_STEP, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF,
 };
-use chaos::bmg::ccs::{self, CcsRuntime, DispatchParams, KernelConfig};
+use chaos::bmg::ccs::{
+    self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig,
+    SimdWidth, VRAM_CCS_ARENA_BASE,
+};
 use chaos::bmg::ctb::GucCtb;
 use chaos::bmg::firmware::UcCssView;
 use chaos::bmg::ggtt::GgttAllocator;
@@ -33,54 +37,98 @@ use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln};
 
 #[cfg(feature = "uefi")]
-const FW_GUC_BIN: &str = "\\EFI\\INTEL\\bmg_guc_70.bin";
-#[cfg(feature = "uefi")]
-const KERNEL_VECADD_BIN: &str = "\\EFI\\INTEL\\vecadd.bin";
-#[cfg(feature = "uefi")]
-const KERNEL_ECO_STEP_BIN: &str = "\\EFI\\INTEL\\eco_step.bin";
-#[cfg(feature = "uefi")]
-const KERNEL_AI_FLOW_BIN: &str = "\\EFI\\INTEL\\ai_flow.bin";
-#[cfg(feature = "uefi")]
-const KERNEL_XMX_GEMM_BIN: &str = "\\EFI\\INTEL\\xmx_gemm.bin";
+const FW_GUC_ESP: &str = "\\EFI\\INTEL\\bmg_guc_70.bin";
+const KERNEL_VECADD_ESP: &str = "\\EFI\\INTEL\\vecadd.bin";
+const KERNEL_ECO_STEP_ESP: &str = "\\EFI\\INTEL\\eco_step.bin";
+const KERNEL_AI_FLOW_ESP: &str = "\\EFI\\INTEL\\ai_flow.bin";
+const KERNEL_XMX_GEMM_ESP: &str = "\\EFI\\INTEL\\xmx_gemm.bin";
 
-/// BAR2 VRAM base and PPGTT GPU VA for the boot XMX DPAS FP16 GEMM benchmark (8 MiB for 1024^3).
+/// BAR2 VRAM base and PPGTT GPU VA for the boot XMX DPAS FP16 GEMM benchmark (2 MiB aligned; 32 MiB for 2048^3).
 const VRAM_XMX_GEMM_BASE: u64 = 0x0200_0000;
 const GPU_VA_XMX_GEMM_BASE: u64 = 0x0000_0004_0200_0000;
 
 struct BattlemageModule;
 
+/// Zero-copy POSIX `ustar` tar lookup for PVH `-initrd` multi-file firmware + kernel bundles
+/// (`tar -cf b70-bundle.tar bmg_guc_70.bin vecadd.bin eco_step.bin ai_flow.bin xmx_gemm.bin`).
+#[cfg(feature = "pvh")]
+fn find_tar_entry<'a>(archive: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
+    let mut off = 0usize;
+    while off + 512 <= archive.len() {
+        let hdr = &archive[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let raw_name = core::str::from_utf8(&hdr[..name_end]).ok()?;
+        let base_name = raw_name.rsplit('/').next().unwrap_or(raw_name);
+
+        let mut size = 0usize;
+        for &b in &hdr[124..136] {
+            if b == 0 || b == b' ' {
+                continue;
+            }
+            if !(b'0'..=b'7').contains(&b) {
+                return None;
+            }
+            size = size.checked_mul(8)?.checked_add((b - b'0') as usize)?;
+        }
+
+        let data_start = off + 512;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > archive.len() {
+            return None;
+        }
+        if base_name == wanted {
+            return Some(&archive[data_start..data_end]);
+        }
+        let padded = size.div_ceil(512).checked_mul(512)?;
+        off = data_start.checked_add(padded)?;
+    }
+    None
+}
+
 fn load_guc_firmware(ctx: &BootContext) -> Option<&'static [u8]> {
     #[cfg(feature = "uefi")]
-    if let Some(raw) = ctx.staged_file(FW_GUC_BIN) {
+    if let Some(raw) = ctx.staged_file(FW_GUC_ESP) {
         return Some(raw);
     }
     #[cfg(feature = "pvh")]
     if let Some(raw) = ctx.initrd {
+        if let Some(entry) = find_tar_entry(raw, "bmg_guc_70.bin") {
+            return Some(entry);
+        }
         return Some(raw);
     }
     let _ = ctx;
     None
 }
 
-fn load_staged_kernel(ctx: &BootContext, path: &str) -> Option<&'static [u8]> {
+fn load_staged_kernel(ctx: &BootContext, esp_path: &str, tar_name: &str) -> Option<&'static [u8]> {
     #[cfg(feature = "uefi")]
-    if let Some(raw) = ctx.staged_file(path) {
+    if let Some(raw) = ctx.staged_file(esp_path) {
         return Some(raw);
     }
-    let _ = (ctx, path);
+    #[cfg(feature = "pvh")]
+    if let Some(raw) = ctx.initrd {
+        if let Some(entry) = find_tar_entry(raw, tar_name) {
+            return Some(entry);
+        }
+    }
+    let _ = (ctx, esp_path, tar_name);
     None
 }
 
 impl Module for BattlemageModule {
     const NAME: &'static str = "chaOS-sn-mc-battlemage";
-    const VERSION: &'static str = "0.4.0-m5-ccs-xmx";
+    const VERSION: &'static str = "0.5.0-xe2-tuned";
     #[cfg(feature = "uefi")]
     const STAGED_FILES: &'static [&'static str] = &[
-        FW_GUC_BIN,
-        KERNEL_VECADD_BIN,
-        KERNEL_ECO_STEP_BIN,
-        KERNEL_AI_FLOW_BIN,
-        KERNEL_XMX_GEMM_BIN,
+        FW_GUC_ESP,
+        KERNEL_VECADD_ESP,
+        KERNEL_ECO_STEP_ESP,
+        KERNEL_AI_FLOW_ESP,
+        KERNEL_XMX_GEMM_ESP,
     ];
 
     fn run(ctx: &mut BootContext) -> ! {
@@ -386,6 +434,34 @@ fn try_boot_and_prove_gpu(
         }
     }
 
+    // Telemetry + GuC SLPC boost to fused RP0 so identical B70 cards run at full consistent clocks.
+    let tele_pre = guc::read_gt_freq_telemetry(&bar0);
+    kprintln!(
+        "[guc]  gt_freq pre: act={}MHz req={}MHz rp0={}MHz rpn={}MHz limits={:#x} cc={}",
+        tele_pre.act_mhz,
+        tele_pre.req_mhz,
+        tele_pre.rp0_mhz,
+        tele_pre.rpn_mhz,
+        tele_pre.perf_limit_reasons,
+        tele_pre.cc_state
+    );
+    match guc::init_guc_slpc(&bar0, &mut ctx.dma, &mut ggtt, &mut ctb, 0, 0, 500_000) {
+        Ok(slpc) => {
+            kprintln!(
+                "[guc]  slpc=OK ggtt={:#010x} min={}MHz max={}MHz (compute strategy)",
+                slpc.ggtt_addr,
+                slpc.min_mhz,
+                slpc.max_mhz
+            );
+            // Keep the 8 KiB SLPC shared-data buffer permanently pinned in GGTT/DMA for unikernel lifetime.
+            core::mem::forget(slpc);
+        }
+        Err(err) => {
+            kprintln!("[guc]  slpc=WARN {:?}; falling back to manual RPNSWREQ", err);
+            guc::request_manual_gt_freq(&bar0, tele_pre.rp0_mhz.max(2400));
+        }
+    }
+
     // Gate M4B: Build 5-level VRAM-backed Xe2 PPGTT + Xe2 LRCs for BCS0 and active CCS.
     let mut ppgtt = match unsafe { Ppgtt::new_in_vram(bar2_addr, bar2_size, VRAM_PPGTT_BASE) } {
         Ok(p) => p,
@@ -467,11 +543,8 @@ fn try_boot_and_prove_gpu(
         }
     }
 
-    // Gate M4C: Execute real Xe2-HPG compute shader (`vecadd.bin`) on CCS0 if staged on ESP.
-    #[cfg(feature = "uefi")]
-    let vecadd_blob = load_staged_kernel(ctx, KERNEL_VECADD_BIN);
-    #[cfg(not(feature = "uefi"))]
-    let vecadd_blob: Option<&'static [u8]> = None;
+    // Gate M4C: Execute real Xe2-HPG compute shader (`vecadd.bin`) on CCS0 if staged via ESP or PVH initrd.tar.
+    let vecadd_blob = load_staged_kernel(ctx, KERNEL_VECADD_ESP, "vecadd.bin");
 
     if let (Some(lrc), Some(vecadd_bin)) = (ccs_lrc.as_mut(), vecadd_blob) {
         match ccs::selftest_ccs_vecadd(
@@ -525,37 +598,38 @@ fn try_boot_and_prove_gpu(
     };
 
     if let Some(rt) = runtime.as_mut() {
-        #[cfg(feature = "uefi")]
-        {
-            if let Some(eco_bin) = load_staged_kernel(ctx, KERNEL_ECO_STEP_BIN) {
-                if run_boot_eco_step_parity(rt, eco_bin) {
-                    flags |= HW_FLAG_CCS_ECO_OK;
-                }
-            } else {
-                kprintln!("[bmg]  ccs_eco_step=SKIP (eco_step.bin not staged)");
+        if let Some(eco_bin) = load_staged_kernel(ctx, KERNEL_ECO_STEP_ESP, "eco_step.bin") {
+            if run_boot_eco_step_parity(rt, eco_bin) {
+                flags |= HW_FLAG_CCS_ECO_OK;
             }
+        } else {
+            kprintln!("[bmg]  ccs_eco_step=SKIP (eco_step.bin not staged)");
+        }
 
-            if let Some(ai_bin) = load_staged_kernel(ctx, KERNEL_AI_FLOW_BIN) {
-                if run_boot_ai_flow_parity(rt, ai_bin) {
-                    flags |= HW_FLAG_CCS_AI_OK;
-                }
-            } else {
-                kprintln!("[bmg]  ccs_ai_flow=SKIP (ai_flow.bin not staged)");
+        if let Some(ai_bin) = load_staged_kernel(ctx, KERNEL_AI_FLOW_ESP, "ai_flow.bin") {
+            if run_boot_ai_flow_parity(rt, ai_bin) {
+                flags |= HW_FLAG_CCS_AI_OK;
             }
+        } else {
+            kprintln!("[bmg]  ccs_ai_flow=SKIP (ai_flow.bin not staged)");
+        }
 
-            if rt.has_kernel(SLOT_ECO_STEP) {
-                if run_boot_ring_wrap_stress(rt) {
-                    flags |= HW_FLAG_RING_WRAP_OK;
-                }
-            }
+        if rt.has_kernel(SLOT_ECO_STEP) && rt.has_kernel(SLOT_AI_FLOW) {
+            let _ = run_boot_chain_parity(rt);
+        }
 
-            if let Some(xmx_bin) = load_staged_kernel(ctx, KERNEL_XMX_GEMM_BIN) {
-                if run_boot_xmx_gemm_bench(rt, xmx_bin) {
-                    flags |= HW_FLAG_CCS_XMX_OK;
-                }
-            } else {
-                kprintln!("[bmg]  ccs_xmx_gemm=SKIP (xmx_gemm.bin not staged)");
+        if rt.has_kernel(SLOT_ECO_STEP) {
+            if run_boot_ring_wrap_stress(rt) {
+                flags |= HW_FLAG_RING_WRAP_OK;
             }
+        }
+
+        if let Some(xmx_bin) = load_staged_kernel(ctx, KERNEL_XMX_GEMM_ESP, "xmx_gemm.bin") {
+            if run_boot_xmx_gemm_bench(rt, &bar0, xmx_bin) {
+                flags |= HW_FLAG_CCS_XMX_OK;
+            }
+        } else {
+            kprintln!("[bmg]  ccs_xmx_gemm=SKIP (xmx_gemm.bin not staged)");
         }
     }
 
@@ -597,14 +671,15 @@ fn make_test_eco_tiles() -> [EcoTileWork; 48] {
 }
 
 fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> bool {
-    // `eco_step.cl` uses 2304 B SLM (`next_f/p/r` + `tile_tx/tz/xy`), 1 SIMD32 thread, L1 UC.
-    let isa_bytes = match rt.load_kernel(SLOT_ECO_STEP, eco_bin, KernelConfig::simd32_rpc(2304)) {
+    // `eco_step.cl` uses 1536 B SLM (`int next_f/p/r` + `tile_tx/tz/xy`), 1 SIMD32 thread, L1 UC.
+    let isa_bytes = match rt.load_kernel(SLOT_ECO_STEP, eco_bin, KernelConfig::simd32_rpc(1536)) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_eco_step=FAIL load {:?}", err);
             return false;
         }
     };
+    let ze = rt.kernel_ze_info(SLOT_ECO_STEP).unwrap_or_default();
 
     let tiles = make_test_eco_tiles();
     let mut cpu_out = [0u32; 48 * 4];
@@ -632,10 +707,11 @@ fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> bool {
     }
 
     kprintln!(
-        "[bmg]  ccs_eco_step=OK tiles=48 parity=EXACT isa={}B dt={}us ring_head={:#x} ring_tail={:#x}",
+        "[bmg]  ccs_eco_step=OK tiles=48 parity=EXACT isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
         isa_bytes,
+        ze.slm_size,
+        ze.spill_mem_size,
         metrics.gpu_us,
-        metrics.ring_head,
         metrics.ring_tail
     );
     true
@@ -659,13 +735,14 @@ fn make_test_ai_agents() -> [AiAgentWork; 48] {
 }
 
 fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> bool {
-    let isa_bytes = match rt.load_kernel(SLOT_AI_FLOW, ai_bin, KernelConfig::simd32_rpc(0)) {
+    let isa_bytes = match rt.load_kernel(SLOT_AI_FLOW, ai_bin, KernelConfig::simd32_rpc(1024)) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_ai_flow=FAIL load {:?}", err);
             return false;
         }
     };
+    let ze = rt.kernel_ze_info(SLOT_AI_FLOW).unwrap_or_default();
 
     let agents = make_test_ai_agents();
     let mut cpu_out = [0u32; 48 * 4];
@@ -693,11 +770,112 @@ fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> bool {
     }
 
     kprintln!(
-        "[bmg]  ccs_ai_flow=OK agents=48 parity=EXACT isa={}B dt={}us ring_head={:#x} ring_tail={:#x}",
+        "[bmg]  ccs_ai_flow=OK agents=48 parity=EXACT isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
         isa_bytes,
+        ze.slm_size,
+        ze.spill_mem_size,
         metrics.gpu_us,
-        metrics.ring_head,
         metrics.ring_tail
+    );
+    true
+}
+
+/// Prove multi-walker CCS0 batching (`eco_step` + `ai_flow` chained in 1 GuC submit + 1 fence).
+fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
+    let tiles = make_test_eco_tiles();
+    let agents = make_test_ai_agents();
+    let mut eco_cpu = [0u32; 48 * 4];
+    let mut ai_cpu = [0u32; 48 * 4];
+    b70_proto::eco_step_cpu_ref(&tiles, &mut eco_cpu);
+    b70_proto::ai_flow_cpu_ref(&agents, &mut ai_cpu);
+
+    let mut eco_in = [0u32; 48 * 7];
+    for (i, t) in tiles.iter().enumerate() {
+        let b = i * 7;
+        eco_in[b] = (t.tx as u16 as u32) | ((t.tz as u16 as u32) << 16);
+        eco_in[b + 1] = t.forage;
+        eco_in[b + 2] = t.prey;
+        eco_in[b + 3] = t.pred;
+        eco_in[b + 4] = t.h_forage;
+        eco_in[b + 5] = t.h_prey;
+        eco_in[b + 6] = t.h_pred;
+    }
+    let mut ai_in = [0u32; 48 * 4];
+    for (i, a) in agents.iter().enumerate() {
+        let b = i * 4;
+        ai_in[b] = a.entity_id;
+        ai_in[b + 1] = (a.faction as u32) | ((a.role as u32) << 8) | ((a.flags as u32) << 16);
+        ai_in[b + 2] = a.x_mm as u32;
+        ai_in[b + 3] = a.z_mm as u32;
+    }
+
+    let zeros = [0u32; 48 * 4];
+    let eco_in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_ECO_IN_OFF;
+    let eco_out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_ECO_OUT_OFF;
+    let ai_in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_IN_OFF;
+    let ai_out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_OUT_OFF;
+
+    if rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_IN_OFF, &eco_in).is_err()
+        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_OUT_OFF, &zeros).is_err()
+        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_IN_OFF, &ai_in).is_err()
+        || rt.write_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_OUT_OFF, &zeros).is_err()
+    {
+        kprintln!("[bmg]  ccs_chain=FAIL vram_stage");
+        return false;
+    }
+
+    let steps = [
+        ChainStep {
+            slot: SLOT_ECO_STEP,
+            num_groups: [1, 1, 1],
+            inline_data: [
+                eco_in_va as u32,
+                (eco_in_va >> 32) as u32,
+                eco_out_va as u32,
+                (eco_out_va >> 32) as u32,
+                48,
+                0,
+                0,
+                0,
+            ],
+            indirect_data: &[],
+        },
+        ChainStep {
+            slot: SLOT_AI_FLOW,
+            num_groups: [1, 1, 1],
+            inline_data: [
+                ai_in_va as u32,
+                (ai_in_va >> 32) as u32,
+                ai_out_va as u32,
+                (ai_out_va >> 32) as u32,
+                48,
+                0,
+                0,
+                0,
+            ],
+            indirect_data: &[],
+        },
+    ];
+
+    let metrics = match rt.dispatch_chain(&steps, 2_000_000, chaos::time::now_us) {
+        Ok(m) => m,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_chain=FAIL dispatch {:?}", err);
+            return false;
+        }
+    };
+
+    let mut eco_gpu = [0u32; 48 * 4];
+    let mut ai_gpu = [0u32; 48 * 4];
+    let _ = rt.read_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_ECO_OUT_OFF, &mut eco_gpu);
+    let _ = rt.read_vram_u32(VRAM_CCS_ARENA_BASE + ARENA_AI_OUT_OFF, &mut ai_gpu);
+    if eco_gpu != eco_cpu || ai_gpu != ai_cpu {
+        kprintln!("[bmg]  ccs_chain=FAIL parity mismatch");
+        return false;
+    }
+    kprintln!(
+        "[bmg]  ccs_chain=OK walkers=2 (eco+ai) parity=EXACT dt={}us",
+        metrics.gpu_us
     );
     true
 }
@@ -796,29 +974,44 @@ const fn gemm_b_q(k: usize, n: usize) -> i32 {
     (((k * 5 + n * 11) & 7) as i32) - 4 // -4..=3
 }
 
-/// Boot Xe2 XMX DPAS FP16 GEMM benchmark (`M=N=K=1024`, 2.147 GFLOP per GEMM).
-fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
-    const M: usize = 1024;
-    const N: usize = 1024;
-    const K: usize = 1024;
-    const A_BYTES: usize = M * K * 2; // 2 MiB
-    const B_BYTES: usize = K * N * 2; // 2 MiB
-    const C_BYTES: usize = M * N * 4; // 4 MiB
-    const TOTAL_BYTES: usize = A_BYTES + B_BYTES + C_BYTES; // 8 MiB
+/// Boot Xe2 XMX DPAS FP16 GEMM benchmark (`M=N=K=2048`, 17.18 GFLOP per GEMM, 32 MiB via 2 MiB PPGTT pages).
+fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, xmx_bin: &[u8]) -> bool {
+    const M: usize = 2048;
+    const N: usize = 2048;
+    const K: usize = 2048;
+    const A_BYTES: usize = M * K * 2; // 8 MiB
+    const B_BYTES: usize = K * N * 2; // 8 MiB
+    const C_BYTES: usize = M * N * 4; // 16 MiB
+    const TOTAL_BYTES: usize = A_BYTES + B_BYTES + C_BYTES; // 32 MiB (16 x 2 MiB huge pages)
 
-    let isa_bytes = match rt.load_kernel(SLOT_XMX_GEMM, xmx_bin, KernelConfig::simd16_xmx()) {
+    // 8 SIMD16 subgroups/WG (`local=[16, 4, 2]`), 256 GRF mode, systolic XMX enabled, L1 WBP cached.
+    let xmx_cfg = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: true,
+        systolic: true,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 8,
+        max_threads: 2047,
+        local_size: [16, 4, 2],
+    };
+    let isa_bytes = match rt.load_kernel(SLOT_XMX_GEMM, xmx_bin, xmx_cfg) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_xmx_gemm=FAIL load {:?}", err);
             return false;
         }
     };
+    let ze = rt.kernel_ze_info(SLOT_XMX_GEMM).unwrap_or_default();
 
+    let pt_before = rt.pt_pages_used();
     if let Err(err) = rt.map_vram_region(GPU_VA_XMX_GEMM_BASE, VRAM_XMX_GEMM_BASE, TOTAL_BYTES, true)
     {
         kprintln!("[bmg]  ccs_xmx_gemm=FAIL ppgtt map {:?}", err);
         return false;
     }
+    let pt_after = rt.pt_pages_used();
 
     let a_vram = VRAM_XMX_GEMM_BASE;
     let b_vram = a_vram + A_BYTES as u64;
@@ -828,7 +1021,43 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
     let b_va = a_va + A_BYTES as u64;
     let c_va = b_va + B_BYTES as u64;
 
-    // Populate A[M, K] and B[K, N] in BAR2 GDDR6 VRAM (32-bit packed pairs for fast PCIe writes).
+    const SAMPLES: [(usize, usize); 32] = [
+        (0, 0),
+        (0, 1),
+        (0, 15),
+        (0, 16),
+        (0, 63),
+        (0, 64),
+        (7, 31),
+        (7, 63),
+        (8, 0),
+        (8, 48),
+        (31, 63),
+        (32, 64),
+        (63, 127),
+        (64, 128),
+        (127, 127),
+        (128, 128),
+        (255, 256),
+        (333, 777),
+        (511, 511),
+        (512, 1024),
+        (600, 123),
+        (768, 1536),
+        (1023, 1023),
+        (1024, 1024),
+        (1234, 1567),
+        (1535, 1999),
+        (1919, 1919),
+        (1920, 1920),
+        (2000, 2000),
+        (2047, 0),
+        (0, 2047),
+        (2047, 2047),
+    ];
+
+    // Populate A[M, K] and B[K, N] in BAR2 GDDR6 VRAM (32-bit packed pairs for fast PCIe writes)
+    // and clear sample coordinates of C to prove fresh GPU writes.
     let bar2 = rt.bar2_addr();
     unsafe {
         let a_ptr = (bar2 + a_vram) as usize as *mut u32;
@@ -850,15 +1079,15 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
             }
         }
         let c_ptr = (bar2 + c_vram) as usize as *mut u32;
-        for i in 0..(M * N) {
-            core::ptr::write_volatile(c_ptr.add(i), 0);
+        for &(m, n) in &SAMPLES {
+            core::ptr::write_volatile(c_ptr.add(m * N + n), 0xDEAD_BEEF);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let _ = core::ptr::read_volatile(c_ptr);
     }
 
     let dims_packed: u32 =
-        ((M / 32) as u32) | (((N / 32) as u32) << 10) | (((K / 16) as u32) << 20);
+        ((M / 128) as u32) | (((N / 128) as u32) << 10) | (((K / 16) as u32) << 20);
     let inline_data: [u32; 8] = [
         a_va as u32,
         (a_va >> 32) as u32,
@@ -870,10 +1099,10 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
         0,
     ];
     let params = DispatchParams {
-        num_groups: [(N / 32) as u32, (M / 32) as u32, 1],
+        num_groups: [(N / 128) as u32, (M / 128) as u32, 1],
         inline_data,
         indirect_data: &[],
-        max_polls: 20_000_000,
+        max_polls: 40_000_000,
     };
 
     // 1. Warm-up dispatch (brings clocks up + warms L2/L3 caches).
@@ -898,43 +1127,9 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
         }
         sum_ns = sum_ns.saturating_add(dt_ns);
     }
+    let tele_post = guc::read_gt_freq_telemetry(bar0);
 
     // 3. Verify 32 representative output elements across tile boundaries against exact CPU dot products.
-    const SAMPLES: [(usize, usize); 32] = [
-        (0, 0),
-        (0, 1),
-        (0, 15),
-        (0, 16),
-        (0, 31),
-        (0, 32),
-        (7, 15),
-        (7, 31),
-        (8, 0),
-        (8, 16),
-        (15, 15),
-        (16, 16),
-        (24, 24),
-        (31, 31),
-        (32, 0),
-        (32, 32),
-        (63, 64),
-        (100, 200),
-        (127, 255),
-        (256, 512),
-        (333, 777),
-        (511, 511),
-        (512, 512),
-        (600, 123),
-        (768, 256),
-        (888, 999),
-        (991, 991),
-        (992, 992),
-        (1000, 1000),
-        (1023, 0),
-        (0, 1023),
-        (1023, 1023),
-    ];
-
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let c_ptr = (bar2 + c_vram) as usize as *const f32;
     let mut max_err: f32 = 0.0;
@@ -965,8 +1160,7 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
         }
     }
 
-    // 2 * M * N * K FLOPs = 2,147,483,648 FLOPs.
-    // GFLOPS = flops / dt_ns; compute fixed-point tenths without float format bloat.
+    // 2 * M * N * K FLOPs = 17,179,869,184 FLOPs for 2048^3.
     let flops: u128 = 2u128 * (M as u128) * (N as u128) * (K as u128);
     let best_us = best_ns / 1_000;
     let avg_ns = sum_ns / (RUNS as u64);
@@ -977,9 +1171,12 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
     let max_err_milli = (max_err * 1000.0) as u32;
 
     kprintln!(
-        "[bmg]  ccs_xmx_gemm=OK M=N=K={} isa={}B best_dt={}us avg_dt={}us gflops={}.{} avg_gflops={}.{} (tflops={}.{:02}) max_err_milli={} samples={}",
+        "[bmg]  ccs_xmx_gemm=OK M=N=K={} isa={}B grf={} spill={} pt_delta={} best_dt={}us avg_dt={}us gflops={}.{} avg_gflops={}.{} (tflops={}.{:02}) gt={}MHz/req={}MHz/lim={:#x} max_err_milli={} samples={}",
         M,
         isa_bytes,
+        ze.grf_count,
+        ze.spill_mem_size,
+        pt_after.saturating_sub(pt_before),
         best_us,
         avg_us,
         gflops_x10 / 10,
@@ -988,6 +1185,9 @@ fn run_boot_xmx_gemm_bench(rt: &mut CcsRuntime, xmx_bin: &[u8]) -> bool {
         avg_gflops_x10 % 10,
         tflops_x100 / 100,
         tflops_x100 % 100,
+        tele_post.act_mhz,
+        tele_post.req_mhz,
+        tele_post.perf_limit_reasons,
         max_err_milli,
         SAMPLES.len()
     );

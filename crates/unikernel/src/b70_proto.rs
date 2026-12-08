@@ -462,7 +462,7 @@ pub fn ai_flow_gpu(
     let out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_AI_OUT_OFF;
 
     ccs.write_vram_u32(in_vram, &in_words[..count * 4])?;
-    let groups_x = (count as u32).div_ceil(32).max(1);
+    // `ai_flow.cl` stages all <=64 agents into 1,024 B SLM inside a single 32-lane workgroup.
     let inline_data: [u32; 8] = [
         in_va as u32,
         (in_va >> 32) as u32,
@@ -476,7 +476,7 @@ pub fn ai_flow_gpu(
     let metrics = ccs.dispatch(
         SLOT_AI_FLOW,
         &DispatchParams {
-            num_groups: [groups_x, 1, 1],
+            num_groups: [1, 1, 1],
             inline_data,
             indirect_data: &[],
             max_polls: 2_000_000,

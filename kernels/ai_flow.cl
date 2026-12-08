@@ -22,16 +22,25 @@
  * Stage onto UEFI ESP at `\EFI\INTEL\ai_flow.bin`.
  */
 
-static inline long isqrt_i64(long n) {
-    if (n <= 0L) return 0L;
-    ulong un = (ulong)n;
-    ulong x = un;
-    ulong y = (x + 1UL) >> 1;
+// Exact floor(sqrt(u)) for u < 2^24 (16,777,216) using hardware FP32 sqrt + exact integer fixup.
+static inline uint isqrt_u24(uint u) {
+    uint r = (uint)sqrt((float)u);
+    while ((r + 1u) * (r + 1u) <= u) r++;
+    while (r * r > u) r--;
+    return r;
+}
+
+// Exact 64-bit floor(sqrt(un)) using u24 fast path or clz-seeded Newton iteration.
+static inline ulong isqrt_u64(ulong un) {
+    if (un == 0UL) return 0UL;
+    if (un < 16777216UL) return (ulong)isqrt_u24((uint)un);
+    ulong x = 1UL << ((65u - (uint)clz(un)) >> 1);
+    ulong y = (x + un / x) >> 1;
     while (y < x) {
         x = y;
         y = (x + un / x) >> 1;
     }
-    return (long)x;
+    return x;
 }
 
 __attribute__((intel_reqd_sub_group_size(32)))
@@ -41,84 +50,98 @@ __kernel void ai_flow(
     __global uint *out_results,
     uint count
 ) {
-    uint i = get_group_id(0) * 32u + get_sub_group_local_id();
-    if (i >= count) return;
+    // Stage all <=64 agents once into 1,024 B SLM so the O(N^2) inner loop hits 1-cycle SLM
+    // instead of uncached GDDR6 VRAM.
+    __local uint s_ent[64];
+    __local uint s_fac[64];
+    __local int  s_x[64];
+    __local int  s_z[64];
 
-    uint ib = i * 4u;
-    uint entity_id = in_agents[ib + 0u];
-    uint fi = in_agents[ib + 1u] & 0xFFu;
-    long xi = (long)(int)in_agents[ib + 2u];
-    long zi = (long)(int)in_agents[ib + 3u];
+    uint lid = get_sub_group_local_id();
+    uint n = count > 64u ? 64u : count;
 
-    long rx = 0L;
-    long rz = 0L;
-    int best_enemy_idx = -1;
-    long best_enemy_d2 = 0x7FFFFFFFFFFFFFFFL;
-    uint allies = 0u;
-    uint enemies = 0u;
+    for (uint i = lid; i < n; i += 32u) {
+        uint ib = i * 4u;
+        s_ent[i] = in_agents[ib + 0u];
+        s_fac[i] = in_agents[ib + 1u] & 0xFFu;
+        s_x[i]   = (int)in_agents[ib + 2u];
+        s_z[i]   = (int)in_agents[ib + 3u];
+    }
 
-    for (uint j = 0u; j < count; j++) {
-        if (i == j) continue;
-        uint jb = j * 4u;
-        uint fj = in_agents[jb + 1u] & 0xFFu;
-        long xj = (long)(int)in_agents[jb + 2u];
-        long zj = (long)(int)in_agents[jb + 3u];
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 
-        long dx = xi - xj;
-        long dz = zi - zj;
-        long d2 = dx * dx + dz * dz;
+    for (uint i = lid; i < n; i += 32u) {
+        uint entity_id = s_ent[i];
+        uint fi = s_fac[i];
+        long xi = (long)s_x[i];
+        long zi = (long)s_z[i];
 
-        // Crowd separation within 2.4 m (2400 mm, d2 < 5_760_000)
-        if (d2 > 0L && d2 < 5760000L) {
-            long d_mm = isqrt_i64(d2);
-            if (d_mm < 1L) d_mm = 1L;
-            long push = (2400L - d_mm) * 512L / 2400L;
-            rx += dx * push / d_mm;
-            rz += dz * push / d_mm;
+        int rx = 0;
+        int rz = 0;
+        int best_enemy_idx = -1;
+        long best_enemy_d2 = 0x7FFFFFFFFFFFFFFFL;
+        uint allies = 0u;
+        uint enemies = 0u;
+
+        for (uint j = 0u; j < n; j++) {
+            if (i == j) continue;
+            uint fj = s_fac[j];
+            long dx = xi - (long)s_x[j];
+            long dz = zi - (long)s_z[j];
+            long d2 = dx * dx + dz * dz;
+
+            // Crowd separation within 2.4 m (2400 mm, d2 < 5_760_000 < 2^23): exact 32-bit math.
+            if (d2 > 0L && d2 < 5760000L) {
+                uint d_mm = isqrt_u24((uint)d2);
+                if (d_mm < 1u) d_mm = 1u;
+                int push = (int)(((2400u - d_mm) * 512u) / 2400u);
+                rx += ((int)dx * push) / (int)d_mm;
+                rz += ((int)dz * push) / (int)d_mm;
+            }
+            // Tactical proximity within 18 m (18_000 mm, d2 <= 324_000_000)
+            if (fi == fj) {
+                if (d2 <= 324000000L && allies < 255u) {
+                    allies += 1u;
+                }
+            } else {
+                if (d2 <= 324000000L && enemies < 255u) {
+                    enemies += 1u;
+                }
+                if (d2 < best_enemy_d2) {
+                    best_enemy_d2 = d2;
+                    best_enemy_idx = (int)j;
+                }
+            }
         }
-        // Tactical proximity within 18 m (18_000 mm, d2 <= 324_000_000)
-        if (fi == fj) {
-            if (d2 <= 324000000L && allies < 255u) {
-                allies += 1u;
-            }
-        } else {
-            if (d2 <= 324000000L && enemies < 255u) {
-                enemies += 1u;
-            }
-            if (d2 < best_enemy_d2) {
-                best_enemy_d2 = d2;
-                best_enemy_idx = (int)j;
-            }
+
+        uint dist_dm = 65535u;
+        if (best_enemy_idx >= 0) {
+            ulong d = isqrt_u64((ulong)best_enemy_d2) / 100UL;
+            if (d > 65535UL) d = 65535UL;
+            dist_dm = (uint)d;
         }
+
+        uint pflags = 0u;
+        if (enemies >= 2u && enemies > allies) {
+            pflags |= 1u;
+        }
+        if (dist_dm <= 35u) {
+            pflags |= 2u;
+        }
+
+        if (rx < -32768) rx = -32768;
+        if (rx >  32767) rx =  32767;
+        if (rz < -32768) rz = -32768;
+        if (rz >  32767) rz =  32767;
+
+        uint rx_u16  = (uint)(ushort)(short)rx;
+        uint rz_u16  = (uint)(ushort)(short)rz;
+        uint idx_u16 = (uint)(ushort)(short)best_enemy_idx;
+
+        uint ob = i * 4u;
+        out_results[ob + 0u] = entity_id;
+        out_results[ob + 1u] = rx_u16 | (rz_u16 << 16);
+        out_results[ob + 2u] = idx_u16 | (dist_dm << 16);
+        out_results[ob + 3u] = (allies & 0xFFu) | ((enemies & 0xFFu) << 8) | (pflags << 16);
     }
-
-    uint dist_dm = 65535u;
-    if (best_enemy_idx >= 0) {
-        long d = isqrt_i64(best_enemy_d2) / 100L;
-        if (d > 65535L) d = 65535L;
-        dist_dm = (uint)d;
-    }
-
-    uint pflags = 0u;
-    if (enemies >= 2u && enemies > allies) {
-        pflags |= 1u;
-    }
-    if (dist_dm <= 35u) {
-        pflags |= 2u;
-    }
-
-    if (rx < -32768L) rx = -32768L;
-    if (rx >  32767L) rx =  32767L;
-    if (rz < -32768L) rz = -32768L;
-    if (rz >  32767L) rz =  32767L;
-
-    uint rx_u16  = (uint)(ushort)(short)rx;
-    uint rz_u16  = (uint)(ushort)(short)rz;
-    uint idx_u16 = (uint)(ushort)(short)best_enemy_idx;
-
-    uint ob = i * 4u;
-    out_results[ob + 0u] = entity_id;
-    out_results[ob + 1u] = rx_u16 | (rz_u16 << 16);
-    out_results[ob + 2u] = idx_u16 | (dist_dm << 16);
-    out_results[ob + 3u] = (allies & 0xFFu) | ((enemies & 0xFFu) << 8) | (pflags << 16);
 }
