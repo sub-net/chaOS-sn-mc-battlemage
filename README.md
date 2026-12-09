@@ -41,11 +41,12 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 | Stage (`512x512`, `2800 MHz`, `spill=0`, `22,068 / 32,768 MiB` VRAM) | Measured Time | Notes |
 |---|---:|---|
 | `extract_4b` LoRA GPU pre-merge (`80` matrices, `7,020 MiB`) | `122 ms` | One-time at `ModelFinalize` |
-| Qwen3-4B text encode (`27` layers, `512` tok) | `63–70 ms` | BF16 XMX DPAS + XMX FlashAttention-2 |
-| AlphaVAE encode (`512x512` -> `1024` tok) | `912 ms` | F32 SLM-tiled conv + 256-GRF spatial attn |
-| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | `41.5 s` | `2.27x` faster than v1 (`94.4 s`); XMX FA-2 + `CFG-Zero*` + `APG` + `HiCache` |
-| 16-step `CFG=4.0` RGB part mask (`mode=edit`, default) | `17.3 s` | `2.75x` faster than v1 (`47.5 s`); pixel-aligned 3-channel mask |
-| `ConceptAttention` RGB part mask (`mode=concept`) | `1.60 s` | `29.7x` faster (`544 ms` GPU probe + color-guided bilateral upsample) |
+| Qwen3-4B text encode (`27` layers, `512` tok) | `57–59 ms` | `256x256` BF16 XMX GEMM + `Q_TILE=128` XMX FA-2 |
+| AlphaVAE encode (`512x512` -> `1024` tok) | `911 ms` | F32 SLM-tiled conv + 256-GRF spatial attn |
+| Single-stream `gemm_in` (`5120x3072x27648`, `B=2` batched) | `7.23 ms` | **`120.2 TFLOPS`** live BF16 XMX DPAS |
+| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | **`23.4 s`** | **`4.03x` faster than v1 (`94.4 s`)**; bit-exact `MAE = 0.00/255` |
+| 16-step `CFG=4.0` RGB part mask (`mode=edit`, default) | **`10.75 s`** | **`4.42x` faster than v1 (`47.5 s`)**; pixel-aligned 3-channel mask |
+| `ConceptAttention` RGB part mask (`mode=concept`) | **`1.37 s`** | **`34.7x` faster than v1** (`321 ms` GPU probe + bilateral upsample) |
 
 ## Build Kernels and Proxmox ESP Image
 
