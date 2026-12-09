@@ -1,7 +1,7 @@
 #![no_std]
 
 //! Shared `#![no_std]` binary format (`CHFLX2B7` v1), VRAM layout constants, and Ring-0 `ivshmem`
-//! RPC payloads for the `jf01` Intel Arc Pro B70 FLUX.2-klein-base-4B + AlphaVAE icon unikernel.
+//! RPC payloads for the Intel Arc Pro B70 FLUX.2-klein-base-4B + AlphaVAE icon unikernel.
 
 pub const CHFLX2_MAGIC: [u8; 8] = *b"CHFLX2B7";
 pub const CHFLX2_VERSION: u32 = 1;

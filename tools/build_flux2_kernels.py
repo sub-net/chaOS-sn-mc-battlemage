@@ -3,7 +3,7 @@
 with the hard ZEBin v1.73 zero-spill, exact GRF, <=32 B inline payload, single-.text gate.
 
 Usage:
-    ./tools/build_flux2_kernels.py --ssh jf01.corp.sub-net.at --out-dir /srv/rust-tmp/nfa/tmp/b70-flux2-fw
+    ./tools/build_flux2_kernels.py --ssh <build-host> --out-dir /tmp/b70-flux2-fw
 """
 
 from __future__ import annotations

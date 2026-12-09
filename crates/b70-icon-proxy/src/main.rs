@@ -33,12 +33,13 @@ use crate::schedule::{
 use crate::tokenizer::Qwen3Tokenizer;
 
 const MODEL_NAME: &str = "flux2-klein-base-4b-rgba";
-const GPU_LABEL: &str = "Arc Pro B70 0000:33:00.0";
+const DEFAULT_GPU_LABEL: &str = "Arc Pro B70";
 const DEFAULT_NEG_PROMPT: &str = "magic glow, glowing runes, fire, frost, ice, venom, sparkles, floating particles, neon, black comic outline, smooth digital airbrush, glossy 3D CGI, solid background, white background, black background, drop shadow, border, frame, text, letters, watermark, cropped";
 
 struct AppState {
     shm: Mutex<ShmClient>,
     tok: Qwen3Tokenizer,
+    gpu_label: String,
 }
 
 #[derive(Deserialize)]
@@ -499,9 +500,10 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
             let res = state.shm.lock().map_err(|_| "mutex".to_string()).and_then(|mut s| s.health());
             match res {
                 Ok(h) => {
+                    let gpu_json = serde_json::to_string(&state.gpu_label).unwrap_or_else(|_| "\"Arc Pro B70\"".to_string());
                     let json = format!(
-                        "{{\"gpu\":\"{}\",\"vram_used_mib\":{},\"vram_total_mib\":{},\"model\":\"{}\",\"ready\":{},\"jobs_served\":{},\"last_inference_ms\":{}}}\n",
-                        GPU_LABEL, h.vram_used_mib, h.vram_total_mib, MODEL_NAME, h.ready, h.jobs_served, h.last_infer_ms
+                        "{{\"gpu\":{},\"vram_used_mib\":{},\"vram_total_mib\":{},\"model\":\"{}\",\"ready\":{},\"jobs_served\":{},\"last_inference_ms\":{}}}\n",
+                        gpu_json, h.vram_used_mib, h.vram_total_mib, MODEL_NAME, h.ready, h.jobs_served, h.last_infer_ms
                     );
                     let status = if h.ready { "200 OK" } else { "503 Service Unavailable" };
                     write_http(&mut stream, status, "application/json", &[], json.as_bytes());
@@ -604,6 +606,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 parse_arg(&args, "--tokenizer")
                     .unwrap_or_else(|| "/srv/ai-models/flux2-klein-base-4b/tokenizer/tokenizer.json".to_string()),
             );
+            let gpu_label = parse_arg(&args, "--gpu-label")
+                .or_else(|| std::env::var("B70_ICON_GPU_LABEL").ok())
+                .unwrap_or_else(|| DEFAULT_GPU_LABEL.to_string());
 
             eprintln!("[proxy] loading tokenizer {}", tok_json.display());
             let tok = Qwen3Tokenizer::load(&tok_json, &embed_bin)?;
@@ -634,6 +639,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state = Arc::new(AppState {
                 shm: Mutex::new(client),
                 tok,
+                gpu_label,
             });
 
             let listener = TcpListener::bind(&listen)?;
@@ -650,7 +656,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         _ => {
-            eprintln!("Usage: chaos-b70-icon-proxy <status|ping|shutdown|serve> [--shm PATH] [--listen ADDR] [--model-bin PATH] [--embed-bin PATH] [--tokenizer PATH]");
+            eprintln!("Usage: chaos-b70-icon-proxy <status|ping|shutdown|serve> [--shm PATH] [--listen ADDR] [--model-bin PATH] [--embed-bin PATH] [--tokenizer PATH] [--gpu-label LABEL]");
             Ok(())
         }
     }

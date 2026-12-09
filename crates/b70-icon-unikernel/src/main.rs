@@ -2,7 +2,7 @@
 #![no_main]
 
 //! `b70-icon-unikernel`: chaOS Ring-0 PVH unikernel serving FLUX.2-klein-base-4B + AlphaVAE
-//! (4-channel native RGBA) on Intel Arc Pro B70 (`0000:33:00.0`, 32 GiB VRAM, `BMG-G31`)
+//! (4-channel native RGBA) on Intel Arc Pro B70 (32 GiB VRAM, `BMG-G31`)
 //! over lock-free `ivshmem-plain` IPC.
 
 mod dit;

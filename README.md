@@ -27,15 +27,30 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/unikernel/` — `chaos-sn-mc-battlemage` `chaOS` module (`BOOTX64.EFI` / PVH ELF): BAR0 + BAR2 probe, GuC v70.72.1 boot, 4-cslice CCS0 routing, 5-level 2 MiB PPGTT, boot parity/benchmark suite (`llm_bench.rs`), and L2 `0x88B5` + `ivshmem` service loop.
 - `crates/inference/` — `#![no_std]` Ring-0 2 MiB Unified Paged KV Pool (`PagedKvPool`), INT8 VNNI weight packers, and inline-data ABI encoders.
 - `crates/host-proxy/` — Linux host tool (`status`, `ping`, `shutdown`) sharing `chaos-ipc` over `/dev/shm`.
+- `crates/flux2-proto/` — `#![no_std]` packed weight format (`CHFLX2B7` v1), 32 GiB VRAM layout constants, and `ivshmem` RPC payloads for FLUX.2-klein-base-4B + AlphaVAE.
+- `crates/b70-icon-unikernel/` — Ring-0 PVH ELF unikernel that runs Qwen3-4B (27-layer text encoder), FLUX.2-klein-base-4B (5 double + 20 single MMDiT blocks with true CFG and `extract_4b` LoRA), and 4-channel AlphaVAE (`512x512` native 32-bit RGBA) directly on `BMG-G31` (`15.0 GiB / 32 GiB` VRAM resident).
+- `crates/b70-icon-proxy/` — Linux IPv6 HTTP/PNG host proxy (`GET /healthz`, `POST /v1/icon/generate`, `POST /v1/icon/mask`) over lock-free `ivshmem-plain`.
 - `kernels/` — 7 clean-room MIT Xe2-HPG (`bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `flash_attn_decode`, `eco_step`, `ai_flow`, `vecadd`).
-- `tools/build_kernels.py` — `ocloc` compiler wrapper with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
+- `kernels/flux2/` — 11 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
+- `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
+- `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
 - `infra/tofu/` & `infra/ansible/` — sanitized Proxmox VE VFIO + 32 GiB ReBAR + `ivshmem-plain` setup.
+
+## Measured FLUX.2-klein-4B + AlphaVAE Timings (`1x Intel Arc Pro B70 32 GB`)
+
+| Stage (`512x512`, `2800 MHz`, `spill=0`) | Measured Time | Notes |
+|---|---:|---|
+| Qwen3-4B text encode (`27` layers, `512` tok) | `63–76 ms` | BF16 XMX DPAS |
+| AlphaVAE encode (`512x512` -> `1024` tok) | `912 ms` | F32 SLM-tiled conv + 256-GRF spatial attn |
+| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | `94.4 s` | Native 32-bit RGBA (`15,048 MiB` VRAM) |
+| 16-step `CFG=4.0` RGB part-mask extraction | `47.5 s` | Alpha-locked 3-channel mask |
 
 ## Build Kernels and Proxmox ESP Image
 
 ```bash
 # Compile and verify all 7 zero-spill bmg_g31 kernels (locally or via --ssh)
-./tools/build_kernels.py --ssh gpu04 --out-dir /tmp/b70-fw
+./tools/build_kernels.py --ssh <build-host> --out-dir /tmp/b70-fw
+./tools/build_flux2_kernels.py --ssh <build-host> --out-dir /tmp/b70-flux2-fw
 cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for BMG-G31
 
 # Package UEFI GPT ESP image with GuC firmware and all 7 kernels
