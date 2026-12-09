@@ -391,7 +391,7 @@ impl<'a> GpuExec<'a> {
             pack_u32x2(v_col_off, o_col_off),
             if causal { 1 } else { 0 },
         ];
-        self.push_op(kslot::FLASH_ATTN_BF16, [ceil_div(seq_len, 32), hq, 1], &desc)
+        self.push_op(kslot::FLASH_ATTN_BF16, [ceil_div(seq_len, 128), hq, 1], &desc)
     }
 
     pub fn adaln_mod(

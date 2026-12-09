@@ -615,6 +615,15 @@ fn dit_forward_batched(
     gpu.copy_strided_bf16(d_h, d_tmp, b2_tot, D_DIM, D_DIM, 0, D_DIM, 0)?;
 
     // 4. 20 Single-Stream Blocks — 100% zero-copy batched B = 2!
+    static mut PROFILED_ONCE: bool = false;
+    let do_prof = unsafe {
+        if !PROFILED_ONCE {
+            PROFILED_ONCE = true;
+            true
+        } else {
+            false
+        }
+    };
     let sgl_shift = mod_sgl + 0 * D_BYTES;
     let sgl_scale = mod_sgl + 1 * D_BYTES;
     let sgl_gate = mod_sgl + 2 * D_BYTES;
@@ -632,6 +641,39 @@ fn dit_forward_batched(
 
         let w_sgl_in = sgl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_sgl_qkv_mlp(b));
         let w_sgl_out = sgl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_sgl_out(b));
+
+        if do_prof && b == 0 {
+            gpu.flush()?;
+            let t0 = chaos::time::now_us();
+            gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, b2_tot, D_DIM, 1e-6)?;
+            gpu.flush()?;
+            let t1 = chaos::time::now_us();
+            gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
+            gpu.flush()?;
+            let t2 = chaos::time::now_us();
+            gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nq(b)), d_qkv, b2_tot, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
+            gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nk(b)), d_qkv, b2_tot, 24, 128, 27648, 27648, 3072, 3072, false, 1e-6)?;
+            gpu.rope_4d(d_qkv, d_qkv, cos_va, sin_va, s_tot, 24, 27648, 27648, 0, 3072)?;
+            gpu.rope_4d(sgl_qkv_b1, sgl_qkv_b1, cos_va, sin_va, s_tot, 24, 27648, 27648, 0, 3072)?;
+            gpu.flush()?;
+            let t3 = chaos::time::now_us();
+            gpu.flash_attn(d_qkv, d_qkv, d_qkv, d_cat, s_tot, s_tot, 24, 24, 27648, 27648, 27648, 12288, 0, 3072, 6144, 0, false)?;
+            gpu.flash_attn(sgl_qkv_b1, sgl_qkv_b1, sgl_qkv_b1, sgl_cat_b1, s_tot, s_tot, 24, 24, 27648, 27648, 27648, 12288, 0, 3072, 6144, 0, false)?;
+            gpu.flush()?;
+            let t4 = chaos::time::now_us();
+            gpu.swiglu(d_qkv, d_cat, b2_tot, FFN_DIM, 27648, 9216, 12288, 3072)?;
+            gpu.flush()?;
+            let t5 = chaos::time::now_us();
+            gpu.gemm_maybe_lora(d_cat, w_sgl_out, d_tmp, b2_tot, D_DIM, 12288, lo(1))?;
+            gpu.gated_resid(d_h, d_tmp, sgl_gate, b2_tot, D_DIM)?;
+            gpu.flush()?;
+            let t6 = chaos::time::now_us();
+            chaos::kprintln!(
+                "[prof] sgl0 b2_tot={}: adaln={}us gemm_in={}us norm_rope={}us attn2={}us swiglu={}us gemm_out={}us",
+                b2_tot, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5
+            );
+            continue;
+        }
 
         gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, b2_tot, D_DIM, 1e-6)?;
         gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
