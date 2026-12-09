@@ -104,8 +104,8 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
             if m:
                 scratch = max(scratch, int(m.group(1)))
 
-    # Detect implicit args (anything other than arg_byvalue / arg_bypointer with arg_index >= 0)
-    implicit_args = re.findall(r"arg_type:\s*(implicit_\w+)", ze_info_text)
+    # Detect implicit args AND per_thread_payload_arguments local_id (CcsRuntime runs Emit Local = 0!)
+    implicit_args = re.findall(r"arg_type:\s*(implicit_\w+|local_id)", ze_info_text)
 
     return {
         "isa_bytes": isa_bytes,

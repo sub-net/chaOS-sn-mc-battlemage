@@ -48,7 +48,7 @@ __kernel void flux2_rope_4d_bf16(
         return;
     }
 
-    uint pair = get_local_id(1) * 16u + get_local_id(0); // 0..63
+    uint pair = get_sub_group_id() * 16u + get_sub_group_local_id(); // 0..63
     uint d0   = 2u * pair;
     float c   = C[(long)s * 128L + (long)d0];
     float sn  = S[(long)s * 128L + (long)d0];

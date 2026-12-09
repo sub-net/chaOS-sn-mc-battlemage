@@ -39,8 +39,8 @@ __kernel void vae_gn_silu_f32(
     uint hw       = H * W;
     uint elems    = ch_per_g * hw;
 
-    uint tid = get_local_id(1) * 16u + get_local_id(0);
     uint sg  = get_sub_group_id();
+    uint tid = sg * 16u + get_sub_group_local_id();
     long g_base = (long)c0 * (long)hw;
 
     float sum = 0.0f;

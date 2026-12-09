@@ -38,7 +38,7 @@ __kernel void flux2_swiglu_bf16(
     uint out_stride            = (uint)(desc[4] & 0xFFFFFFFFul);
     uint out_col_off           = (uint)(desc[4] >> 32);
 
-    uint tid = get_local_id(1) * 16u + get_local_id(0);
+    uint tid = get_sub_group_id() * 16u + get_sub_group_local_id();
     uint d   = get_group_id(0) * 128u + tid;
     uint s   = get_group_id(1);
     if (s >= seq_len || d >= H) {

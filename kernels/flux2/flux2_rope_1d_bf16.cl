@@ -44,7 +44,7 @@ __kernel void flux2_rope_1d_bf16(
         return;
     }
 
-    uint pair = get_local_id(1) * 16u + get_local_id(0); // 0..63
+    uint pair = get_sub_group_id() * 16u + get_sub_group_local_id(); // 0..63
     long base = (long)s * (long)qkv_stride;
     if (g_h < hq) {
         base += (long)q_off + (long)g_h * 128L;

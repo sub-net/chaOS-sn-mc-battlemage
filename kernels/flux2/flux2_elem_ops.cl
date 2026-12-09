@@ -51,7 +51,7 @@ __kernel void flux2_elem_ops(
     uint dst_stride  = (uint)(desc[6] & 0xFFFFFFFFul);
     uint src_col_off = (uint)(desc[6] >> 32);
 
-    uint tid = get_local_id(1) * 16u + get_local_id(0);
+    uint tid = get_sub_group_id() * 16u + get_sub_group_local_id();
     uint idx = get_group_id(0) * 128u + tid;
 
     if (op == 0u) {

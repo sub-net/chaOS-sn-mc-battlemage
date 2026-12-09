@@ -45,8 +45,8 @@ __kernel void flux2_adaln_mod_bf16(
         return;
     }
 
-    uint tid = get_local_id(1) * 16u + get_local_id(0);
     uint sg  = get_sub_group_id();
+    uint tid = sg * 16u + get_sub_group_local_id();
     long row = (long)s * (long)dim;
 
     float sum = 0.0f;

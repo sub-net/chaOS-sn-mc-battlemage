@@ -102,7 +102,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 4],
                 threads_per_tg: 16,
-                max_threads: 16,
+                max_threads: 2047,
                 large_grf: true,
                 systolic: true,
                 l1_uncached: false,
@@ -117,7 +117,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -132,7 +132,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -147,7 +147,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -162,7 +162,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -177,7 +177,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -192,7 +192,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 8, 1],
                 threads_per_tg: 8,
-                max_threads: 8,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -207,7 +207,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 8, 1],
                 threads_per_tg: 8,
-                max_threads: 8,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -222,7 +222,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -237,7 +237,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 8, 1],
                 threads_per_tg: 8,
-                max_threads: 8,
+                max_threads: 2047,
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
@@ -252,7 +252,7 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 simd: SimdWidth::Simd16,
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
-                max_threads: 4,
+                max_threads: 2047,
                 large_grf: true,
                 systolic: false,
                 l1_uncached: false,
@@ -628,6 +628,7 @@ impl Module for B70IconModule {
                             let dt_us = time::now_us().saturating_sub(t0) as u32;
                             match res {
                                 Ok(()) => {
+                                    kprintln!("[qwen3] slot={} len={} done in {} us", slot, valid_len, dt_us);
                                     let mut p = [0u8; 8];
                                     wr_u32(&mut p, 0, dt_us);
                                     Message::new(MsgType::ModelAck, msg.seq, &p)
@@ -657,6 +658,7 @@ impl Module for B70IconModule {
                                 match res {
                                     Ok(()) => {
                                         ref_lens[ref_slot] = (height / 16) * (width / 16);
+                                        kprintln!("[vae_enc] slot={} {}x{} ({} tok) done in {} us", ref_slot, width, height, ref_lens[ref_slot], dt_us);
                                         let mut p = [0u8; 8];
                                         wr_u32(&mut p, 0, dt_us);
                                         wr_u32(&mut p, 4, ref_lens[ref_slot]);

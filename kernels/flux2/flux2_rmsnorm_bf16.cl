@@ -50,8 +50,8 @@ __kernel void flux2_rmsnorm_bf16(
         return;
     }
 
-    uint tid = get_local_id(1) * 16u + get_local_id(0);
     uint sg  = get_sub_group_id();
+    uint tid = sg * 16u + get_sub_group_local_id();
     long x_base = (long)s * (long)x_stride + (long)x_col_off + (long)h * (long)dim;
     long o_base = (long)s * (long)out_stride + (long)out_col_off + (long)h * (long)dim;
 

@@ -38,8 +38,8 @@ __kernel void vae_spatial_f32(
         uint W_in = a3;
         uint H_o  = H_in * 2u;
         uint W_o  = W_in * 2u;
-        uint ox   = get_group_id(0) * 16u + get_local_id(0);
-        uint oy   = get_group_id(1) * 4u  + get_local_id(1);
+        uint ox   = get_group_id(0) * 16u + get_sub_group_local_id();
+        uint oy   = get_group_id(1) * 4u  + get_sub_group_id();
         uint c    = get_group_id(2);
         if (ox >= W_o || oy >= H_o || c >= C) return;
         __global const float *inp = (__global const float *)p0;
@@ -136,7 +136,7 @@ __kernel void vae_spatial_f32(
     } else if (op == 2u) {
         uint Hp = a1;
         uint Wp = a2;
-        uint s  = get_group_id(0) * 64u + get_local_id(1) * 16u + get_local_id(0);
+        uint s  = get_group_id(0) * 64u + get_sub_group_id() * 16u + get_sub_group_local_id();
         if (s >= Hp * Wp) return;
         uint hp = s / Wp;
         uint wp = s % Wp;
@@ -164,7 +164,7 @@ __kernel void vae_spatial_f32(
     } else if (op == 3u) {
         uint Hp = a1;
         uint Wp = a2;
-        uint s  = get_group_id(0) * 64u + get_local_id(1) * 16u + get_local_id(0);
+        uint s  = get_group_id(0) * 64u + get_sub_group_id() * 16u + get_sub_group_local_id();
         if (s >= Hp * Wp) return;
         uint hp = s / Wp;
         uint wp = s % Wp;

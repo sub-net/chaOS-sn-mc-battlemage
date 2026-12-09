@@ -32,8 +32,8 @@ __kernel void vae_conv2d_f32(
     int ksize  = (int)(desc[8] & 0xFFFFFFFFul);
     int stride = (int)(desc[8] >> 32);
 
-    int lx  = (int)get_local_id(0);
-    int ly  = (int)get_local_id(1);
+    int lx  = (int)get_sub_group_local_id();
+    int ly  = (int)get_sub_group_id();
     int tid = ly * 16 + lx;
     int gx0 = (int)get_group_id(0) * 16;
     int gy0 = (int)get_group_id(1) * 8;
