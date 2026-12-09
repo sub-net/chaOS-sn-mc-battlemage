@@ -207,6 +207,8 @@ impl<'a> GpuExec<'a> {
     }
 
     /// BF16 XMX DPAS GEMM: `C[M, N] = A[M, K] @ B[K, N]` (with strides/offsets & flags).
+    /// Automatically dispatches to the 256x256 swizzled + prefetched + 2D-block-write kernel
+    /// whenever `M, N % 256 == 0`, `K % 32 == 0`, and tensors are contiguous BF16 without accumulate.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(
         &mut self,
@@ -223,6 +225,22 @@ impl<'a> GpuExec<'a> {
         c_col_off: u32,
         a_col_off: u32,
     ) -> Result<(), CcsError> {
+        let can_256 = m >= 256
+            && (m & 255) == 0
+            && n >= 256
+            && (n & 255) == 0
+            && k >= 32
+            && (k & 31) == 0
+            && flags == 0
+            && c_col_off == 0
+            && a_col_off == 0
+            && (lda == 0 || lda == k)
+            && (ldb == 0 || ldb == n)
+            && (ldc == 0 || ldc == n);
+        if can_256 {
+            let desc = [a_va, b_va, c_va, pack_u32x2(m, n), k as u64];
+            return self.push_op(kslot::GEMM_BF16_256, [n / 256, m / 256, 1], &desc);
+        }
         let desc = [
             a_va,
             b_va,

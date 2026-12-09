@@ -28,7 +28,7 @@ pub const VRAM_MERGED_BASE: u64 = 0x0000_0004_8000_0000; // 18 GiB offset
 pub const GPU_VA_MERGED_BASE: u64 = 0x0000_0030_0000_0000;
 pub const MERGED_ARENA_BYTES: usize = 7_680 * 1024 * 1024; // 7.5 GiB (2 MiB aligned)
 
-/// Kernel slot indices inside `CcsRuntime` (`0..11`).
+/// Kernel slot indices inside `CcsRuntime` (`0..12`).
 pub mod kslot {
     pub const GEMM_BF16: usize = 0;
     pub const RMSNORM_BF16: usize = 1;
@@ -41,7 +41,8 @@ pub mod kslot {
     pub const VAE_GN_SILU: usize = 8;
     pub const VAE_CONV2D: usize = 9;
     pub const VAE_SPATIAL: usize = 10;
-    pub const COUNT: usize = 11;
+    pub const GEMM_BF16_256: usize = 11;
+    pub const COUNT: usize = 12;
 }
 
 /// Fixed tensor table indices inside `CHFLX2B7` (must match `tools/pack_flux2_b70.py` 1:1).

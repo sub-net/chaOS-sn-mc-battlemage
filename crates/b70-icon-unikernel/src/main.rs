@@ -264,6 +264,21 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 num_barriers_enc: 0,
             },
         ),
+        (
+            kslot::GEMM_BF16_256,
+            "flux2_gemm_bf16_256.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 4],
+                threads_per_tg: 32,
+                max_threads: 2047,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
     ];
 
     for (slot, name, cfg) in table {
