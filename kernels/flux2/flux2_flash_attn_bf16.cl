@@ -78,11 +78,10 @@ __kernel void flux2_flash_attn_bf16(
     uint q_row_base = q_wg_base + sg * 8u;
     uint kv_limit   = causal ? min(q_wg_base + 32u, valid_kv_len) : valid_kv_len;
 
-    // 16 KiB SLM (XOR-swizzled K^T for zero bank conflicts on both coalesced write and DPAS read):
-    //   smem_k[dp * 32 + (r ^ (dp & 31))]: packs (K[r, 2*dp], K[r, 2*dp+1]), dp in 0..63, r in 0..31
-    //   smem_v[kp * 128 + d]:              packs (V[2*kp, d], V[2*kp+1, d]), kp in 0..15, d in 0..127
-    __local uint smem_k[64 * 32];
-    __local uint smem_v[16 * 128];
+    // 8.4 KiB SLM (stride 33 is coprime to 32 banks => zero bank conflicts on BOTH write and DPAS read):
+    //   smem_k[dp * 33 + r]: packs (K[r, 2*dp], K[r, 2*dp+1]) for dp in 0..63, r in 0..31.
+    // V_tile bypasses SLM completely via hardware L1-cached `intel_sub_group_2d_block_read_transform_16b_16r16x2c`!
+    __local uint smem_k[64 * 33];
 
     // Load Q[q_row_base + 0..7, 0..127] into 8 short8 registers (q[dk].s{r} in lane l = Q[row+r, dk*16+l])
     long q_head_off = (long)q_col_off + (long)head * 128L;
@@ -125,75 +124,63 @@ __kernel void flux2_flash_attn_bf16(
     const float scale_log2e = 0.12751742388673044f;
 
     long k_head_off = (long)k_col_off + (long)kv_head * 128L;
-    long v_head_off = (long)v_col_off + (long)kv_head * 128L;
+    __global const ushort *V_head = V + (long)v_col_off + (long)kv_head * 128L;
+    int v_w = 128 * 2;
+    int v_h = (int)valid_kv_len;
+    int v_p = (int)v_stride * 2;
 
     __attribute__((opencl_unroll_hint(1)))
     for (uint k_tile = 0u; k_tile < kv_limit; k_tile += 32u) {
-        // 1. Coalesced 64 B cache-line load of K_tile [32, 128] -> smem_k[64 * 32] (already VNNI-packed!)
-        //    Each subgroup loads 8 rows; lanes 0..15 read 16 contiguous uints (64 B) per row.
+        // 1. Coalesced 64 B cache-line load of K_tile [32, 128] -> smem_k[64 * 33] (bank-conflict-free)
         __attribute__((opencl_unroll_hint(1)))
         for (uint i = 0u; i < 8u; ++i) {
             uint r  = sg * 8u + i;
             uint gk = k_tile + r;
             if (gk < valid_kv_len) {
                 __global const uint *kr = (__global const uint *)(K + (long)gk * (long)k_stride + k_head_off);
-                smem_k[( 0u + lane) * 32u + r] = kr[ 0u + lane];
-                smem_k[(16u + lane) * 32u + r] = kr[16u + lane];
-                smem_k[(32u + lane) * 32u + r] = kr[32u + lane];
-                smem_k[(48u + lane) * 32u + r] = kr[48u + lane];
+                smem_k[( 0u + lane) * 33u + r] = kr[ 0u + lane];
+                smem_k[(16u + lane) * 33u + r] = kr[16u + lane];
+                smem_k[(32u + lane) * 33u + r] = kr[32u + lane];
+                smem_k[(48u + lane) * 33u + r] = kr[48u + lane];
             } else {
-                smem_k[( 0u + lane) * 32u + r] = 0u;
-                smem_k[(16u + lane) * 32u + r] = 0u;
-                smem_k[(32u + lane) * 32u + r] = 0u;
-                smem_k[(48u + lane) * 32u + r] = 0u;
+                smem_k[( 0u + lane) * 33u + r] = 0u;
+                smem_k[(16u + lane) * 33u + r] = 0u;
+                smem_k[(32u + lane) * 33u + r] = 0u;
+                smem_k[(48u + lane) * 33u + r] = 0u;
             }
         }
 
-        // 2. Coalesced 64 B cache-line load of V_tile [32, 128] -> smem_v[16 * 128] (VNNI-packed row pairs)
-        //    Each subgroup loads 4 row-pairs; lanes 0..15 read 16 contiguous uints (64 B) per row.
-        __attribute__((opencl_unroll_hint(1)))
-        for (uint i = 0u; i < 4u; ++i) {
-            uint kp  = sg * 4u + i;
-            uint gv0 = k_tile + kp * 2u;
-            uint gv1 = gv0 + 1u;
-            __global const uint *vr0 = (__global const uint *)(V + (long)gv0 * (long)v_stride + v_head_off);
-            __global const uint *vr1 = (__global const uint *)(V + (long)gv1 * (long)v_stride + v_head_off);
-            uint v_base = kp * 128u;
-            __attribute__((opencl_unroll_hint(1)))
-            for (uint c = 0u; c < 4u; ++c) {
-                uint idx_u = c * 16u + lane;
-                uint u0 = (gv0 < valid_kv_len) ? vr0[idx_u] : 0u;
-                uint u1 = (gv1 < valid_kv_len) ? vr1[idx_u] : 0u;
-                uint d0 = idx_u * 2u;
-                smem_v[v_base + d0     ] = (u0 & 0xFFFFu) | ((u1 & 0xFFFFu) << 16);
-                smem_v[v_base + d0 + 1u] = (u0 >> 16)     | (u1 & 0xFFFF0000u);
-            }
+        // Prefetch V_tile into L1 cache cooperatively while waiting on smem_k barrier
+        {
+            int vc = (int)(sg * 32u);
+            intel_sub_group_2d_block_prefetch_16b_16r16x2c((__global void *)V_head, v_w, v_h, v_p, (int2)(vc, (int)k_tile));
+            intel_sub_group_2d_block_prefetch_16b_16r16x2c((__global void *)V_head, v_w, v_h, v_p, (int2)(vc, (int)(k_tile + 16u)));
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // 3. Q[8, 128] @ K_tile^T[128, 32] -> s0[8, 16], s1[8, 16] via 16 XMX BF16 DPAS ops
+        // 2. Q[8, 128] @ K_tile^T[128, 32] -> s0[8, 16], s1[8, 16] via 16 XMX BF16 DPAS ops
         float8 s0 = (float8)(0.0f);
         float8 s1 = (float8)(0.0f);
         #define QK_STEP(QREG, DP_BASE) do { \
             int8 _b0 = as_int8((uint8)( \
-                smem_k[((DP_BASE) + 0u) * 32u + lane], \
-                smem_k[((DP_BASE) + 1u) * 32u + lane], \
-                smem_k[((DP_BASE) + 2u) * 32u + lane], \
-                smem_k[((DP_BASE) + 3u) * 32u + lane], \
-                smem_k[((DP_BASE) + 4u) * 32u + lane], \
-                smem_k[((DP_BASE) + 5u) * 32u + lane], \
-                smem_k[((DP_BASE) + 6u) * 32u + lane], \
-                smem_k[((DP_BASE) + 7u) * 32u + lane])); \
+                smem_k[((DP_BASE) + 0u) * 33u + lane], \
+                smem_k[((DP_BASE) + 1u) * 33u + lane], \
+                smem_k[((DP_BASE) + 2u) * 33u + lane], \
+                smem_k[((DP_BASE) + 3u) * 33u + lane], \
+                smem_k[((DP_BASE) + 4u) * 33u + lane], \
+                smem_k[((DP_BASE) + 5u) * 33u + lane], \
+                smem_k[((DP_BASE) + 6u) * 33u + lane], \
+                smem_k[((DP_BASE) + 7u) * 33u + lane])); \
             int8 _b1 = as_int8((uint8)( \
-                smem_k[((DP_BASE) + 0u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 1u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 2u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 3u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 4u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 5u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 6u) * 32u + 16u + lane], \
-                smem_k[((DP_BASE) + 7u) * 32u + 16u + lane])); \
+                smem_k[((DP_BASE) + 0u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 1u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 2u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 3u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 4u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 5u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 6u) * 33u + 16u + lane], \
+                smem_k[((DP_BASE) + 7u) * 33u + 16u + lane])); \
             s0 = intel_sub_group_bf16_bf16_matrix_mad_k16((QREG), _b0, s0); \
             s1 = intel_sub_group_bf16_bf16_matrix_mad_k16((QREG), _b1, s1); \
         } while (0)
@@ -211,7 +198,7 @@ __kernel void flux2_flash_attn_bf16(
         s0 *= scale_log2e;
         s1 *= scale_log2e;
 
-        // 4. Mask invalid/causal keys and run online softmax across all 8 query rows
+        // 3. Mask invalid/causal keys and run online softmax across all 8 query rows
         uint k0_idx = k_tile + lane;
         uint k1_idx = k_tile + 16u + lane;
         ushort pa0_arr[8], pa1_arr[8];
@@ -252,32 +239,28 @@ __kernel void flux2_flash_attn_bf16(
             pa1_arr[0], pa1_arr[1], pa1_arr[2], pa1_arr[3],
             pa1_arr[4], pa1_arr[5], pa1_arr[6], pa1_arr[7]));
 
-        // 5. O[8, 128] += P[8, 32] @ V_tile[32, 128] via 16 XMX BF16 DPAS ops
-        #define PV_STEP(OREG, COL_BASE) do { \
-            uint _col = (COL_BASE) + lane; \
-            int8 _v0 = as_int8((uint8)( \
-                smem_v[ 0u * 128u + _col], smem_v[ 1u * 128u + _col], \
-                smem_v[ 2u * 128u + _col], smem_v[ 3u * 128u + _col], \
-                smem_v[ 4u * 128u + _col], smem_v[ 5u * 128u + _col], \
-                smem_v[ 6u * 128u + _col], smem_v[ 7u * 128u + _col])); \
-            int8 _v1 = as_int8((uint8)( \
-                smem_v[ 8u * 128u + _col], smem_v[ 9u * 128u + _col], \
-                smem_v[10u * 128u + _col], smem_v[11u * 128u + _col], \
-                smem_v[12u * 128u + _col], smem_v[13u * 128u + _col], \
-                smem_v[14u * 128u + _col], smem_v[15u * 128u + _col])); \
-            (OREG) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0, _v0, (OREG)); \
-            (OREG) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1, _v1, (OREG)); \
+        // 4. O[8, 128] += P[8, 32] @ V_tile[32, 128] via hardware 2D block transform reads (ZERO SLM!)
+        #define PV_PAIR(OREG0, OREG1, COL_BASE) do { \
+            uint _va[16], _vb[16]; \
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c( \
+                (__global void *)V_head, v_w, v_h, v_p, (int2)((COL_BASE), (int)k_tile), _va); \
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c( \
+                (__global void *)V_head, v_w, v_h, v_p, (int2)((COL_BASE), (int)(k_tile + 16u)), _vb); \
+            int8 _va0 = as_int8(vload8(0, &_va[0])); \
+            int8 _va1 = as_int8(vload8(0, &_va[8])); \
+            (OREG0) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0, _va0, (OREG0)); \
+            (OREG1) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0, _va1, (OREG1)); \
+            int8 _vb0 = as_int8(vload8(0, &_vb[0])); \
+            int8 _vb1 = as_int8(vload8(0, &_vb[8])); \
+            (OREG0) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1, _vb0, (OREG0)); \
+            (OREG1) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1, _vb1, (OREG1)); \
         } while (0)
 
-        PV_STEP(o0,   0u);
-        PV_STEP(o1,  16u);
-        PV_STEP(o2,  32u);
-        PV_STEP(o3,  48u);
-        PV_STEP(o4,  64u);
-        PV_STEP(o5,  80u);
-        PV_STEP(o6,  96u);
-        PV_STEP(o7, 112u);
-        #undef PV_STEP
+        PV_PAIR(o0, o1,  0);
+        PV_PAIR(o2, o3, 32);
+        PV_PAIR(o4, o5, 64);
+        PV_PAIR(o6, o7, 96);
+        #undef PV_PAIR
 
         barrier(CLK_LOCAL_MEM_FENCE);
     }
