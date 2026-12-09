@@ -38,12 +38,14 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 
 ## Measured FLUX.2-klein-4B + AlphaVAE Timings (`1x Intel Arc Pro B70 32 GB`)
 
-| Stage (`512x512`, `2800 MHz`, `spill=0`) | Measured Time | Notes |
+| Stage (`512x512`, `2800 MHz`, `spill=0`, `22,068 / 32,768 MiB` VRAM) | Measured Time | Notes |
 |---|---:|---|
-| Qwen3-4B text encode (`27` layers, `512` tok) | `63–76 ms` | BF16 XMX DPAS |
+| `extract_4b` LoRA GPU pre-merge (`80` matrices, `7,020 MiB`) | `122 ms` | One-time at `ModelFinalize` |
+| Qwen3-4B text encode (`27` layers, `512` tok) | `63–70 ms` | BF16 XMX DPAS + XMX FlashAttention-2 |
 | AlphaVAE encode (`512x512` -> `1024` tok) | `912 ms` | F32 SLM-tiled conv + 256-GRF spatial attn |
-| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | `94.4 s` | Native 32-bit RGBA (`15,048 MiB` VRAM) |
-| 16-step `CFG=4.0` RGB part-mask extraction | `47.5 s` | Alpha-locked 3-channel mask |
+| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | `41.5 s` | `2.27x` faster than v1 (`94.4 s`); XMX FA-2 + `CFG-Zero*` + `APG` + `HiCache` |
+| 16-step `CFG=4.0` RGB part mask (`mode=edit`, default) | `17.3 s` | `2.75x` faster than v1 (`47.5 s`); pixel-aligned 3-channel mask |
+| `ConceptAttention` RGB part mask (`mode=concept`) | `1.60 s` | `29.7x` faster (`544 ms` GPU probe + color-guided bilateral upsample) |
 
 ## Build Kernels and Proxmox ESP Image
 
