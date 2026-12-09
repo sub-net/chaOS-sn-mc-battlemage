@@ -23,10 +23,10 @@ use chaos_ipc::GuestState;
 use serde::Deserialize;
 
 use crate::image_ops::{
-    decode_rgba, encode_rgba_png, estimate_border_plate, nchw_f32_to_rgba, refine_rgb_part_mask,
-    rgba_to_nchw_f32, tight_crop_premul_lanczos,
+    concept_scores_to_rgb_mask, decode_rgba, encode_rgba_png, estimate_border_plate,
+    nchw_f32_to_rgba, refine_rgb_part_mask, rgba_to_nchw_f32, tight_crop_premul_lanczos,
 };
-use crate::ipc::ShmClient;
+use crate::ipc::{DenoiseOptions, ShmClient};
 use crate::schedule::{
     build_rope_4d, build_sigmas, build_timestep_projs_bf16, sample_gaussian_noise,
 };
@@ -65,6 +65,18 @@ struct GenerateReq {
     extract_rgba: bool,
     #[serde(default)]
     downsample_128: bool,
+    #[serde(default = "default_true")]
+    cfg_zero_star: bool,
+    #[serde(default = "default_true")]
+    apg: bool,
+    #[serde(default = "default_apg_eta")]
+    apg_eta: f32,
+    #[serde(default = "default_true")]
+    limited_cfg: bool,
+    #[serde(default = "default_true")]
+    hicache: bool,
+    #[serde(default = "default_cache_interval")]
+    cache_interval: u32,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +90,8 @@ struct MaskReq {
     steps: u32,
     #[serde(default = "default_cfg")]
     cfg_scale: f32,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -96,6 +110,8 @@ fn default_mask_steps() -> u32 { 16 }
 fn default_seed() -> u64 { 42 }
 fn default_size() -> u32 { 512 }
 fn default_true() -> bool { true }
+fn default_apg_eta() -> f32 { 0.25 }
+fn default_cache_interval() -> u32 { 2 }
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.strip_prefix("data:image/png;base64,").unwrap_or(s);
@@ -194,13 +210,15 @@ fn run_flux2_pass(
     steps: u32,
     cfg_scale: f32,
     seed: u64,
-    use_lora: bool,
-) -> Result<(image::RgbaImage, u32), String> {
+    opts: DenoiseOptions,
+) -> Result<(image::RgbaImage, u32, u32, u32), String> {
     let w = (width / 16).max(4) * 16;
     let h = (height / 16).max(4) * 16;
     let hp = h / 16;
     let wp = w / 16;
     let do_cfg = cfg_scale > 1.001;
+    let mut opts = opts;
+    opts.do_cfg = do_cfg;
 
     // 1. Encode positive prompt (and negative prompt if CFG enabled)
     let (pos_ids, pos_len) = tok.encode_flux2_prompt(prompt);
@@ -228,14 +246,13 @@ fn run_flux2_pass(
     let (rope_cos, rope_sin) = build_rope_4d(hp, wp, &ref_shapes);
     let noise = sample_gaussian_noise(s_noise * 128, seed);
 
-    let (decoded_f32, gpu_ms) = shm.denoise_and_decode(
+    let res = shm.denoise_and_decode(
         w,
         h,
         steps,
         refs.len() as u32,
         cfg_scale,
-        use_lora,
-        do_cfg,
+        opts,
         &noise,
         &rope_cos,
         &rope_sin,
@@ -243,13 +260,35 @@ fn run_flux2_pass(
         &t_projs,
     )?;
 
-    Ok((nchw_f32_to_rgba(&decoded_f32, w, h), gpu_ms))
+    Ok((
+        nchw_f32_to_rgba(&res.rgba_f32, w, h),
+        res.gpu_ms,
+        res.full_dit_calls,
+        res.cached_dit_calls,
+    ))
 }
 
-fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u64, u32), String> {
+fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u64, u32, u32, u32), String> {
     let t0 = Instant::now();
-    let (prompt, neg_prompt, style_ref, sil_ref, cfg_scale, steps, seed, width, height, extract_rgba, downsample_128) =
-        if ct.starts_with("multipart/form-data") {
+    let (
+        prompt,
+        neg_prompt,
+        style_ref,
+        sil_ref,
+        cfg_scale,
+        steps,
+        seed,
+        width,
+        height,
+        extract_rgba,
+        downsample_128,
+        cfg_zero_star,
+        apg,
+        apg_eta,
+        limited_cfg,
+        hicache,
+        cache_interval,
+    ) = if ct.starts_with("multipart/form-data") {
             let boundary = ct
                 .split("boundary=")
                 .nth(1)
@@ -257,6 +296,9 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
                 .ok_or("missing multipart boundary")?;
             let parts = parse_multipart(body, boundary);
             let get_str = |k: &str| parts.get(k).map(|b| String::from_utf8_lossy(b).trim().to_string());
+            let get_bool = |k: &str, def: bool| {
+                get_str(k).map(|s| s != "false" && s != "0").unwrap_or(def)
+            };
             let prompt = get_str("prompt").ok_or("missing prompt")?;
             let neg = get_str("negative_prompt").unwrap_or_else(|| DEFAULT_NEG_PROMPT.to_string());
             let style = match parts.get("style_anchor_png") {
@@ -272,9 +314,15 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
             let seed = get_str("seed").and_then(|s| s.parse().ok()).unwrap_or(42);
             let width = get_str("width").and_then(|s| s.parse().ok()).unwrap_or(512);
             let height = get_str("height").and_then(|s| s.parse().ok()).unwrap_or(512);
-            let ext = get_str("extract_rgba").map(|s| s != "false" && s != "0").unwrap_or(true);
-            let ds = get_str("downsample_128").map(|s| s == "true" || s == "1").unwrap_or(false);
-            (prompt, neg, style, sil, cfg, steps, seed, width, height, ext, ds)
+            let ext = get_bool("extract_rgba", true);
+            let ds = get_bool("downsample_128", false);
+            let cz = get_bool("cfg_zero_star", true);
+            let ap = get_bool("apg", true);
+            let eta = get_str("apg_eta").and_then(|s| s.parse().ok()).unwrap_or(0.25);
+            let lc = get_bool("limited_cfg", true);
+            let hc = get_bool("hicache", true);
+            let ci = get_str("cache_interval").and_then(|s| s.parse().ok()).unwrap_or(2);
+            (prompt, neg, style, sil, cfg, steps, seed, width, height, ext, ds, cz, ap, eta, lc, hc, ci)
         } else {
             let req: GenerateReq =
                 serde_json::from_slice(body).map_err(|e| format!("parse JSON: {e}"))?;
@@ -301,6 +349,12 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
                 req.height,
                 req.extract_rgba,
                 req.downsample_128,
+                req.cfg_zero_star,
+                req.apg,
+                req.apg_eta,
+                req.limited_cfg,
+                req.hicache,
+                req.cache_interval,
             )
         };
 
@@ -314,8 +368,19 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
 
     let mut shm = state.shm.lock().map_err(|_| "shm mutex poisoned")?;
 
-    // Stage 1: Undistilled FLUX.2-klein-base-4B with true CFG negative prompts
-    let (stage1_img, _ms1) = run_flux2_pass(
+    // Stage 1: Undistilled FLUX.2-klein-base-4B with CFG-Zero* + APG + Limited-Interval CFG + HiCache
+    let s1_opts = DenoiseOptions {
+        use_lora: false,
+        do_cfg: cfg_scale > 1.001,
+        cfg_zero_star,
+        use_apg: apg,
+        apg_eta,
+        limited_cfg,
+        use_hicache: hicache,
+        cache_interval,
+        concept_len: 0,
+    };
+    let (stage1_img, _ms1, full1, cached1) = run_flux2_pass(
         &mut shm,
         &state.tok,
         &prompt,
@@ -326,18 +391,30 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
         steps,
         cfg_scale,
         seed,
-        false,
+        s1_opts,
     )?;
 
-    // Stage 2: Native straight 32-bit RGBA via 6-step extract_4b LoRA + AlphaVAE
+    // Stage 2: Native straight 32-bit RGBA via 6-step pre-merged extract_4b LoRA + AlphaVAE
+    let mut full_total = full1;
+    let mut cached_total = cached1;
     let mut final_img = if extract_rgba {
         let plate = estimate_border_plate(&stage1_img);
-        // Ensure Stage 1 composite is opaque over its background for extract_4b
         let comp = image::RgbaImage::from_fn(stage1_img.width(), stage1_img.height(), |x, y| {
             let p = stage1_img.get_pixel(x, y).0;
             image::Rgba([p[0], p[1], p[2], 255])
         });
-        let (rgba_img, _ms2) = run_flux2_pass(
+        let s2_opts = DenoiseOptions {
+            use_lora: true,
+            do_cfg: true,
+            cfg_zero_star: false,
+            use_apg: false,
+            apg_eta: 1.0,
+            limited_cfg: false,
+            use_hicache: false,
+            cache_interval: 1,
+            concept_len: 0,
+        };
+        let (rgba_img, _ms2, full2, cached2) = run_flux2_pass(
             &mut shm,
             &state.tok,
             "Foreground",
@@ -348,8 +425,10 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
             6,
             4.0,
             seed,
-            true,
+            s2_opts,
         )?;
+        full_total += full2;
+        cached_total += cached2;
         rgba_img
     } else {
         stage1_img
@@ -363,13 +442,13 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
 
     let png = encode_rgba_png(&final_img)?;
     let elapsed_ms = t0.elapsed().as_millis() as u32;
-    Ok((png, seed, elapsed_ms))
+    Ok((png, seed, elapsed_ms, full_total, cached_total))
 }
 
-fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32), String> {
+fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32, &'static str), String> {
     let t0 = Instant::now();
-    let (base_img, labels, seed, steps, cfg_scale) = if ct.starts_with("image/png") {
-        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32)
+    let (base_img, labels, seed, steps, cfg_scale, mode_str) = if ct.starts_with("image/png") {
+        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32, "concept".to_string())
     } else if ct.starts_with("multipart/form-data") {
         let boundary = ct
             .split("boundary=")
@@ -385,7 +464,11 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32)
             .get("part_labels")
             .and_then(|b| serde_json::from_slice::<PartLabels>(b).ok())
             .unwrap_or_default();
-        (decode_rgba(img_bytes)?, labels, 42u64, 16u32, 4.0f32)
+        let mode = parts
+            .get("mode")
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .unwrap_or_else(|| "concept".to_string());
+        (decode_rgba(img_bytes)?, labels, 42u64, 16u32, 4.0f32, mode)
     } else {
         let req: MaskReq = serde_json::from_slice(body).map_err(|e| format!("parse JSON: {e}"))?;
         let img = decode_rgba(&b64_decode(&req.image_png)?)?;
@@ -395,55 +478,106 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32)
             req.seed,
             req.steps,
             req.cfg_scale,
+            req.mode.unwrap_or_else(|| "concept".to_string()),
         )
     };
 
     let r_lbl = labels
         .r
         .as_deref()
-        .unwrap_or("primary metal blade, hammer head, mace head, axe head, pick head, spikes, pommel cap, or central shield boss");
+        .unwrap_or("forged steel blade, hammer head, mace head, axe head, pick head, spikes, pommel, central shield boss");
     let g_lbl = labels
         .g
         .as_deref()
-        .unwrap_or("secondary metal fittings, crossguard, collar, ferrule, binding bands, or outer shield rim");
+        .unwrap_or("metal fittings, crossguard, collar, ferrule, binding bands, rivets, outer shield rim");
     let b_lbl = labels
         .b
         .as_deref()
-        .unwrap_or("wooden shaft, wooden handle, leather grip wrap, or wooden shield plank face");
-
-    // Use hue-aligned proxy colors for FLUX.2 editing (cool steel -> BLUE, fittings -> GREEN,
-    // warm wood/leather -> RED), then swap B<->R in refine_rgb_part_mask back to the NFA
-    // contract (R=primary metal, G=secondary fittings/rim, B=wood/grip/shield-face).
-    let seg_prompt = format!(
-        "Exact pixel-aligned flat 3-color semantic segmentation mask of the object in image 1 on a pure solid black #000000 background. Keep the EXACT identical silhouette and pixel alignment. Paint ALL metal parts ({r_lbl}) in flat pure solid bright BLUE (#0000FF). Paint ONLY the {g_lbl} in flat pure solid bright GREEN (#00FF00). Paint ALL wooden and leather parts ({b_lbl}) in flat pure solid bright RED (#FF0000). Completely flat unshaded 3-color segmentation mask, zero lighting, zero texture, zero shading, zero gradients."
-    );
-    let seg_neg = "shading, highlights, shadows, oil paint texture, realistic lighting, gradients, grey, white background, shifted silhouette, extra parts, blur, glow, text";
-
-    // Composite base RGBA over dark neutral plate at 512x512 for FLUX.2 reference conditioning
-    let comp_512 = {
-        let nchw = rgba_to_nchw_f32(&base_img, 512, 512, Some([16, 16, 16]));
-        nchw_f32_to_rgba(&nchw, 512, 512)
-    };
+        .unwrap_or("wooden shaft, wooden handle, leather grip wrap, wooden shield planks");
 
     let mut shm = state.shm.lock().map_err(|_| "shm mutex poisoned")?;
-    let (seg_512, _gpu_ms) = run_flux2_pass(
-        &mut shm,
-        &state.tok,
-        &seg_prompt,
-        seg_neg,
-        &[comp_512],
-        512,
-        512,
-        steps,
-        cfg_scale,
-        seed,
-        false,
-    )?;
+
+    let (mask_img, used_mode) = if mode_str == "edit" {
+        let seg_prompt = format!(
+            "Exact pixel-aligned flat 3-color semantic segmentation mask of the object in image 1 on a pure solid black #000000 background. Keep the EXACT identical silhouette and pixel alignment. Paint ALL metal parts ({r_lbl}) in flat pure solid bright BLUE (#0000FF). Paint ONLY the {g_lbl} in flat pure solid bright GREEN (#00FF00). Paint ALL wooden and leather parts ({b_lbl}) in flat pure solid bright RED (#FF0000). Completely flat unshaded 3-color segmentation mask, zero lighting, zero texture, zero shading, zero gradients."
+        );
+        let seg_neg = "shading, highlights, shadows, oil paint texture, realistic lighting, gradients, grey, white background, shifted silhouette, extra parts, blur, glow, text";
+        let comp_512 = {
+            let nchw = rgba_to_nchw_f32(&base_img, 512, 512, Some([16, 16, 16]));
+            nchw_f32_to_rgba(&nchw, 512, 512)
+        };
+        let edit_opts = DenoiseOptions {
+            use_lora: false,
+            do_cfg: cfg_scale > 1.001,
+            cfg_zero_star: true,
+            use_apg: false,
+            apg_eta: 1.0,
+            limited_cfg: true,
+            use_hicache: true,
+            cache_interval: 2,
+            concept_len: 0,
+        };
+        let (seg_512, _gpu_ms, _, _) = run_flux2_pass(
+            &mut shm,
+            &state.tok,
+            &seg_prompt,
+            seg_neg,
+            &[comp_512],
+            512,
+            512,
+            steps,
+            cfg_scale,
+            seed,
+            edit_opts,
+        )?;
+        (refine_rgb_part_mask(&base_img, &seg_512, true), "edit")
+    } else {
+        // Fast ConceptAttention (`arxiv:2502.04320`) output-space probe (~1.05 s)
+        let w = 512u32;
+        let h = 512u32;
+        let hp = h / 16;
+        let wp = w / 16;
+        let s_noise = (hp * wp) as usize;
+
+        let (pos_ids, pos_len) = state
+            .tok
+            .encode_flux2_prompt("hand-painted oil medieval weapon or shield game item icon");
+        let pos_emb = state.tok.lookup_embeddings(&pos_ids)?;
+        shm.encode_text(0, pos_len, &pos_emb)?;
+
+        let (c_ids, c_valid, concept_len, spans) =
+            state.tok.encode_concept_groups(&[r_lbl, g_lbl, b_lbl]);
+        let c_emb = state.tok.lookup_embeddings(&c_ids)?;
+        shm.encode_text(2, c_valid, &c_emb)?;
+
+        let nchw = rgba_to_nchw_f32(&base_img, w, h, Some([35, 34, 41]));
+        shm.vae_encode_ref(0, w, h, &nchw)?;
+
+        let probe_sigmas = [0.25f32, 0.45f32];
+        let sig_with_term = [0.25f32, 0.45f32, 0.0f32];
+        let t_projs = build_timestep_projs_bf16(&sig_with_term);
+        let (rope_cos, rope_sin) = build_rope_4d(hp, wp, &[]);
+        let noise = sample_gaussian_noise(s_noise * 128, seed);
+
+        let (scores, _gpu_ms) = shm.concept_probe(
+            w,
+            h,
+            concept_len,
+            &noise,
+            &rope_cos,
+            &rope_sin,
+            &probe_sigmas,
+            &t_projs,
+        )?;
+        (
+            concept_scores_to_rgb_mask(&base_img, &scores, concept_len as usize, &spans, hp, wp),
+            "concept",
+        )
+    };
     drop(shm);
 
-    let mask_img = refine_rgb_part_mask(&base_img, &seg_512, true);
     let png = encode_rgba_png(&mask_img)?;
-    Ok((png, t0.elapsed().as_millis() as u32))
+    Ok((png, t0.elapsed().as_millis() as u32, used_mode))
 }
 
 fn handle_client(mut stream: TcpStream, state: &AppState) {
@@ -515,7 +649,7 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
             }
         }
         ("POST", "/v1/icon/generate") => match handle_generate(state, &content_type, &body) {
-            Ok((png, seed, ms)) => {
+            Ok((png, seed, ms, full_dit, cached_dit)) => {
                 write_http(
                     &mut stream,
                     "200 OK",
@@ -524,6 +658,8 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
                         ("X-Inference-Ms", ms.to_string()),
                         ("X-Seed", seed.to_string()),
                         ("X-Model", MODEL_NAME.to_string()),
+                        ("X-Dit-Full", full_dit.to_string()),
+                        ("X-Dit-Cached", cached_dit.to_string()),
                     ],
                     &png,
                 );
@@ -534,7 +670,7 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
             }
         },
         ("POST", "/v1/icon/mask") => match handle_mask(state, &content_type, &body) {
-            Ok((png, ms)) => {
+            Ok((png, ms, mode)) => {
                 write_http(
                     &mut stream,
                     "200 OK",
@@ -542,6 +678,7 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
                     &[
                         ("X-Inference-Ms", ms.to_string()),
                         ("X-Model", MODEL_NAME.to_string()),
+                        ("X-Mask-Mode", mode.to_string()),
                     ],
                     &png,
                 );

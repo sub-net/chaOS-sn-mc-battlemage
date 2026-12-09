@@ -31,6 +31,15 @@ pub mod act {
     pub const MOD_SGL: u64 = TEMB_BUF + 0x2_8000; // [1, 9216] BF16
     pub const MOD_OUT: u64 = TEMB_BUF + 0x3_0000; // [1, 6144] BF16
 
+    // Guidance stats & HiCache 3-anchor velocity history (fits in 0x0750_0000..0x07B4_0000 < SCRATCH)
+    pub const CFG_STATS: u64 = 0x0750_0000; // 4 floats (16 B)
+    pub const POS_HIST_0: u64 = 0x0754_0000; // 1 MiB (up to 4096 x 128 BF16)
+    pub const POS_HIST_1: u64 = 0x0764_0000; // 1 MiB
+    pub const POS_HIST_2: u64 = 0x0774_0000; // 1 MiB
+    pub const NEG_HIST_0: u64 = 0x0784_0000; // 1 MiB
+    pub const NEG_HIST_1: u64 = 0x0794_0000; // 1 MiB
+    pub const NEG_HIST_2: u64 = 0x07A4_0000; // 1 MiB
+
     // Shared scratch base (1.875 GiB, used sequentially by Qwen3 / DiT / AlphaVAE)
     pub const SCRATCH: u64 = 0x0800_0000;
 
@@ -61,6 +70,16 @@ pub mod act {
     pub const V_K: u64 = V_D + 0x0400_0000;
     pub const V_V: u64 = V_D + 0x0800_0000;
     pub const V_O: u64 = V_D + 0x0C00_0000;
+
+    // ConceptAttention persistent + scratch buffers (top 128 MiB of 2 GiB arena: 0x7800_0000..0x7E60_0000)
+    pub const CONCEPT_EMBEDS: u64 = 0x7800_0000; // 16 MiB ([512, 7680] BF16 from Qwen3 slot 2)
+    pub const C_H: u64 = 0x7900_0000; // 2 MiB ([64, 3072] BF16)
+    pub const C_NORM: u64 = 0x7920_0000; // 2 MiB ([64, 3072] BF16)
+    pub const C_TMP: u64 = 0x7940_0000; // 2 MiB ([64, 3072] BF16)
+    pub const C_MLP: u64 = 0x7960_0000; // 8 MiB ([64, 27648] BF16)
+    pub const C_CAT: u64 = 0x79E0_0000; // 4 MiB ([64, 12288] BF16)
+    pub const C_QKV: u64 = 0x7A20_0000; // 64 MiB ([(64 + s_noise), 9216] BF16)
+    pub const CONCEPT_SCORES: u64 = 0x7E20_0000; // 4 MiB ([s_noise, 64] F32)
 }
 
 #[inline]
@@ -354,7 +373,7 @@ impl<'a> GpuExec<'a> {
             pack_u32x2(v_col_off, o_col_off),
             if causal { 1 } else { 0 },
         ];
-        self.push_op(kslot::FLASH_ATTN_BF16, [ceil_div(seq_len, 4), hq, 1], &desc)
+        self.push_op(kslot::FLASH_ATTN_BF16, [ceil_div(seq_len, 32), hq, 1], &desc)
     }
 
     pub fn adaln_mod(
@@ -474,6 +493,104 @@ impl<'a> GpuExec<'a> {
     pub fn cast_f32_to_bf16(&mut self, dst_va: u64, src_va: u64, count: u32) -> Result<(), CcsError> {
         let desc = [dst_va, src_va, 0, 0, pack_u32x2(5, count), 0, 0, 0];
         self.push_op(kslot::ELEM_OPS, [ceil_div(count, 128), 1, 1], &desc)
+    }
+
+    /// Reduce dot products `stats[0..4] = [dot(a,a), dot(a,b), dot(b,b), dot(a-b,a-b)]` (1 WG).
+    pub fn vec_dot_stats(
+        &mut self,
+        stats_va: u64,
+        a_va: u64,
+        b_va: u64,
+        count: u32,
+    ) -> Result<(), CcsError> {
+        let desc = [stats_va, a_va, b_va, 0, pack_u32x2(7, count), 0, 0, 0];
+        self.push_op(kslot::ELEM_OPS, [1, 1, 1], &desc)
+    }
+
+    /// Guided Euler V2 (`CFG-Zero*` optimized scale + `APG` orthogonal projection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn euler_cfg_v2(
+        &mut self,
+        lat_f32_va: u64,
+        pos_va: u64,
+        neg_va: u64,
+        lat_bf16_va: u64,
+        stats_va: u64,
+        count: u32,
+        dt: f32,
+        cfg: f32,
+        apg_eta: f32,
+        cfg_flags: u32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            lat_f32_va,
+            pos_va,
+            neg_va,
+            lat_bf16_va,
+            pack_u32x2(8, count),
+            0,
+            0,
+            pack_u32x2(dt.to_bits(), cfg.to_bits()),
+            stats_va,
+            pack_u32x2(apg_eta.to_bits(), cfg_flags),
+        ];
+        self.push_op(kslot::ELEM_OPS, [ceil_div(count, 128), 1, 1], &desc)
+    }
+
+    /// HiCache / TaylorSeer 3-anchor linear forecast: `dst = w0*f0 + w1*f1 + w2*f2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hicache_forecast(
+        &mut self,
+        dst_va: u64,
+        f0_va: u64,
+        f1_va: u64,
+        f2_va: u64,
+        count: u32,
+        w0: f32,
+        w1: f32,
+        w2: f32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            dst_va,
+            f0_va,
+            f1_va,
+            f2_va,
+            pack_u32x2(9, count),
+            0,
+            0,
+            pack_u32x2(w0.to_bits(), w1.to_bits()),
+            w2.to_bits() as u64,
+        ];
+        self.push_op(kslot::ELEM_OPS, [ceil_div(count, 128), 1, 1], &desc)
+    }
+
+    /// ConceptAttention output-space dot-product accumulator (`scores[p, c] += weight * dot(o_x[p], o_c[c])`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn concept_saliency(
+        &mut self,
+        scores_va: u64,
+        ox_va: u64,
+        oc_va: u64,
+        s_noise: u32,
+        n_concepts: u32,
+        dim: u32,
+        x_stride: u32,
+        c_stride: u32,
+        clear_first: bool,
+        weight: f32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            scores_va,
+            ox_va,
+            oc_va,
+            0,
+            pack_u32x2(10, dim),
+            pack_u32x2(s_noise, x_stride),
+            pack_u32x2(c_stride, 0),
+            pack_u32x2(n_concepts, if clear_first { 1 } else { 0 }),
+            weight.to_bits() as u64,
+        ];
+        self.push_op(kslot::ELEM_OPS, [s_noise, n_concepts, 1], &desc)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -34,7 +34,12 @@ FLUX2_KERNELS: list[tuple[str, str, int, bool]] = [
     ("flux2_rmsnorm_bf16", BASE_OPTS, 128, False),
     ("flux2_rope_1d_bf16", BASE_OPTS, 128, False),
     ("flux2_rope_4d_bf16", BASE_OPTS, 128, False),
-    ("flux2_flash_attn_bf16", BASE_OPTS, 128, False),
+    (
+        "flux2_flash_attn_bf16",
+        f"{BASE_OPTS} -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
+        256,
+        True,
+    ),
     ("flux2_adaln_mod_bf16", BASE_OPTS, 128, False),
     ("flux2_swiglu_bf16", BASE_OPTS, 128, False),
     ("flux2_elem_ops", BASE_OPTS, 128, False),

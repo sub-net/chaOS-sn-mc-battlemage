@@ -8,9 +8,33 @@ use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, GuestState, HostState, Message, MsgType, ShmLayout};
 use flux2_proto::{
-    CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH, CMD_VAE_ENCODE_REF, FLAG_DO_CFG,
+    CMD_CONCEPT_PROBE, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH, CMD_VAE_ENCODE_REF,
+    FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK, FLAG_DO_CFG, FLAG_HICACHE, FLAG_LIMITED_CFG,
     FLAG_USE_EXTRACT_LORA, ICON_BULK_MAX,
 };
+
+#[derive(Clone, Copy)]
+pub struct DenoiseOptions {
+    pub use_lora: bool,
+    pub do_cfg: bool,
+    pub cfg_zero_star: bool,
+    pub use_apg: bool,
+    pub apg_eta: f32,
+    pub limited_cfg: bool,
+    pub use_hicache: bool,
+    pub cache_interval: u32,
+    pub concept_len: u32,
+}
+
+pub struct DenoiseResult {
+    pub rgba_f32: Vec<f32>,
+    #[allow(dead_code)]
+    pub concept_scores: Vec<f32>,
+    #[allow(dead_code)]
+    pub gpu_ms: u32,
+    pub full_dit_calls: u32,
+    pub cached_dit_calls: u32,
+}
 
 pub struct HealthInfo {
     pub vram_used_mib: u32,
@@ -225,8 +249,112 @@ impl ShmClient {
         steps: u32,
         num_refs: u32,
         cfg_scale: f32,
-        use_lora: bool,
-        do_cfg: bool,
+        opts: DenoiseOptions,
+        noise_f32: &[f32],
+        rope_cos: &[f32],
+        rope_sin: &[f32],
+        sigmas: &[f32],
+        t_projs_bf16: &[u8],
+    ) -> Result<DenoiseResult, String> {
+        let mut off = 0usize;
+        let bulk = self.bulk_mut(ICON_BULK_MAX);
+        let write_f32 = |dst: &mut [u8], pos: &mut usize, src: &[f32]| {
+            let raw = unsafe {
+                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+            };
+            dst[*pos..*pos + raw.len()].copy_from_slice(raw);
+            *pos += raw.len();
+        };
+        write_f32(bulk, &mut off, noise_f32);
+        write_f32(bulk, &mut off, rope_cos);
+        write_f32(bulk, &mut off, rope_sin);
+        write_f32(bulk, &mut off, sigmas);
+        bulk[off..off + t_projs_bf16.len()].copy_from_slice(t_projs_bf16);
+
+        let mut flags = 0u32;
+        if opts.use_lora {
+            flags |= FLAG_USE_EXTRACT_LORA;
+        }
+        if opts.do_cfg {
+            flags |= FLAG_DO_CFG;
+        }
+        if opts.cfg_zero_star {
+            flags |= FLAG_CFG_ZERO_STAR;
+        }
+        if opts.use_apg {
+            flags |= FLAG_APG;
+        }
+        if opts.limited_cfg {
+            flags |= FLAG_LIMITED_CFG;
+        }
+        if opts.use_hicache {
+            flags |= FLAG_HICACHE;
+        }
+        if opts.concept_len > 0 {
+            flags |= FLAG_CONCEPT_MASK;
+        }
+
+        let mut p = [0u8; 40];
+        p[0..4].copy_from_slice(&CMD_DENOISE_AND_DECODE.to_le_bytes());
+        p[4..8].copy_from_slice(&width.to_le_bytes());
+        p[8..12].copy_from_slice(&height.to_le_bytes());
+        p[12..16].copy_from_slice(&steps.to_le_bytes());
+        p[16..20].copy_from_slice(&num_refs.to_le_bytes());
+        p[20..24].copy_from_slice(&cfg_scale.to_bits().to_le_bytes());
+        p[24..28].copy_from_slice(&flags.to_le_bytes());
+        p[28..32].copy_from_slice(&opts.apg_eta.to_bits().to_le_bytes());
+        p[32..36].copy_from_slice(&opts.cache_interval.to_le_bytes());
+        p[36..40].copy_from_slice(&opts.concept_len.to_le_bytes());
+
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(300))?;
+        let dt_ms = u32::from_le_bytes(resp.payload[0..4].try_into().unwrap());
+        let full_dit_calls = u32::from_le_bytes(resp.payload[12..16].try_into().unwrap());
+        let cached_dit_calls = u32::from_le_bytes(resp.payload[16..20].try_into().unwrap());
+        let csteps = u32::from_le_bytes(resp.payload[20..24].try_into().unwrap());
+
+        let out_floats = (4 * width * height) as usize;
+        let out_bytes_len = out_floats * 4;
+        let s_noise = ((height / 16) * (width / 16)) as usize;
+        let c_floats = if opts.concept_len > 0 && csteps > 0 {
+            s_noise * (opts.concept_len as usize)
+        } else {
+            0
+        };
+        let raw_all = self.bulk_ref(out_bytes_len + c_floats * 4);
+
+        let mut img_f32 = vec![0.0f32; out_floats];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw_all.as_ptr(),
+                img_f32.as_mut_ptr() as *mut u8,
+                out_bytes_len,
+            );
+        }
+        let mut concept_scores = vec![0.0f32; c_floats];
+        if c_floats > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw_all.as_ptr().add(out_bytes_len),
+                    concept_scores.as_mut_ptr() as *mut u8,
+                    c_floats * 4,
+                );
+            }
+        }
+        Ok(DenoiseResult {
+            rgba_f32: img_f32,
+            concept_scores,
+            gpu_ms: dt_ms,
+            full_dit_calls,
+            cached_dit_calls,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn concept_probe(
+        &mut self,
+        width: u32,
+        height: u32,
+        concept_len: u32,
         noise_f32: &[f32],
         rope_cos: &[f32],
         rope_sin: &[f32],
@@ -248,37 +376,27 @@ impl ShmClient {
         write_f32(bulk, &mut off, sigmas);
         bulk[off..off + t_projs_bf16.len()].copy_from_slice(t_projs_bf16);
 
-        let mut flags = 0u32;
-        if use_lora {
-            flags |= FLAG_USE_EXTRACT_LORA;
-        }
-        if do_cfg {
-            flags |= FLAG_DO_CFG;
-        }
-
-        let mut p = [0u8; 28];
-        p[0..4].copy_from_slice(&CMD_DENOISE_AND_DECODE.to_le_bytes());
+        let mut p = [0u8; 20];
+        p[0..4].copy_from_slice(&CMD_CONCEPT_PROBE.to_le_bytes());
         p[4..8].copy_from_slice(&width.to_le_bytes());
         p[8..12].copy_from_slice(&height.to_le_bytes());
-        p[12..16].copy_from_slice(&steps.to_le_bytes());
-        p[16..20].copy_from_slice(&num_refs.to_le_bytes());
-        p[20..24].copy_from_slice(&cfg_scale.to_bits().to_le_bytes());
-        p[24..28].copy_from_slice(&flags.to_le_bytes());
+        p[12..16].copy_from_slice(&(sigmas.len() as u32).to_le_bytes());
+        p[16..20].copy_from_slice(&concept_len.to_le_bytes());
 
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(300))?;
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(60))?;
         let dt_ms = u32::from_le_bytes(resp.payload[0..4].try_into().unwrap());
-
-        let out_floats = (4 * width * height) as usize;
-        let out_bytes = self.bulk_ref(out_floats * 4);
-        let mut img_f32 = vec![0.0f32; out_floats];
+        let s_noise = ((height / 16) * (width / 16)) as usize;
+        let c_floats = s_noise * (concept_len as usize);
+        let raw = self.bulk_ref(c_floats * 4);
+        let mut scores = vec![0.0f32; c_floats];
         unsafe {
             std::ptr::copy_nonoverlapping(
-                out_bytes.as_ptr(),
-                img_f32.as_mut_ptr() as *mut u8,
-                out_floats * 4,
+                raw.as_ptr(),
+                scores.as_mut_ptr() as *mut u8,
+                c_floats * 4,
             );
         }
-        Ok((img_f32, dt_ms))
+        Ok((scores, dt_ms))
     }
 }
 

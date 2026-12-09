@@ -1,8 +1,11 @@
-//! `Flux2Transformer2DModel` (FLUX.2-klein-base-4B, 5 double + 20 single blocks, optional `extract_4b` LoRA)
-//! and FlowMatch Euler CFG denoising loop.
+//! `Flux2Transformer2DModel` (FLUX.2-klein-base-4B, 5 double + 20 single blocks) with:
+//!   1. Pre-merged `extract_4b` LoRA weights in VRAM (`W_base + A @ B`, zero runtime LoRA overhead)
+//!   2. `CFG-Zero*` (`arxiv:2503.18886`) + Limited-Interval CFG (`arxiv:2404.07724`) + `APG` (`arxiv:2410.02416`)
+//!   3. `HiCache` scaled-Hermite step forecasting (`arxiv:2508.16984`) + `RA-CFGCache` drift gate (`arxiv:2609.36433`)
+//!   4. `ConceptAttention` (`arxiv:2502.04320`) output-space part saliency extraction
 
 use chaos::bmg::ccs::CcsError;
-use flux2_proto::{Flux2Header, TXT_SEQ_LEN, tid};
+use flux2_proto::{Flux2Header, GPU_VA_MERGED_BASE, MAX_CONCEPT_TOKENS, TXT_SEQ_LEN, tid};
 
 use crate::gpu_ops::{GpuExec, act, act_va, act_vram};
 
@@ -11,15 +14,142 @@ const D_BYTES: u64 = (D_DIM as u64) * 2;
 const FFN_DIM: u32 = 9216;
 const S_TXT: u32 = TXT_SEQ_LEN as u32; // 512
 
-/// Run one forward pass of `Flux2Transformer2DModel`:
-/// - `txt_embeds_va`: `[512, 7680]` BF16 (`POS_EMBEDS` or `NEG_EMBEDS`)
-/// - `lat_in_va`: `[s_img, 128]` BF16 (`[noise_latents(s_noise), ref0, ref1...]`)
-/// - `t_proj_va`: `[1, 256]` BF16 precomputed sinusoidal timestep embedding
-/// - Writes `[s_noise, 128]` BF16 velocity prediction to `out_pred_va`.
-#[allow(clippy::too_many_arguments)]
-pub fn dit_forward(
+/// GPU VAs of all 80 pre-merged `extract_4b` LoRA weight matrices (`W_base + lora_A @ lora_B`).
+#[derive(Clone, Copy)]
+pub struct MergedLoraTable {
+    pub dbl: [[u64; 8]; 5],
+    pub sgl: [[u64; 2]; 20],
+    pub total_bytes: u64,
+}
+
+#[inline]
+fn align256(v: u64) -> u64 {
+    (v + 255) & !255
+}
+
+/// Pre-merge all 80 `extract_4b` LoRA weight pairs into `GPU_VA_MERGED_BASE` once at `ModelFinalize`.
+pub fn premerge_extract_lora(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
+) -> Result<MergedLoraTable, CcsError> {
+    let mut tbl = MergedLoraTable {
+        dbl: [[0u64; 8]; 5],
+        sgl: [[0u64; 2]; 20],
+        total_bytes: 0,
+    };
+    let mut cursor: u64 = 0;
+
+    for b in 0..5usize {
+        let specs: [(usize, u32, u32); 8] = [
+            (tid::dit_dbl_img_qkv(b), D_DIM, 9216),
+            (tid::dit_dbl_img_out(b), D_DIM, D_DIM),
+            (tid::dit_dbl_img_ff_in(b), D_DIM, 2 * FFN_DIM),
+            (tid::dit_dbl_img_ff_out(b), FFN_DIM, D_DIM),
+            (tid::dit_dbl_txt_qkv(b), D_DIM, 9216),
+            (tid::dit_dbl_txt_out(b), D_DIM, D_DIM),
+            (tid::dit_dbl_txt_ff_in(b), D_DIM, 2 * FFN_DIM),
+            (tid::dit_dbl_txt_ff_out(b), FFN_DIM, D_DIM),
+        ];
+        for (tgt, &(base_slot, k, n)) in specs.iter().enumerate() {
+            let dst_va = GPU_VA_MERGED_BASE + cursor;
+            cursor = align256(cursor + (k as u64) * (n as u64) * 2);
+            let base_va = hdr.va(base_slot);
+            let la_va = hdr.va(tid::lora_dbl_a(b, tgt));
+            let lb_va = hdr.va(tid::lora_dbl_b(b, tgt));
+            gpu.copy_strided_bf16(dst_va, base_va, k, n, n, 0, n, 0)?;
+            gpu.gemm(la_va, lb_va, dst_va, k, n, 32, 2, 32, n, n, 0, 0)?;
+            gpu.flush()?;
+            tbl.dbl[b][tgt] = dst_va;
+        }
+    }
+
+    for b in 0..20usize {
+        let specs: [(usize, u32, u32); 2] = [
+            (tid::dit_sgl_qkv_mlp(b), D_DIM, 27648),
+            (tid::dit_sgl_out(b), 12288, D_DIM),
+        ];
+        for (tgt, &(base_slot, k, n)) in specs.iter().enumerate() {
+            let dst_va = GPU_VA_MERGED_BASE + cursor;
+            cursor = align256(cursor + (k as u64) * (n as u64) * 2);
+            let base_va = hdr.va(base_slot);
+            let la_va = hdr.va(tid::lora_sgl_a(b, tgt));
+            let lb_va = hdr.va(tid::lora_sgl_b(b, tgt));
+            gpu.copy_strided_bf16(dst_va, base_va, k, n, n, 0, n, 0)?;
+            gpu.gemm(la_va, lb_va, dst_va, k, n, 32, 2, 32, n, n, 0, 0)?;
+            gpu.flush()?;
+            tbl.sgl[b][tgt] = dst_va;
+        }
+    }
+
+    tbl.total_bytes = cursor;
+    Ok(tbl)
+}
+
+#[derive(Clone, Copy)]
+pub struct DenoiseConfig {
+    pub cfg_scale: f32,
+    pub do_cfg: bool,
+    pub use_lora: bool,
+    pub cfg_zero_star: bool,
+    pub use_apg: bool,
+    pub apg_eta: f32,
+    pub limited_cfg: bool,
+    pub use_hicache: bool,
+    pub cache_interval: u32,
+    pub concept_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ConceptRun {
+    c_len: u32,
+    clear_on_first: bool,
+    weight: f32,
+    /// Stop after this many single-stream blocks (`20` for full pass, `12` for standalone probe).
+    single_blocks: usize,
+    skip_out_head: bool,
+}
+
+#[inline]
+fn dbl_weight_va(
+    hdr: &Flux2Header,
+    merged: Option<&MergedLoraTable>,
+    use_lora: bool,
+    b: usize,
+    tgt: usize,
+    base_slot: usize,
+) -> u64 {
+    if use_lora {
+        if let Some(m) = merged {
+            return m.dbl[b][tgt];
+        }
+    }
+    hdr.va(base_slot)
+}
+
+#[inline]
+fn sgl_weight_va(
+    hdr: &Flux2Header,
+    merged: Option<&MergedLoraTable>,
+    use_lora: bool,
+    b: usize,
+    tgt: usize,
+    base_slot: usize,
+) -> u64 {
+    if use_lora {
+        if let Some(m) = merged {
+            return m.sgl[b][tgt];
+        }
+    }
+    hdr.va(base_slot)
+}
+
+/// Run one forward pass of `Flux2Transformer2DModel`, optionally with parallel one-way
+/// `ConceptAttention` (`arxiv:2502.04320`) that does not alter image/prompt tokens.
+#[allow(clippy::too_many_arguments)]
+fn dit_forward(
+    gpu: &mut GpuExec<'_>,
+    hdr: &Flux2Header,
+    merged: Option<&MergedLoraTable>,
     txt_embeds_va: u64,
     lat_in_va: u64,
     t_proj_va: u64,
@@ -27,8 +157,10 @@ pub fn dit_forward(
     s_img: u32,
     use_lora: bool,
     out_pred_va: u64,
+    concept: Option<ConceptRun>,
 ) -> Result<(), CcsError> {
     let s_tot = S_TXT + s_img;
+    let fallback_lora = use_lora && merged.is_none();
 
     // 1. Timestep MLP & shared modulations (M = 1)
     let t_h1 = act_va(act::T_H1);
@@ -62,8 +194,32 @@ pub fn dit_forward(
     let cos_va = act_va(act::ROPE_COS);
     let sin_va = act_va(act::ROPE_SIN);
 
+    let c_h = act_va(act::C_H);
+    let c_norm = act_va(act::C_NORM);
+    let c_tmp = act_va(act::C_TMP);
+    let c_mlp = act_va(act::C_MLP);
+    let c_cat = act_va(act::C_CAT);
+    let c_qkv = act_va(act::C_QKV);
+    let scores_va = act_va(act::CONCEPT_SCORES);
+
     gpu.gemm(txt_embeds_va, hdr.va(tid::DIT_CTX_EMBED), d_h_txt, S_TXT, D_DIM, 7680, 0, 7680, D_DIM, D_DIM, 0, 0)?;
     gpu.gemm(lat_in_va, hdr.va(tid::DIT_X_EMBED), d_h_img, s_img, D_DIM, 128, 0, 128, D_DIM, D_DIM, 0, 0)?;
+    if let Some(c) = concept {
+        gpu.gemm(
+            act_va(act::CONCEPT_EMBEDS),
+            hdr.va(tid::DIT_CTX_EMBED),
+            c_h,
+            c.c_len,
+            D_DIM,
+            7680,
+            0,
+            7680,
+            D_DIM,
+            D_DIM,
+            0,
+            0,
+        )?;
+    }
     gpu.flush()?;
 
     // Modulation sub-pointers
@@ -81,36 +237,42 @@ pub fn dit_forward(
     let txt_scale_mlp = mod_dbl_txt + 4 * D_BYTES;
     let txt_gate_mlp = mod_dbl_txt + 5 * D_BYTES;
 
+    let mut concept_first_write = concept.map(|c| c.clear_on_first).unwrap_or(false);
+
     // 3. 5 Double-Stream Blocks (`transformer_blocks.0..4`)
     for b in 0..5usize {
         let lo = |tgt: usize| -> Option<(u64, u64)> {
-            if use_lora {
+            if fallback_lora {
                 Some((hdr.va(tid::lora_dbl_a(b, tgt)), hdr.va(tid::lora_dbl_b(b, tgt))))
             } else {
                 None
             }
         };
 
-        // Modulate txt and img
+        let w_img_qkv = dbl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_dbl_img_qkv(b));
+        let w_img_out = dbl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_dbl_img_out(b));
+        let w_img_fi = dbl_weight_va(hdr, merged, use_lora, b, 2, tid::dit_dbl_img_ff_in(b));
+        let w_img_fo = dbl_weight_va(hdr, merged, use_lora, b, 3, tid::dit_dbl_img_ff_out(b));
+        let w_txt_qkv = dbl_weight_va(hdr, merged, use_lora, b, 4, tid::dit_dbl_txt_qkv(b));
+        let w_txt_out = dbl_weight_va(hdr, merged, use_lora, b, 5, tid::dit_dbl_txt_out(b));
+        let w_txt_fi = dbl_weight_va(hdr, merged, use_lora, b, 6, tid::dit_dbl_txt_ff_in(b));
+        let w_txt_fo = dbl_weight_va(hdr, merged, use_lora, b, 7, tid::dit_dbl_txt_ff_out(b));
+
         gpu.adaln_mod(d_h_txt, txt_shift_msa, txt_scale_msa, d_norm_txt, S_TXT, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_msa, img_scale_msa, d_norm_img, s_img, D_DIM, 1e-6)?;
 
-        // Fused QKV straight into unified [S_TOT, 9216] buffer (txt rows 0..S_TXT, img rows S_TXT..S_TOT)
         let qkv_txt = d_qkv;
         let qkv_img = d_qkv + (S_TXT as u64) * 9216 * 2;
-        gpu.gemm_maybe_lora(d_norm_txt, hdr.va(tid::dit_dbl_txt_qkv(b)), qkv_txt, S_TXT, 9216, D_DIM, lo(4))?;
-        gpu.gemm_maybe_lora(d_norm_img, hdr.va(tid::dit_dbl_img_qkv(b)), qkv_img, s_img, 9216, D_DIM, lo(0))?;
+        gpu.gemm_maybe_lora(d_norm_txt, w_txt_qkv, qkv_txt, S_TXT, 9216, D_DIM, lo(4))?;
+        gpu.gemm_maybe_lora(d_norm_img, w_img_qkv, qkv_img, s_img, 9216, D_DIM, lo(0))?;
 
-        // Per-head QK RMSNorm (txt uses added norms, img uses img norms)
         gpu.rmsnorm(qkv_txt, hdr.va(tid::dit_dbl_txt_nq(b)), qkv_txt, S_TXT, 24, 128, 9216, 9216, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(qkv_txt, hdr.va(tid::dit_dbl_txt_nk(b)), qkv_txt, S_TXT, 24, 128, 9216, 9216, 3072, 3072, false, 1e-6)?;
         gpu.rmsnorm(qkv_img, hdr.va(tid::dit_dbl_img_nq(b)), qkv_img, s_img, 24, 128, 9216, 9216, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(qkv_img, hdr.va(tid::dit_dbl_img_nk(b)), qkv_img, s_img, 24, 128, 9216, 9216, 3072, 3072, false, 1e-6)?;
 
-        // Unified 4D RoPE across [txt, img]
         gpu.rope_4d(d_qkv, d_qkv, cos_va, sin_va, s_tot, 24, 9216, 9216, 0, 3072)?;
 
-        // Joint bidirectional FlashAttention -> writes [S_TOT, 3072] into d_norm (reused as attn_out)
         gpu.flash_attn(
             d_qkv, d_qkv, d_qkv, d_norm,
             s_tot, s_tot, 24, 24,
@@ -119,54 +281,94 @@ pub fn dit_forward(
             false,
         )?;
 
-        // Output projections + gated residuals
+        // Parallel one-way ConceptAttention while d_qkv holds QK-normed/RoPE'd img_qkv & d_norm_img holds o_x
+        if let Some(c) = concept {
+            gpu.adaln_mod(c_h, txt_shift_msa, txt_scale_msa, c_norm, c.c_len, D_DIM, 1e-6)?;
+            gpu.gemm(c_norm, w_txt_qkv, c_qkv, c.c_len, 9216, D_DIM, 0, D_DIM, 9216, 9216, 0, 0)?;
+            gpu.rmsnorm(c_qkv, hdr.va(tid::dit_dbl_txt_nq(b)), c_qkv, c.c_len, 24, 128, 9216, 9216, 0, 0, false, 1e-6)?;
+            gpu.rmsnorm(c_qkv, hdr.va(tid::dit_dbl_txt_nk(b)), c_qkv, c.c_len, 24, 128, 9216, 9216, 3072, 3072, false, 1e-6)?;
+            gpu.rope_4d(c_qkv, c_qkv, cos_va, sin_va, c.c_len, 24, 9216, 9216, 0, 3072)?;
+            // Append noise image K/V right after concept K/V for one-way cross-attention
+            let c_qkv_img = c_qkv + (c.c_len as u64) * 9216 * 2;
+            gpu.copy_strided_bf16(c_qkv_img, qkv_img, s_noise, 9216, 9216, 0, 9216, 0)?;
+            gpu.flash_attn(
+                c_qkv, c_qkv, c_qkv, c_norm,
+                c.c_len, c.c_len + s_noise, 24, 24,
+                9216, 9216, 9216, D_DIM,
+                0, 3072, 6144, 0,
+                false,
+            )?;
+            // Accumulate output-space saliency on double blocks 1..4 (skip noisy block 0)
+            if b >= 1 {
+                gpu.concept_saliency(
+                    scores_va,
+                    d_norm_img,
+                    c_norm,
+                    s_noise,
+                    c.c_len,
+                    D_DIM,
+                    D_DIM,
+                    D_DIM,
+                    concept_first_write,
+                    c.weight,
+                )?;
+                concept_first_write = false;
+            }
+            gpu.gemm(c_norm, w_txt_out, c_tmp, c.c_len, D_DIM, D_DIM, 0, D_DIM, D_DIM, D_DIM, 0, 0)?;
+            gpu.gated_resid(c_h, c_tmp, txt_gate_msa, c.c_len, D_DIM)?;
+            gpu.adaln_mod(c_h, txt_shift_mlp, txt_scale_mlp, c_norm, c.c_len, D_DIM, 1e-6)?;
+            gpu.gemm(c_norm, w_txt_fi, c_mlp, c.c_len, 2 * FFN_DIM, D_DIM, 0, D_DIM, 2 * FFN_DIM, 2 * FFN_DIM, 0, 0)?;
+            gpu.swiglu(c_mlp, c_cat, c.c_len, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
+            gpu.gemm(c_cat, w_txt_fo, c_tmp, c.c_len, D_DIM, FFN_DIM, 0, FFN_DIM, D_DIM, D_DIM, 0, 0)?;
+            gpu.gated_resid(c_h, c_tmp, txt_gate_mlp, c.c_len, D_DIM)?;
+            gpu.flush()?;
+        }
+
         let d_tmp_txt = d_tmp;
         let d_tmp_img = d_tmp + (S_TXT as u64) * D_BYTES;
-        gpu.gemm_maybe_lora(d_norm_txt, hdr.va(tid::dit_dbl_txt_out(b)), d_tmp_txt, S_TXT, D_DIM, D_DIM, lo(5))?;
-        gpu.gemm_maybe_lora(d_norm_img, hdr.va(tid::dit_dbl_img_out(b)), d_tmp_img, s_img, D_DIM, D_DIM, lo(1))?;
+        gpu.gemm_maybe_lora(d_norm_txt, w_txt_out, d_tmp_txt, S_TXT, D_DIM, D_DIM, lo(5))?;
+        gpu.gemm_maybe_lora(d_norm_img, w_img_out, d_tmp_img, s_img, D_DIM, D_DIM, lo(1))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_msa, S_TXT, D_DIM)?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_msa, s_img, D_DIM)?;
 
-        // MLP (txt & img)
         gpu.adaln_mod(d_h_txt, txt_shift_mlp, txt_scale_mlp, d_norm_txt, S_TXT, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_mlp, img_scale_mlp, d_norm_img, s_img, D_DIM, 1e-6)?;
 
-        // Reuse d_qkv for [S, 18432] linear_in, d_cat for [S, 9216] swiglu_out
-        gpu.gemm_maybe_lora(d_norm_txt, hdr.va(tid::dit_dbl_txt_ff_in(b)), d_qkv, S_TXT, 2 * FFN_DIM, D_DIM, lo(6))?;
+        gpu.gemm_maybe_lora(d_norm_txt, w_txt_fi, d_qkv, S_TXT, 2 * FFN_DIM, D_DIM, lo(6))?;
         gpu.swiglu(d_qkv, d_cat, S_TXT, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, hdr.va(tid::dit_dbl_txt_ff_out(b)), d_tmp_txt, S_TXT, D_DIM, FFN_DIM, lo(7))?;
+        gpu.gemm_maybe_lora(d_cat, w_txt_fo, d_tmp_txt, S_TXT, D_DIM, FFN_DIM, lo(7))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_mlp, S_TXT, D_DIM)?;
 
-        gpu.gemm_maybe_lora(d_norm_img, hdr.va(tid::dit_dbl_img_ff_in(b)), d_qkv, s_img, 2 * FFN_DIM, D_DIM, lo(2))?;
+        gpu.gemm_maybe_lora(d_norm_img, w_img_fi, d_qkv, s_img, 2 * FFN_DIM, D_DIM, lo(2))?;
         gpu.swiglu(d_qkv, d_cat, s_img, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, hdr.va(tid::dit_dbl_img_ff_out(b)), d_tmp_img, s_img, D_DIM, FFN_DIM, lo(3))?;
+        gpu.gemm_maybe_lora(d_cat, w_img_fo, d_tmp_img, s_img, D_DIM, FFN_DIM, lo(3))?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_mlp, s_img, D_DIM)?;
         gpu.flush()?;
     }
 
-    // 4. 20 Single-Stream Blocks (`single_transformer_blocks.0..19`) over unified d_h = [txt, img]
+    // 4. Single-Stream Blocks (`single_transformer_blocks.0..single_blocks`)
     let sgl_shift = mod_sgl + 0 * D_BYTES;
     let sgl_scale = mod_sgl + 1 * D_BYTES;
     let sgl_gate = mod_sgl + 2 * D_BYTES;
+    let n_single = concept.map(|c| c.single_blocks).unwrap_or(20).min(20);
 
-    for b in 0..20usize {
+    for b in 0..n_single {
         let lo = |tgt: usize| -> Option<(u64, u64)> {
-            if use_lora {
+            if fallback_lora {
                 Some((hdr.va(tid::lora_sgl_a(b, tgt)), hdr.va(tid::lora_sgl_b(b, tgt))))
             } else {
                 None
             }
         };
 
+        let w_sgl_in = sgl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_sgl_qkv_mlp(b));
+        let w_sgl_out = sgl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_sgl_out(b));
+
         gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, s_tot, D_DIM, 1e-6)?;
-        // to_qkv_mlp_proj: [S_TOT, 3072] -> [S_TOT, 27648] ([Q(3072), K(3072), V(3072), mlp_in(18432)])
-        gpu.gemm_maybe_lora(d_norm, hdr.va(tid::dit_sgl_qkv_mlp(b)), d_qkv, s_tot, 27648, D_DIM, lo(0))?;
-        // Per-head QK RMSNorm in-place inside [S_TOT, 27648]
+        gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, s_tot, 27648, D_DIM, lo(0))?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nq(b)), d_qkv, s_tot, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nk(b)), d_qkv, s_tot, 24, 128, 27648, 27648, 3072, 3072, false, 1e-6)?;
-        // 4D RoPE in-place inside [S_TOT, 27648]
         gpu.rope_4d(d_qkv, d_qkv, cos_va, sin_va, s_tot, 24, 27648, 27648, 0, 3072)?;
-        // FlashAttention writes directly into d_cat[:, 0..3072] (stride 12288)
         gpu.flash_attn(
             d_qkv, d_qkv, d_qkv, d_cat,
             s_tot, s_tot, 24, 24,
@@ -174,16 +376,69 @@ pub fn dit_forward(
             0, 3072, 6144, 0,
             false,
         )?;
-        // SwiGLU reads d_qkv[:, 9216..27648] and writes directly into d_cat[:, 3072..12288] (stride 12288)
+
+        // Parallel ConceptAttention in early/mid single-stream blocks (`b < 12`)
+        if let Some(c) = concept {
+            if b < 12 {
+                gpu.adaln_mod(c_h, sgl_shift, sgl_scale, c_norm, c.c_len, D_DIM, 1e-6)?;
+                gpu.gemm(c_norm, w_sgl_in, c_mlp, c.c_len, 27648, D_DIM, 0, D_DIM, 27648, 27648, 0, 0)?;
+                gpu.rmsnorm(c_mlp, hdr.va(tid::dit_sgl_nq(b)), c_mlp, c.c_len, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
+                gpu.rmsnorm(c_mlp, hdr.va(tid::dit_sgl_nk(b)), c_mlp, c.c_len, 24, 128, 27648, 27648, 3072, 3072, false, 1e-6)?;
+                gpu.rope_4d(c_mlp, c_mlp, cos_va, sin_va, c.c_len, 24, 27648, 27648, 0, 3072)?;
+
+                // Pack [c_qkv, img_qkv] with stride 9216 for one-way cross-attention
+                gpu.copy_strided_bf16(c_qkv, c_mlp, c.c_len, 9216, 27648, 0, 9216, 0)?;
+                let img_src = d_qkv + (S_TXT as u64) * 27648 * 2;
+                let img_dst = c_qkv + (c.c_len as u64) * 9216 * 2;
+                gpu.copy_strided_bf16(img_dst, img_src, s_noise, 9216, 27648, 0, 9216, 0)?;
+
+                gpu.flash_attn(
+                    c_qkv, c_qkv, c_qkv, c_cat,
+                    c.c_len, c.c_len + s_noise, 24, 24,
+                    9216, 9216, 9216, 12288,
+                    0, 3072, 6144, 0,
+                    false,
+                )?;
+                let ox_img = d_cat + (S_TXT as u64) * 12288 * 2;
+                gpu.concept_saliency(
+                    scores_va,
+                    ox_img,
+                    c_cat,
+                    s_noise,
+                    c.c_len,
+                    D_DIM,
+                    12288,
+                    12288,
+                    concept_first_write,
+                    c.weight,
+                )?;
+                concept_first_write = false;
+
+                if b + 1 < 12 {
+                    gpu.swiglu(c_mlp, c_cat, c.c_len, FFN_DIM, 27648, 9216, 12288, 3072)?;
+                    gpu.gemm(c_cat, w_sgl_out, c_tmp, c.c_len, D_DIM, 12288, 0, 12288, D_DIM, D_DIM, 0, 0)?;
+                    gpu.gated_resid(c_h, c_tmp, sgl_gate, c.c_len, D_DIM)?;
+                }
+                gpu.flush()?;
+            }
+        }
+
+        if concept.map(|c| c.skip_out_head).unwrap_or(false) && b + 1 == n_single {
+            gpu.flush()?;
+            return Ok(());
+        }
+
         gpu.swiglu(d_qkv, d_cat, s_tot, FFN_DIM, 27648, 9216, 12288, 3072)?;
-        // to_out: [S_TOT, 12288] -> [S_TOT, 3072] + gated residual
-        gpu.gemm_maybe_lora(d_cat, hdr.va(tid::dit_sgl_out(b)), d_tmp, s_tot, D_DIM, 12288, lo(1))?;
+        gpu.gemm_maybe_lora(d_cat, w_sgl_out, d_tmp, s_tot, D_DIM, 12288, lo(1))?;
         gpu.gated_resid(d_h, d_tmp, sgl_gate, s_tot, D_DIM)?;
         gpu.flush()?;
     }
 
+    if concept.map(|c| c.skip_out_head).unwrap_or(false) {
+        return Ok(());
+    }
+
     // 5. Output head on noise image tokens ONLY (`d_h[S_TXT .. S_TXT + s_noise]`)
-    // CRITICAL: AdaLayerNormContinuous (`norm_out`) splits as (scale, shift) — OPPOSITE of Flux2Modulation!
     let out_scale = mod_out + 0 * D_BYTES;
     let out_shift = mod_out + 1 * D_BYTES;
     gpu.adaln_mod(d_h_img, out_shift, out_scale, d_norm_img, s_noise, D_DIM, 1e-6)?;
@@ -192,22 +447,127 @@ pub fn dit_forward(
     Ok(())
 }
 
-/// Run the full FlowMatch Euler CFG denoising loop on the B70:
-/// - Initial noise F32 is already in `act::LATENTS_F32` (`[s_noise, 128]`).
-/// - Ref latents BF16 are already in `act::REF_LATENTS` (`ref_lens[0..num_refs]`).
-/// - `sigmas` has length `steps + 1`, `t_projs` has `steps * 256` BF16 values (`steps * 512` bytes).
+/// 3-anchor `HiCache` (`arxiv:2508.16984`) history ring for one DiT branch (cond or uncond).
+struct BranchHist {
+    slots: [u64; 3],
+    sigmas: [f32; 3],
+    len: usize,
+    last_rel_drift: f32,
+}
+
+impl BranchHist {
+    fn new(slots: [u64; 3]) -> Self {
+        Self {
+            slots,
+            sigmas: [0.0; 3],
+            len: 0,
+            last_rel_drift: 1.0,
+        }
+    }
+
+    /// Record a freshly computed DiT velocity prediction and update `RA-CFGCache` relative drift.
+    fn push(
+        &mut self,
+        gpu: &mut GpuExec<'_>,
+        pred_va: u64,
+        s_noise: u32,
+        sigma: f32,
+    ) -> Result<(), CcsError> {
+        // Rotate oldest slot to front so we overwrite slot 2 -> becomes new slot 0
+        let newest = self.slots[2];
+        self.slots[2] = self.slots[1];
+        self.slots[1] = self.slots[0];
+        self.slots[0] = newest;
+        self.sigmas[2] = self.sigmas[1];
+        self.sigmas[1] = self.sigmas[0];
+        self.sigmas[0] = sigma;
+
+        gpu.copy_strided_bf16(newest, pred_va, s_noise, 128, 128, 0, 128, 0)?;
+        if self.len < 3 {
+            self.len += 1;
+        }
+        if self.len >= 2 {
+            let stats_va = act_va(act::CFG_STATS);
+            gpu.vec_dot_stats(stats_va, self.slots[0], self.slots[1], s_noise * 128)?;
+            gpu.flush()?;
+            let mut raw = [0u8; 16];
+            gpu.rt.read_vram_bytes(act_vram(act::CFG_STATS), &mut raw)?;
+            let dot_00 = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let dot_dd = f32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            self.last_rel_drift = (dot_dd / (dot_00 + 1e-6)).max(0.0);
+            // Store sqrt-approx via Newton step (no_std f32 has no sqrt)
+            self.last_rel_drift = approx_sqrt(self.last_rel_drift);
+        } else {
+            gpu.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Forecast velocity at `sigma_target` via `HiCache` 2nd-order scaled-Hermite extrapolation.
+    fn forecast(
+        &self,
+        gpu: &mut GpuExec<'_>,
+        dst_va: u64,
+        s_noise: u32,
+        sigma_target: f32,
+    ) -> Result<(), CcsError> {
+        let t0 = self.sigmas[0];
+        let t1 = self.sigmas[1];
+        let dt = sigma_target - t0;
+        let h01 = t0 - t1;
+        let (w0, w1, w2) = if h01.abs() < 1e-5 {
+            (1.0f32, 0.0f32, 0.0f32)
+        } else if self.len >= 3 && (t1 - self.sigmas[2]).abs() > 1e-5 {
+            let h12 = t1 - self.sigmas[2];
+            let h02 = 0.5 * (h01 + h12);
+            // Scaled-Hermite contraction factor sigma_h = 0.7 -> sigma_h^2 = 0.49 (arxiv:2508.16984)
+            let c1 = dt;
+            let c2 = 0.5 * 0.49 * dt * dt;
+            let a = c1 / h01;
+            let b = c2 / h02;
+            (1.0 + a + b / h01, -a - b * (1.0 / h01 + 1.0 / h12), b / h12)
+        } else {
+            let a = dt / h01;
+            (1.0 + a, -a, 0.0)
+        };
+        let f2_va = if w2 == 0.0 { self.slots[0] } else { self.slots[2] };
+        gpu.hicache_forecast(
+            dst_va,
+            self.slots[0],
+            self.slots[1],
+            f2_va,
+            s_noise * 128,
+            w0,
+            w1,
+            w2,
+        )
+    }
+}
+
+#[inline]
+fn approx_sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y
+}
+
+/// Run the full FlowMatch denoising loop with Upgrades 1–4.
+/// Returns `(full_dit_calls, cached_dit_calls, concept_accum_steps)`.
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_loop(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
+    merged: Option<&MergedLoraTable>,
     s_noise: u32,
     ref_lens: &[u32],
     sigmas: &[f32],
     t_projs_bf16: &[u8],
-    cfg_scale: f32,
-    do_cfg: bool,
-    use_lora: bool,
-) -> Result<(), CcsError> {
+    cfg: DenoiseConfig,
+) -> Result<(u32, u32, u32), CcsError> {
     let steps = sigmas.len().saturating_sub(1);
     let mut s_img = s_noise;
     for &rl in ref_lens {
@@ -222,11 +582,22 @@ pub fn denoise_loop(
     let pos_emb_va = act_va(act::POS_EMBEDS);
     let neg_emb_va = act_va(act::NEG_EMBEDS);
     let t_proj_va = act_va(act::T_PROJ);
+    let stats_va = act_va(act::CFG_STATS);
 
-    // Cast initial F32 noise -> BF16
+    let mut pos_hist = BranchHist::new([
+        act_va(act::POS_HIST_0),
+        act_va(act::POS_HIST_1),
+        act_va(act::POS_HIST_2),
+    ]);
+    let mut neg_hist = BranchHist::new([
+        act_va(act::NEG_HIST_0),
+        act_va(act::NEG_HIST_1),
+        act_va(act::NEG_HIST_2),
+    ]);
+
     gpu.cast_f32_to_bf16(lat_bf16_va, lat_f32_va, s_noise * 128)?;
 
-    // Stage reference image latents into d_lat_in[s_noise .. s_img] (static across all steps!)
+    // Stage reference image latents into d_lat_in[s_noise .. s_img] (static across all steps)
     let mut ref_row = s_noise;
     for (i, &rl) in ref_lens.iter().enumerate() {
         let src_va = act_va(act::REF_LATENTS + (i as u64) * act::REF_SLOT_STRIDE);
@@ -236,50 +607,224 @@ pub fn denoise_loop(
     }
     gpu.flush()?;
 
+    let mut full_calls = 0u32;
+    let mut cached_calls = 0u32;
+    let mut concept_steps = 0u32;
+    let mut steps_since_full = 0u32;
+    let c_len = (cfg.concept_len as usize).min(MAX_CONCEPT_TOKENS) as u32;
+
     for step in 0..steps {
-        let dt = sigmas[step + 1] - sigmas[step];
-        // Upload step's precomputed 256-dim BF16 sinusoidal timestep embedding (512 bytes)
+        let sigma = sigmas[step];
+        let dt = sigmas[step + 1] - sigma;
+
+        // CFG-Zero* (arxiv:2503.18886): zero-init first step on full generation (steps >= 8, !use_lora)
+        if cfg.cfg_zero_star && !cfg.use_lora && steps >= 8 && step == 0 {
+            continue;
+        }
+
         let tp_off = step * 512;
         gpu.rt.write_vram_bytes(act_vram(act::T_PROJ), &t_projs_bf16[tp_off..tp_off + 512])?;
-
-        // Copy current noise latents BF16 into d_lat_in[0..s_noise]
         gpu.copy_strided_bf16(d_lat_in_va, lat_bf16_va, s_noise, 128, 128, 0, 128, 0)?;
         gpu.flush()?;
 
-        // Conditional pass
-        dit_forward(
-            gpu,
-            hdr,
-            pos_emb_va,
-            d_lat_in_va,
-            t_proj_va,
-            s_noise,
-            s_img,
-            use_lora,
-            pos_pred_va,
-        )?;
+        // Limited-Interval CFG (arxiv:2404.07724): skip uncond pass outside [0.15, 0.92]
+        let run_uncond = cfg.do_cfg
+            && (!cfg.limited_cfg || cfg.use_lora || (sigma >= 0.15 && sigma <= 0.92));
 
-        if do_cfg {
-            // Unconditional pass (negative prompt)
+        // HiCache + RA-CFGCache (arxiv:2508.16984, arxiv:2609.36433) forecast decision
+        let warmup_done = step >= 4;
+        let not_tail = step + 2 < steps;
+        let can_forecast_pos = pos_hist.len >= 2;
+        let can_forecast_neg = !run_uncond || neg_hist.len >= 2;
+        let guided_risk = if run_uncond {
+            pos_hist.last_rel_drift
+                + (cfg.cfg_scale - 1.0).max(0.0) * 0.35 * (pos_hist.last_rel_drift + neg_hist.last_rel_drift)
+        } else {
+            pos_hist.last_rel_drift
+        };
+        let use_forecast = cfg.use_hicache
+            && cfg.cache_interval >= 2
+            && !cfg.use_lora
+            && steps >= 10
+            && warmup_done
+            && not_tail
+            && can_forecast_pos
+            && can_forecast_neg
+            && (steps_since_full + 1 < cfg.cache_interval)
+            && (guided_risk < 0.35);
+
+        if use_forecast {
+            pos_hist.forecast(gpu, pos_pred_va, s_noise, sigma)?;
+            cached_calls += 1;
+            if run_uncond {
+                neg_hist.forecast(gpu, neg_pred_va, s_noise, sigma)?;
+                cached_calls += 1;
+            }
+            steps_since_full += 1;
+            gpu.flush()?;
+        } else {
+            // Run ConceptAttention on mid-to-late full steps (sigma in [0.15, 0.65], arxiv:2606.15590)
+            let concept_run = if c_len > 0 && !cfg.use_lora && sigma >= 0.15 && sigma <= 0.65 {
+                let first = concept_steps == 0;
+                concept_steps += 1;
+                Some(ConceptRun {
+                    c_len,
+                    clear_on_first: first,
+                    weight: 1.0,
+                    single_blocks: 20,
+                    skip_out_head: false,
+                })
+            } else {
+                None
+            };
+
             dit_forward(
                 gpu,
                 hdr,
-                neg_emb_va,
+                merged,
+                pos_emb_va,
                 d_lat_in_va,
                 t_proj_va,
                 s_noise,
                 s_img,
-                use_lora,
-                neg_pred_va,
+                cfg.use_lora,
+                pos_pred_va,
+                concept_run,
             )?;
-            // Euler CFG update: lat_f32 += dt * (neg + cfg * (pos - neg))
-            gpu.euler_cfg(lat_f32_va, pos_pred_va, neg_pred_va, lat_bf16_va, s_noise * 128, dt, cfg_scale)?;
+            full_calls += 1;
+            if cfg.use_hicache && !cfg.use_lora {
+                pos_hist.push(gpu, pos_pred_va, s_noise, sigma)?;
+            }
+
+            if run_uncond {
+                dit_forward(
+                    gpu,
+                    hdr,
+                    merged,
+                    neg_emb_va,
+                    d_lat_in_va,
+                    t_proj_va,
+                    s_noise,
+                    s_img,
+                    cfg.use_lora,
+                    neg_pred_va,
+                    None,
+                )?;
+                full_calls += 1;
+                if cfg.use_hicache && !cfg.use_lora {
+                    neg_hist.push(gpu, neg_pred_va, s_noise, sigma)?;
+                }
+            }
+            steps_since_full = 0;
+        }
+
+        if run_uncond {
+            if (cfg.cfg_zero_star || cfg.use_apg) && !cfg.use_lora {
+                let cfg_flags =
+                    (if cfg.cfg_zero_star { 1u32 } else { 0u32 }) | (if cfg.use_apg { 2u32 } else { 0u32 });
+                gpu.vec_dot_stats(stats_va, pos_pred_va, neg_pred_va, s_noise * 128)?;
+                gpu.euler_cfg_v2(
+                    lat_f32_va,
+                    pos_pred_va,
+                    neg_pred_va,
+                    lat_bf16_va,
+                    stats_va,
+                    s_noise * 128,
+                    dt,
+                    cfg.cfg_scale,
+                    cfg.apg_eta,
+                    cfg_flags,
+                )?;
+            } else {
+                gpu.euler_cfg(
+                    lat_f32_va,
+                    pos_pred_va,
+                    neg_pred_va,
+                    lat_bf16_va,
+                    s_noise * 128,
+                    dt,
+                    cfg.cfg_scale,
+                )?;
+            }
         } else {
-            // No CFG: vel = pos (set neg = pos, cfg = 1.0)
-            gpu.euler_cfg(lat_f32_va, pos_pred_va, pos_pred_va, lat_bf16_va, s_noise * 128, dt, 1.0)?;
+            gpu.euler_cfg(
+                lat_f32_va,
+                pos_pred_va,
+                pos_pred_va,
+                lat_bf16_va,
+                s_noise * 128,
+                dt,
+                1.0,
+            )?;
         }
         gpu.flush()?;
     }
 
+    Ok((full_calls, cached_calls, concept_steps))
+}
+
+/// Fast standalone `ConceptAttention` (`arxiv:2502.04320`) probe on clean latent `REF_LATENTS[0]`:
+/// blends `x_t = (1 - sigma) * x_0 + sigma * eps` for each probe timestep and accumulates
+/// output-space saliency across double-stream blocks `1..4` and single-stream blocks `0..11`.
+#[allow(clippy::too_many_arguments)]
+pub fn concept_probe(
+    gpu: &mut GpuExec<'_>,
+    hdr: &Flux2Header,
+    s_noise: u32,
+    sigmas: &[f32],
+    t_projs_bf16: &[u8],
+    concept_len: u32,
+) -> Result<(), CcsError> {
+    let c_len = (concept_len as usize).min(MAX_CONCEPT_TOKENS) as u32;
+    let ref0_va = act_va(act::REF_LATENTS);
+    let eps_f32_va = act_va(act::LATENTS_F32);
+    let eps_bf16_va = act_va(act::LATENTS_BF16);
+    let d_lat_in_va = act_va(act::D_LAT_IN);
+    let pos_emb_va = act_va(act::POS_EMBEDS);
+    let pos_pred_va = act_va(act::POS_PRED);
+    let t_proj_va = act_va(act::T_PROJ);
+
+    gpu.cast_f32_to_bf16(eps_bf16_va, eps_f32_va, s_noise * 128)?;
+    gpu.flush()?;
+
+    let n_probes = sigmas.len();
+    let w = 1.0f32 / (n_probes.max(1) as f32);
+
+    for (p, &sigma) in sigmas.iter().enumerate() {
+        let tp_off = p * 512;
+        gpu.rt.write_vram_bytes(act_vram(act::T_PROJ), &t_projs_bf16[tp_off..tp_off + 512])?;
+        // x_t = (1 - sigma) * x_0 + sigma * eps
+        gpu.hicache_forecast(
+            d_lat_in_va,
+            ref0_va,
+            eps_bf16_va,
+            ref0_va,
+            s_noise * 128,
+            1.0 - sigma,
+            sigma,
+            0.0,
+        )?;
+        gpu.flush()?;
+
+        dit_forward(
+            gpu,
+            hdr,
+            None,
+            pos_emb_va,
+            d_lat_in_va,
+            t_proj_va,
+            s_noise,
+            s_noise,
+            false,
+            pos_pred_va,
+            Some(ConceptRun {
+                c_len,
+                clear_on_first: p == 0,
+                weight: w,
+                single_blocks: 12,
+                skip_out_head: true,
+            }),
+        )?;
+    }
     Ok(())
 }

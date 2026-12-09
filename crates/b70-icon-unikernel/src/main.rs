@@ -23,15 +23,19 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use flux2_proto::{
-    ACT_ARENA_BYTES, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH, CMD_VAE_ENCODE_REF,
-    FLAG_DO_CFG, FLAG_USE_EXTRACT_LORA, Flux2Header, GPU_VA_ACT_BASE, GPU_VA_WEIGHTS_BASE,
-    HEADER_BYTES, ICON_BULK_MAX, MAX_REFS, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_WEIGHTS_BASE, kslot,
+    ACT_ARENA_BYTES, CMD_CONCEPT_PROBE, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH,
+    CMD_VAE_ENCODE_REF, FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK, FLAG_DO_CFG, FLAG_HICACHE,
+    FLAG_LIMITED_CFG, FLAG_USE_EXTRACT_LORA, Flux2Header, GPU_VA_ACT_BASE, GPU_VA_MERGED_BASE,
+    GPU_VA_WEIGHTS_BASE, HEADER_BYTES, ICON_BULK_MAX, MAX_CONCEPT_TOKENS, MAX_REFS,
+    MERGED_ARENA_BYTES, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_MERGED_BASE, VRAM_WEIGHTS_BASE, kslot,
 };
 
+use crate::dit::{DenoiseConfig, MergedLoraTable};
 use crate::gpu_ops::{GpuExec, act, act_va, act_vram};
 
 static mut HDR_BUF: [u8; HEADER_BYTES] = [0u8; HEADER_BYTES];
 static mut MODEL_HDR: Option<Flux2Header> = None;
+static mut MERGED_LORA: Option<MergedLoraTable> = None;
 
 struct B70IconModule;
 
@@ -163,11 +167,11 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 local_size: [16, 4, 1],
                 threads_per_tg: 4,
                 max_threads: 2047,
-                large_grf: false,
-                systolic: false,
+                large_grf: true,
+                systolic: true,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
+                slm_bytes: 16384,
+                num_barriers_enc: 1,
             },
         ),
         (
@@ -211,8 +215,8 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
+                slm_bytes: 128,
+                num_barriers_enc: 1,
             },
         ),
         (
@@ -477,16 +481,21 @@ impl Module for B70IconModule {
             }
         }
 
-        // Map 2 GiB activation + VAE + descriptor arena upfront (2 MiB PPGTT huge pages).
+        // Map 2 GiB activation arena + 7.5 GiB pre-merged LoRA weight arena upfront (2 MiB PPGTT huge pages).
         if let Err(e) = rt.map_vram_region(GPU_VA_ACT_BASE, VRAM_ACT_BASE, ACT_ARENA_BYTES, true) {
             kprintln!("[mmu]  FATAL mapping activation arena: {:?}", e);
             loop {
                 core::hint::spin_loop();
             }
         }
+        if let Err(e) = rt.map_vram_region(GPU_VA_MERGED_BASE, VRAM_MERGED_BASE, MERGED_ARENA_BYTES, true) {
+            kprintln!("[mmu]  FATAL mapping merged LoRA arena: {:?}", e);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         kprintln!(
-            "[mmu]  mapped 2 GiB activation arena at GPU VA {:#x} (PT pages={})",
-            GPU_VA_ACT_BASE,
+            "[mmu]  mapped 2 GiB act + 7.5 GiB merged-LoRA arenas (PT pages={})",
             rt.pt_pages_used()
         );
 
@@ -518,6 +527,7 @@ impl Module for B70IconModule {
         kprintln!("[ipc]  ivshmem READY (vram={} MiB); entering service loop", vram_total_mib);
 
         let mut weights_mapped_bytes: u64 = 0;
+        let mut merged_bytes: u64 = 0;
         let mut ref_lens: [u32; MAX_REFS] = [0; MAX_REFS];
         let mut jobs_served: u64 = 0;
         let mut last_infer_ms: u32 = 0;
@@ -531,13 +541,14 @@ impl Module for B70IconModule {
             };
 
             let model_hdr_ref: Option<&Flux2Header> = unsafe { (&raw const MODEL_HDR).as_ref().and_then(|o| o.as_ref()) };
+            let merged_ref: Option<&MergedLoraTable> = unsafe { (&raw const MERGED_LORA).as_ref().and_then(|o| o.as_ref()) };
 
             let resp = match msg.kind() {
                 MsgType::Ping => Message::new(MsgType::Pong, msg.seq, &[]),
                 MsgType::InfoRequest => {
                     let mut p = [0u8; 48];
                     let vram_used_mib =
-                        ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
+                        ((weights_mapped_bytes + merged_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
                     wr_u32(&mut p, 0, vram_used_mib);
                     wr_u32(&mut p, 4, vram_total_mib);
                     wr_u32(&mut p, 8, if model_hdr_ref.is_some() { 1 } else { 0 });
@@ -552,7 +563,11 @@ impl Module for B70IconModule {
                     match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
                         Ok(()) => {
                             weights_mapped_bytes = aligned as u64;
-                            unsafe { *(&raw mut MODEL_HDR) = None; }
+                            merged_bytes = 0;
+                            unsafe {
+                                *(&raw mut MODEL_HDR) = None;
+                                *(&raw mut MERGED_LORA) = None;
+                            }
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
                         Err(e) => {
@@ -579,14 +594,33 @@ impl Module for B70IconModule {
                     match gpu.rt.read_vram_bytes(VRAM_WEIGHTS_BASE, hdr_buf) {
                         Ok(()) => match Flux2Header::parse(hdr_buf) {
                             Some(h) => {
-                                kprintln!("[mdl]  CHFLX2B7 finalized ({} MiB)", h.total_bytes / (1024 * 1024));
-                                unsafe { *(&raw mut MODEL_HDR) = Some(h); }
-                                let mut p = [0u8; 16];
-                                let used_mib =
-                                    ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
-                                wr_u32(&mut p, 0, used_mib);
-                                wr_u32(&mut p, 4, vram_total_mib);
-                                Message::new(MsgType::ModelAck, msg.seq, &p)
+                                let t0 = time::now_us();
+                                match dit::premerge_extract_lora(&mut gpu, &h) {
+                                    Ok(tbl) => {
+                                        let dt_ms = (time::now_us().saturating_sub(t0) / 1000) as u32;
+                                        merged_bytes = tbl.total_bytes;
+                                        kprintln!(
+                                            "[mdl]  CHFLX2B7 finalized ({} MiB) + extract_4b pre-merged ({} MiB in {} ms)",
+                                            h.total_bytes / (1024 * 1024),
+                                            merged_bytes / (1024 * 1024),
+                                            dt_ms
+                                        );
+                                        unsafe {
+                                            *(&raw mut MODEL_HDR) = Some(h);
+                                            *(&raw mut MERGED_LORA) = Some(tbl);
+                                        }
+                                        let mut p = [0u8; 16];
+                                        let used_mib = ((weights_mapped_bytes + merged_bytes + ACT_ARENA_BYTES as u64)
+                                            / (1024 * 1024)) as u32;
+                                        wr_u32(&mut p, 0, used_mib);
+                                        wr_u32(&mut p, 4, vram_total_mib);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
+                                    }
+                                    Err(e) => {
+                                        kprintln!("[mdl]  ERROR pre-merging extract_4b LoRA: {:?}", e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[6])
+                                    }
+                                }
                             }
                             None => {
                                 kprintln!("[mdl]  ERROR: invalid CHFLX2B7 header");
@@ -602,7 +636,7 @@ impl Module for B70IconModule {
                         (CMD_HEALTH, _) => {
                             let mut p = [0u8; 48];
                             let vram_used_mib =
-                                ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
+                                ((weights_mapped_bytes + merged_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
                             wr_u32(&mut p, 0, vram_used_mib);
                             wr_u32(&mut p, 4, vram_total_mib);
                             wr_u32(&mut p, 8, if model_hdr_ref.is_some() { 1 } else { 0 });
@@ -616,10 +650,10 @@ impl Module for B70IconModule {
                             let emb_bytes = TXT_SEQ_LEN * 2560 * 2;
                             let src = unsafe { core::slice::from_raw_parts(bulk_base, emb_bytes) };
                             let t0 = time::now_us();
-                            let out_va = if slot == 0 {
-                                act_va(act::POS_EMBEDS)
-                            } else {
-                                act_va(act::NEG_EMBEDS)
+                            let out_va = match slot {
+                                0 => act_va(act::POS_EMBEDS),
+                                1 => act_va(act::NEG_EMBEDS),
+                                _ => act_va(act::CONCEPT_EMBEDS),
                             };
                             let res = gpu
                                 .rt
@@ -678,8 +712,28 @@ impl Module for B70IconModule {
                             let num_refs = (rd_u32(&msg.payload, 16) as usize).min(MAX_REFS);
                             let cfg_scale = f32::from_bits(rd_u32(&msg.payload, 20));
                             let flags = rd_u32(&msg.payload, 24);
+                            let apg_eta_raw = f32::from_bits(rd_u32(&msg.payload, 28));
+                            let cache_interval = rd_u32(&msg.payload, 32);
+                            let concept_len = if (flags & FLAG_CONCEPT_MASK) != 0 {
+                                (rd_u32(&msg.payload, 36) as usize).min(MAX_CONCEPT_TOKENS) as u32
+                            } else {
+                                0
+                            };
                             let use_lora = (flags & FLAG_USE_EXTRACT_LORA) != 0;
                             let do_cfg = (flags & FLAG_DO_CFG) != 0;
+
+                            let dcfg = DenoiseConfig {
+                                cfg_scale,
+                                do_cfg,
+                                use_lora,
+                                cfg_zero_star: (flags & FLAG_CFG_ZERO_STAR) != 0,
+                                use_apg: (flags & FLAG_APG) != 0,
+                                apg_eta: if apg_eta_raw.is_finite() { apg_eta_raw } else { 0.25 },
+                                limited_cfg: (flags & FLAG_LIMITED_CFG) != 0,
+                                use_hicache: (flags & FLAG_HICACHE) != 0,
+                                cache_interval: if cache_interval == 0 { 2 } else { cache_interval },
+                                concept_len,
+                            };
 
                             let s_noise = (height / 16) * (width / 16);
                             let mut s_img = s_noise;
@@ -688,12 +742,6 @@ impl Module for B70IconModule {
                             }
                             let s_tot = (TXT_SEQ_LEN as u32) + s_img;
 
-                            // Bulk input layout packed by host:
-                            //   0: noise_f32 [s_noise * 128] (s_noise * 512 B)
-                            //   1: rope_cos_f32 [s_tot * 128] (s_tot * 512 B)
-                            //   2: rope_sin_f32 [s_tot * 128] (s_tot * 512 B)
-                            //   3: sigmas_f32 [steps + 1] ((steps + 1) * 4 B)
-                            //   4: t_projs_bf16 [steps * 256] (steps * 512 B)
                             let noise_bytes = (s_noise as usize) * 128 * 4;
                             let rope_bytes = (s_tot as usize) * 128 * 4;
                             let sig_bytes = (steps + 1) * 4;
@@ -716,23 +764,25 @@ impl Module for B70IconModule {
                                     sigmas[i] = f32::from_bits(rd_u32(raw, o_sig + i * 4));
                                 }
 
+                                let mut stats_out = (0u32, 0u32, 0u32);
                                 let res = gpu
                                     .rt
                                     .write_vram_bytes(act_vram(act::LATENTS_F32), &raw[o_noise..o_cos])
                                     .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_COS), &raw[o_cos..o_sin]))
                                     .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_SIN), &raw[o_sin..o_sig]))
                                     .and_then(|_| {
-                                        dit::denoise_loop(
+                                        let st = dit::denoise_loop(
                                             &mut gpu,
                                             hdr,
+                                            merged_ref,
                                             s_noise,
                                             &ref_lens[..num_refs],
                                             &sigmas[..=steps],
                                             &raw[o_tp..o_tp + tp_bytes],
-                                            cfg_scale,
-                                            do_cfg,
-                                            use_lora,
-                                        )
+                                            dcfg,
+                                        )?;
+                                        stats_out = st;
+                                        Ok(())
                                     })
                                     .and_then(|_| {
                                         vae::vae_decode_rgba(&mut gpu, hdr, act_va(act::LATENTS_F32), height, width)
@@ -740,7 +790,15 @@ impl Module for B70IconModule {
                                     .and_then(|out_act_off| {
                                         let out_bytes = (4 * width * height * 4) as usize;
                                         let dst = unsafe { core::slice::from_raw_parts_mut(bulk_base, out_bytes) };
-                                        gpu.rt.read_vram_bytes(act_vram(out_act_off), dst)
+                                        gpu.rt.read_vram_bytes(act_vram(out_act_off), dst)?;
+                                        if concept_len > 0 && stats_out.2 > 0 {
+                                            let c_bytes = (s_noise as usize) * (concept_len as usize) * 4;
+                                            let cdst = unsafe {
+                                                core::slice::from_raw_parts_mut(bulk_base.add(out_bytes), c_bytes)
+                                            };
+                                            gpu.rt.read_vram_bytes(act_vram(act::CONCEPT_SCORES), cdst)?;
+                                        }
+                                        Ok(())
                                     });
 
                                 let dt_ms = (time::now_us().saturating_sub(t0) / 1000) as u32;
@@ -749,18 +807,95 @@ impl Module for B70IconModule {
                                         jobs_served = jobs_served.saturating_add(1);
                                         last_infer_ms = dt_ms;
                                         kprintln!(
-                                            "[icon] job #{} {}x{} steps={} refs={} lora={} done in {} ms",
-                                            jobs_served, width, height, steps, num_refs, use_lora, dt_ms
+                                            "[icon] job #{} {}x{} steps={} refs={} lora={} dit={}/{} csteps={} done in {} ms",
+                                            jobs_served, width, height, steps, num_refs, use_lora,
+                                            stats_out.0, stats_out.1, stats_out.2, dt_ms
                                         );
-                                        let mut p = [0u8; 16];
+                                        let mut p = [0u8; 24];
                                         wr_u32(&mut p, 0, dt_ms);
                                         wr_u32(&mut p, 4, width);
                                         wr_u32(&mut p, 8, height);
+                                        wr_u32(&mut p, 12, stats_out.0);
+                                        wr_u32(&mut p, 16, stats_out.1);
+                                        wr_u32(&mut p, 20, stats_out.2);
                                         Message::new(MsgType::ModelAck, msg.seq, &p)
                                     }
                                     Err(e) => {
                                         kprintln!("[icon] DENOISE/DECODE ERROR: {:?}", e);
                                         Message::new(MsgType::ErrorResponse, msg.seq, &[14])
+                                    }
+                                }
+                            }
+                        }
+                        (CMD_CONCEPT_PROBE, Some(hdr)) => {
+                            let width = rd_u32(&msg.payload, 4);
+                            let height = rd_u32(&msg.payload, 8);
+                            let num_probes = (rd_u32(&msg.payload, 12) as usize).clamp(1, 8);
+                            let concept_len = (rd_u32(&msg.payload, 16) as usize).clamp(1, MAX_CONCEPT_TOKENS) as u32;
+
+                            let s_noise = (height / 16) * (width / 16);
+                            let s_tot = (TXT_SEQ_LEN as u32) + s_noise;
+                            let noise_bytes = (s_noise as usize) * 128 * 4;
+                            let rope_bytes = (s_tot as usize) * 128 * 4;
+                            let sig_bytes = num_probes * 4;
+                            let tp_bytes = num_probes * 512;
+                            let total_in = noise_bytes + 2 * rope_bytes + sig_bytes + tp_bytes;
+                            let out_bytes = (s_noise as usize) * (concept_len as usize) * 4;
+
+                            if total_in > ICON_BULK_MAX || out_bytes > ICON_BULK_MAX {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[15])
+                            } else {
+                                let t0 = time::now_us();
+                                let raw = unsafe { core::slice::from_raw_parts(bulk_base, total_in) };
+                                let o_noise = 0;
+                                let o_cos = o_noise + noise_bytes;
+                                let o_sin = o_cos + rope_bytes;
+                                let o_sig = o_sin + rope_bytes;
+                                let o_tp = o_sig + sig_bytes;
+
+                                let mut sigmas = [0.0f32; 8];
+                                for i in 0..num_probes {
+                                    sigmas[i] = f32::from_bits(rd_u32(raw, o_sig + i * 4));
+                                }
+
+                                let res = gpu
+                                    .rt
+                                    .write_vram_bytes(act_vram(act::LATENTS_F32), &raw[o_noise..o_cos])
+                                    .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_COS), &raw[o_cos..o_sin]))
+                                    .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_SIN), &raw[o_sin..o_sig]))
+                                    .and_then(|_| {
+                                        dit::concept_probe(
+                                            &mut gpu,
+                                            hdr,
+                                            s_noise,
+                                            &sigmas[..num_probes],
+                                            &raw[o_tp..o_tp + tp_bytes],
+                                            concept_len,
+                                        )
+                                    })
+                                    .and_then(|_| {
+                                        let dst = unsafe { core::slice::from_raw_parts_mut(bulk_base, out_bytes) };
+                                        gpu.rt.read_vram_bytes(act_vram(act::CONCEPT_SCORES), dst)
+                                    });
+
+                                let dt_ms = (time::now_us().saturating_sub(t0) / 1000) as u32;
+                                match res {
+                                    Ok(()) => {
+                                        jobs_served = jobs_served.saturating_add(1);
+                                        last_infer_ms = dt_ms;
+                                        kprintln!(
+                                            "[concept] probe #{} {}x{} probes={} c_len={} done in {} ms",
+                                            jobs_served, width, height, num_probes, concept_len, dt_ms
+                                        );
+                                        let mut p = [0u8; 16];
+                                        wr_u32(&mut p, 0, dt_ms);
+                                        wr_u32(&mut p, 4, s_noise);
+                                        wr_u32(&mut p, 8, concept_len);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
+                                    }
+                                    Err(e) => {
+                                        kprintln!("[concept] PROBE ERROR: {:?}", e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[16])
                                     }
                                 }
                             }

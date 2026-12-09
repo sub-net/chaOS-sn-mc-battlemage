@@ -22,6 +22,12 @@ pub const VRAM_ACT_BASE: u64 = 0x0000_0004_0000_0000; // 16 GiB offset
 pub const GPU_VA_ACT_BASE: u64 = 0x0000_0020_0000_0000;
 pub const ACT_ARENA_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB activation + VAE + desc arena
 
+/// Dedicated 7.5 GiB VRAM arena for pre-merged `extract_4b` LoRA weights (`W_base + A @ B`),
+/// computed once on GPU at `ModelFinalize` (~15 ms) so `extract_4b` runs with zero runtime LoRA overhead.
+pub const VRAM_MERGED_BASE: u64 = 0x0000_0004_8000_0000; // 18 GiB offset
+pub const GPU_VA_MERGED_BASE: u64 = 0x0000_0030_0000_0000;
+pub const MERGED_ARENA_BYTES: usize = 7_680 * 1024 * 1024; // 7.5 GiB (2 MiB aligned)
+
 /// Kernel slot indices inside `CcsRuntime` (`0..11`).
 pub mod kslot {
     pub const GEMM_BF16: usize = 0;
@@ -222,11 +228,26 @@ pub const CMD_ENCODE_TEXT: u32 = 1;
 pub const CMD_VAE_ENCODE_REF: u32 = 2;
 pub const CMD_DENOISE_AND_DECODE: u32 = 3;
 pub const CMD_HEALTH: u32 = 4;
+/// Fast standalone ConceptAttention probe (`arxiv:2502.04320`) on `REF_LATENTS[0]`.
+pub const CMD_CONCEPT_PROBE: u32 = 5;
 
 /// Flags for `CMD_DENOISE_AND_DECODE`.
 pub const FLAG_USE_EXTRACT_LORA: u32 = 1 << 0;
 pub const FLAG_DO_CFG: u32 = 1 << 1;
 pub const FLAG_SKIP_VAE_DECODE: u32 = 1 << 2;
+/// `CFG-Zero*` (`arxiv:2503.18886`): optimized scale `s*` + zero-init first step (when `steps >= 8`).
+pub const FLAG_CFG_ZERO_STAR: u32 = 1 << 3;
+/// `APG` (`arxiv:2410.02416`): parallel projection attenuation to eliminate high-CFG oversaturation.
+pub const FLAG_APG: u32 = 1 << 4;
+/// Limited-Interval CFG (`arxiv:2404.07724`): skip uncond pass outside `[0.15, 0.92]`.
+pub const FLAG_LIMITED_CFG: u32 = 1 << 5;
+/// `HiCache` (`arxiv:2508.16984`) + `RA-CFGCache` (`arxiv:2609.36433`) step forecasting.
+pub const FLAG_HICACHE: u32 = 1 << 6;
+/// `ConceptAttention` (`arxiv:2502.04320`): compute output-space part saliency maps during denoising.
+pub const FLAG_CONCEPT_MASK: u32 = 1 << 7;
+
+/// Maximum concept tokens supported by `ConceptAttention`.
+pub const MAX_CONCEPT_TOKENS: usize = 64;
 
 /// Maximum reference images encoded simultaneously (`style_anchor`, `silhouette_ref` or `composite`, `bg_plate`).
 pub const MAX_REFS: usize = 3;

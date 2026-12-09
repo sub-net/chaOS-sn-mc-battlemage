@@ -274,6 +274,43 @@ impl Qwen3Tokenizer {
         (padded, valid_len)
     }
 
+    /// Encode `ConceptAttention` concept phrases into a single Qwen3 sequence capped at
+    /// `MAX_CONCEPT_TOKENS` (64), returning `(ids[512], valid_len, concept_len, spans)`.
+    pub fn encode_concept_groups(
+        &self,
+        concepts: &[&str],
+    ) -> ([u32; TXT_SEQ_LEN], u32, u32, Vec<(usize, usize)>) {
+        let mut ids = Vec::with_capacity(64);
+        let mut spans = Vec::with_capacity(concepts.len());
+        ids.push(IM_START_ID);
+        self.encode_plain("user\n", &mut ids);
+        for (i, &phrase) in concepts.iter().enumerate() {
+            if i > 0 {
+                self.encode_plain(", ", &mut ids);
+            }
+            let s = ids.len();
+            self.encode_plain(phrase, &mut ids);
+            let e = ids.len();
+            spans.push((s.min(64), e.min(64)));
+        }
+        let concept_len = ids.len().min(64) as u32;
+        ids.push(IM_END_ID);
+        self.encode_plain("\n", &mut ids);
+        ids.push(IM_START_ID);
+        self.encode_plain("assistant\n", &mut ids);
+        ids.push(THINK_START_ID);
+        self.encode_plain("\n\n", &mut ids);
+        ids.push(THINK_END_ID);
+        self.encode_plain("\n\n", &mut ids);
+
+        let valid_len = ids.len().min(TXT_SEQ_LEN) as u32;
+        let mut padded = [PAD_TOKEN_ID; TXT_SEQ_LEN];
+        for i in 0..(valid_len as usize) {
+            padded[i] = ids[i];
+        }
+        (padded, valid_len, concept_len, spans)
+    }
+
     /// Look up `[512, 2560]` BF16 input embeddings (2,621,440 bytes) from `flux2-klein-embed.bf16`.
     pub fn lookup_embeddings(&self, ids: &[u32; TXT_SEQ_LEN]) -> Result<Vec<u8>, String> {
         const ROW_BYTES: usize = 2560 * 2;
