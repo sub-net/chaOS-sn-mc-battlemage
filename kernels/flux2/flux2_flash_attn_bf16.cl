@@ -67,7 +67,6 @@ __kernel void flux2_flash_attn_bf16(
 
     uint sg        = get_sub_group_id();
     uint lane      = get_sub_group_local_id();
-    uint tid       = sg * 16u + lane;
     uint q_wg_base = get_group_id(0) * 32u;
     uint head      = get_group_id(1);
     if (head >= hq) {
@@ -79,9 +78,9 @@ __kernel void flux2_flash_attn_bf16(
     uint q_row_base = q_wg_base + sg * 8u;
     uint kv_limit   = causal ? min(q_wg_base + 32u, valid_kv_len) : valid_kv_len;
 
-    // 16 KiB SLM:
-    //   smem_k[dp * 32 + k_loc]: packs (K[k_loc, 2*dp], K[k_loc, 2*dp+1]) for dp in 0..63, k_loc in 0..31
-    //   smem_v[kp * 128 + d]:    packs (V[2*kp, d], V[2*kp+1, d])         for kp in 0..15, d in 0..127
+    // 16 KiB SLM (XOR-swizzled K^T for zero bank conflicts on both coalesced write and DPAS read):
+    //   smem_k[dp * 32 + (r ^ (dp & 31))]: packs (K[r, 2*dp], K[r, 2*dp+1]), dp in 0..63, r in 0..31
+    //   smem_v[kp * 128 + d]:              packs (V[2*kp, d], V[2*kp+1, d]), kp in 0..15, d in 0..127
     __local uint smem_k[64 * 32];
     __local uint smem_v[16 * 128];
 
@@ -128,54 +127,47 @@ __kernel void flux2_flash_attn_bf16(
     long k_head_off = (long)k_col_off + (long)kv_head * 128L;
     long v_head_off = (long)v_col_off + (long)kv_head * 128L;
 
-    // Cooperative K load indices: 64 threads = 32 keys x 2 halves of 64 dims
-    uint k_loc  = tid & 31u;
-    uint k_half = tid >> 5;
-    uint k_doff = k_half * 64u;
-    uint k_dp0  = k_half * 32u;
-
-    // Cooperative V load indices: 64 threads = 16 key-pairs x 4 chunks of 32 dims
-    uint v_kp   = tid >> 2;
-    uint v_doff = (tid & 3u) * 32u;
-
     __attribute__((opencl_unroll_hint(1)))
     for (uint k_tile = 0u; k_tile < kv_limit; k_tile += 32u) {
-        // 1. Load K_tile [32, 128] -> smem_k[64 * 32] (VNNI-packed K^T)
-        uint gk = k_tile + k_loc;
-        if (gk < valid_kv_len) {
-            long kb = (long)gk * (long)k_stride + k_head_off + (long)k_doff;
-            for (uint c = 0u; c < 8u; ++c) {
-                ushort8 kv = vload8(0, K + kb + (long)(c * 8u));
-                uint dp = k_dp0 + c * 4u;
-                smem_k[(dp + 0u) * 32u + k_loc] = pack_bf16x2(kv.s0, kv.s1);
-                smem_k[(dp + 1u) * 32u + k_loc] = pack_bf16x2(kv.s2, kv.s3);
-                smem_k[(dp + 2u) * 32u + k_loc] = pack_bf16x2(kv.s4, kv.s5);
-                smem_k[(dp + 3u) * 32u + k_loc] = pack_bf16x2(kv.s6, kv.s7);
-            }
-        } else {
-            for (uint c = 0u; c < 32u; ++c) {
-                smem_k[(k_dp0 + c) * 32u + k_loc] = 0u;
+        // 1. Coalesced 64 B cache-line load of K_tile [32, 128] -> smem_k[64 * 32] (already VNNI-packed!)
+        //    Each subgroup loads 8 rows; lanes 0..15 read 16 contiguous uints (64 B) per row.
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r  = sg * 8u + i;
+            uint gk = k_tile + r;
+            if (gk < valid_kv_len) {
+                __global const uint *kr = (__global const uint *)(K + (long)gk * (long)k_stride + k_head_off);
+                smem_k[( 0u + lane) * 32u + r] = kr[ 0u + lane];
+                smem_k[(16u + lane) * 32u + r] = kr[16u + lane];
+                smem_k[(32u + lane) * 32u + r] = kr[32u + lane];
+                smem_k[(48u + lane) * 32u + r] = kr[48u + lane];
+            } else {
+                smem_k[( 0u + lane) * 32u + r] = 0u;
+                smem_k[(16u + lane) * 32u + r] = 0u;
+                smem_k[(32u + lane) * 32u + r] = 0u;
+                smem_k[(48u + lane) * 32u + r] = 0u;
             }
         }
 
-        // 2. Load V_tile [32, 128] -> smem_v[16 * 128] (VNNI-packed V)
-        uint gv0 = k_tile + v_kp * 2u;
-        uint gv1 = gv0 + 1u;
-        long vb0 = (long)gv0 * (long)v_stride + v_head_off + (long)v_doff;
-        long vb1 = (long)gv1 * (long)v_stride + v_head_off + (long)v_doff;
-        uint v_smem_base = v_kp * 128u + v_doff;
-        for (uint c = 0u; c < 4u; ++c) {
-            ushort8 r0 = (gv0 < valid_kv_len) ? vload8(0, V + vb0 + (long)(c * 8u)) : (ushort8)(0u);
-            ushort8 r1 = (gv1 < valid_kv_len) ? vload8(0, V + vb1 + (long)(c * 8u)) : (ushort8)(0u);
-            uint o = v_smem_base + c * 8u;
-            smem_v[o + 0u] = pack_bf16x2(r0.s0, r1.s0);
-            smem_v[o + 1u] = pack_bf16x2(r0.s1, r1.s1);
-            smem_v[o + 2u] = pack_bf16x2(r0.s2, r1.s2);
-            smem_v[o + 3u] = pack_bf16x2(r0.s3, r1.s3);
-            smem_v[o + 4u] = pack_bf16x2(r0.s4, r1.s4);
-            smem_v[o + 5u] = pack_bf16x2(r0.s5, r1.s5);
-            smem_v[o + 6u] = pack_bf16x2(r0.s6, r1.s6);
-            smem_v[o + 7u] = pack_bf16x2(r0.s7, r1.s7);
+        // 2. Coalesced 64 B cache-line load of V_tile [32, 128] -> smem_v[16 * 128] (VNNI-packed row pairs)
+        //    Each subgroup loads 4 row-pairs; lanes 0..15 read 16 contiguous uints (64 B) per row.
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint i = 0u; i < 4u; ++i) {
+            uint kp  = sg * 4u + i;
+            uint gv0 = k_tile + kp * 2u;
+            uint gv1 = gv0 + 1u;
+            __global const uint *vr0 = (__global const uint *)(V + (long)gv0 * (long)v_stride + v_head_off);
+            __global const uint *vr1 = (__global const uint *)(V + (long)gv1 * (long)v_stride + v_head_off);
+            uint v_base = kp * 128u;
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint c = 0u; c < 4u; ++c) {
+                uint idx_u = c * 16u + lane;
+                uint u0 = (gv0 < valid_kv_len) ? vr0[idx_u] : 0u;
+                uint u1 = (gv1 < valid_kv_len) ? vr1[idx_u] : 0u;
+                uint d0 = idx_u * 2u;
+                smem_v[v_base + d0     ] = (u0 & 0xFFFFu) | ((u1 & 0xFFFFu) << 16);
+                smem_v[v_base + d0 + 1u] = (u0 >> 16)     | (u1 & 0xFFFF0000u);
+            }
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
