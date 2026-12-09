@@ -627,9 +627,9 @@ pub fn denoise_loop(
         gpu.copy_strided_bf16(d_lat_in_va, lat_bf16_va, s_noise, 128, 128, 0, 128, 0)?;
         gpu.flush()?;
 
-        // Limited-Interval CFG (arxiv:2404.07724): skip uncond pass outside [0.15, 0.92]
-        let run_uncond = cfg.do_cfg
-            && (!cfg.limited_cfg || cfg.use_lora || (sigma >= 0.15 && sigma <= 0.92));
+        // Limited-Interval CFG (arxiv:2404.07724, tail-only): keep negative-prompt CFG active
+        // during all early silhouette-forming steps (sigma >= 0.20) and skip uncond in the low-noise tail.
+        let run_uncond = cfg.do_cfg && (!cfg.limited_cfg || sigma >= 0.20);
 
         // HiCache + RA-CFGCache (arxiv:2508.16984, arxiv:2609.36433) forecast decision
         let warmup_done = step >= 4;

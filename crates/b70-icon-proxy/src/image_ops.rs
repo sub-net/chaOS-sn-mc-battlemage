@@ -373,12 +373,16 @@ pub fn concept_scores_to_rgb_mask(
         (var[2] / wsum.max(1e-4)).sqrt().max(1e-3),
     ];
 
-    let temp = 1.6f32;
+    // Use shared pooled scale across R/G/B so sparse secondary fittings (G) do not get inflated
+    let pooled_std = ((std[0] * std[0] + std[1] * std[1] + std[2] * std[2]) / 3.0)
+        .sqrt()
+        .max(1e-3);
+    let temp = 2.0f32;
     let mut probs = vec![[0.0f32; 3]; np];
     for p in 0..np {
-        let z0 = ((raw[p][0] - mean[0]) / std[0]) * temp;
-        let z1 = ((raw[p][1] - mean[1]) / std[1]) * temp;
-        let z2 = ((raw[p][2] - mean[2]) / std[2]) * temp;
+        let z0 = ((raw[p][0] - mean[0]) / pooled_std) * temp;
+        let z1 = (((raw[p][1] - mean[1]) / pooled_std) - 0.35) * temp;
+        let z2 = ((raw[p][2] - mean[2]) / pooled_std) * temp;
         let m = z0.max(z1).max(z2);
         let e0 = (z0 - m).exp();
         let e1 = (z1 - m).exp();

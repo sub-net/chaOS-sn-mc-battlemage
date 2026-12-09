@@ -110,7 +110,7 @@ fn default_mask_steps() -> u32 { 16 }
 fn default_seed() -> u64 { 42 }
 fn default_size() -> u32 { 512 }
 fn default_true() -> bool { true }
-fn default_apg_eta() -> f32 { 0.25 }
+fn default_apg_eta() -> f32 { 0.5 }
 fn default_cache_interval() -> u32 { 2 }
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -318,7 +318,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
             let ds = get_bool("downsample_128", false);
             let cz = get_bool("cfg_zero_star", true);
             let ap = get_bool("apg", true);
-            let eta = get_str("apg_eta").and_then(|s| s.parse().ok()).unwrap_or(0.25);
+            let eta = get_str("apg_eta").and_then(|s| s.parse().ok()).unwrap_or(0.5);
             let lc = get_bool("limited_cfg", true);
             let hc = get_bool("hicache", true);
             let ci = get_str("cache_interval").and_then(|s| s.parse().ok()).unwrap_or(2);
@@ -409,7 +409,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
             cfg_zero_star: false,
             use_apg: false,
             apg_eta: 1.0,
-            limited_cfg: false,
+            limited_cfg: true,
             use_hicache: false,
             cache_interval: 1,
             concept_len: 0,
@@ -448,7 +448,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
 fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32, &'static str), String> {
     let t0 = Instant::now();
     let (base_img, labels, seed, steps, cfg_scale, mode_str) = if ct.starts_with("image/png") {
-        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32, "concept".to_string())
+        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32, "edit".to_string())
     } else if ct.starts_with("multipart/form-data") {
         let boundary = ct
             .split("boundary=")
@@ -467,7 +467,7 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32,
         let mode = parts
             .get("mode")
             .map(|b| String::from_utf8_lossy(b).trim().to_string())
-            .unwrap_or_else(|| "concept".to_string());
+            .unwrap_or_else(|| "edit".to_string());
         (decode_rgba(img_bytes)?, labels, 42u64, 16u32, 4.0f32, mode)
     } else {
         let req: MaskReq = serde_json::from_slice(body).map_err(|e| format!("parse JSON: {e}"))?;
@@ -478,7 +478,7 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32,
             req.seed,
             req.steps,
             req.cfg_scale,
-            req.mode.unwrap_or_else(|| "concept".to_string()),
+            req.mode.unwrap_or_else(|| "edit".to_string()),
         )
     };
 
