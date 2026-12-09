@@ -70,8 +70,8 @@ pub fn nchw_f32_to_rgba(buf: &[f32], w: u32, h: u32) -> RgbaImage {
             let g = to_u8(buf[1 * hw + idx]);
             let b = to_u8(buf[2 * hw + idx]);
             let a = to_u8(buf[3 * hw + idx]);
-            // Clamp near-zero alpha noise (< 4/255) cleanly to 0 for true alpha=0 corners.
-            let a_clean = if a < 4 { 0 } else { a };
+            // Clamp soft background mist (< 7% opacity) cleanly to 0 for halo-free alpha=0 edges.
+            let a_clean = if a < 18 { 0 } else { a };
             img.put_pixel(x, y, Rgba([r, g, b, a_clean]));
         }
     }
@@ -121,7 +121,7 @@ pub fn tight_crop_premul_lanczos(img: &RgbaImage, size: u32, pad_frac: f32) -> R
     let mut y1 = 0u32;
     for y in 0..h {
         for x in 0..w {
-            if img.get_pixel(x, y).0[3] > 12 {
+            if img.get_pixel(x, y).0[3] > 20 {
                 x0 = x0.min(x);
                 y0 = y0.min(y);
                 x1 = x1.max(x + 1);
@@ -183,7 +183,8 @@ pub fn tight_crop_premul_lanczos(img: &RgbaImage, size: u32, pad_frac: f32) -> R
 
 /// Refine a FLUX.2 RGB semantic part-mask render against the exact input base icon's alpha
 /// so pixels match 1:1, foreground sums cleanly to `(R, G, B)`, and background is `(0, 0, 0, 255)`.
-pub fn refine_rgb_part_mask(base_icon: &RgbaImage, seg_render: &RgbaImage) -> RgbaImage {
+/// When `swap_rb` is true, maps rendered BLUE -> output R (primary metal) and rendered RED -> output B (wood/grip).
+pub fn refine_rgb_part_mask(base_icon: &RgbaImage, seg_render: &RgbaImage, swap_rb: bool) -> RgbaImage {
     let w = base_icon.width();
     let h = base_icon.height();
     let seg = if seg_render.width() == w && seg_render.height() == h {
@@ -202,9 +203,11 @@ pub fn refine_rgb_part_mask(base_icon: &RgbaImage, seg_render: &RgbaImage) -> Rg
                 continue;
             }
             let s = seg.get_pixel(x, y).0;
-            let r = s[0] as f32;
-            let g = s[1] as f32;
-            let b = s[2] as f32;
+            let (r, g, b) = if swap_rb {
+                (s[2] as f32, s[1] as f32, s[0] as f32)
+            } else {
+                (s[0] as f32, s[1] as f32, s[2] as f32)
+            };
             let min_c = r.min(g).min(b);
             // Subtract neutral grey floor so desaturated smudges don't pollute all 3 channels
             let cr = (r - min_c).max(0.0);

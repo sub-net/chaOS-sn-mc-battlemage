@@ -410,8 +410,11 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32)
         .as_deref()
         .unwrap_or("wooden shaft, wooden handle, leather grip wrap, or wooden shield plank face");
 
+    // Use hue-aligned proxy colors for FLUX.2 editing (cool steel -> BLUE, fittings -> GREEN,
+    // warm wood/leather -> RED), then swap B<->R in refine_rgb_part_mask back to the NFA
+    // contract (R=primary metal, G=secondary fittings/rim, B=wood/grip/shield-face).
     let seg_prompt = format!(
-        "Pixel-aligned flat solid-color material segmentation mask of the exact object in image 1 on a pure solid black #000000 background. Keep the EXACT identical silhouette, pose, and proportions of image 1 with zero shifting or redrawing. Recolor ONLY the {r_lbl} in flat pure solid bright RED (#FF0000). Recolor ONLY the {g_lbl} in flat pure solid bright GREEN (#00FF00). Recolor ONLY the {b_lbl} in flat pure solid bright BLUE (#0000FF). Completely flat unshaded pure RGB segmentation mask, no lighting, no texture, no shading, no gradients, no outlines."
+        "Exact pixel-aligned flat 3-color semantic segmentation mask of the object in image 1 on a pure solid black #000000 background. Keep the EXACT identical silhouette and pixel alignment. Paint ALL metal parts ({r_lbl}) in flat pure solid bright BLUE (#0000FF). Paint ONLY the {g_lbl} in flat pure solid bright GREEN (#00FF00). Paint ALL wooden and leather parts ({b_lbl}) in flat pure solid bright RED (#FF0000). Completely flat unshaded 3-color segmentation mask, zero lighting, zero texture, zero shading, zero gradients."
     );
     let seg_neg = "shading, highlights, shadows, oil paint texture, realistic lighting, gradients, grey, white background, shifted silhouette, extra parts, blur, glow, text";
 
@@ -437,7 +440,7 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32)
     )?;
     drop(shm);
 
-    let mask_img = refine_rgb_part_mask(&base_img, &seg_512);
+    let mask_img = refine_rgb_part_mask(&base_img, &seg_512, true);
     let png = encode_rgba_png(&mask_img)?;
     Ok((png, t0.elapsed().as_millis() as u32))
 }
