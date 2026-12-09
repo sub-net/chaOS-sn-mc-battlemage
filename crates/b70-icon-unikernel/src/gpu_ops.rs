@@ -4,7 +4,7 @@ use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep, DispatchParams};
 use chaos::time;
 use flux2_proto::{GPU_VA_ACT_BASE, VRAM_ACT_BASE, kslot};
 
-pub const MAX_POLLS: u32 = 200_000_000;
+pub const MAX_POLLS: u32 = 2_000_000_000;
 
 /// Offsets inside the 2 GiB VRAM activation arena (`VRAM_ACT_BASE` / `GPU_VA_ACT_BASE`).
 pub mod act {
@@ -530,7 +530,7 @@ impl<'a> GpuExec<'a> {
         ];
         self.push_op(
             kslot::VAE_CONV2D,
-            [ceil_div(w_out, 16), ceil_div(h_out, 8), c_out],
+            [ceil_div(w_out, 16), ceil_div(h_out, 8), ceil_div(c_out, 8)],
             &desc,
         )
     }

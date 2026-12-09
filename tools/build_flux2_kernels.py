@@ -40,7 +40,12 @@ FLUX2_KERNELS: list[tuple[str, str, int, bool]] = [
     ("flux2_elem_ops", BASE_OPTS, 128, False),
     ("vae_gn_silu_f32", BASE_OPTS, 128, False),
     ("vae_conv2d_f32", BASE_OPTS, 128, False),
-    ("vae_spatial_f32", BASE_OPTS, 128, False),
+    (
+        "vae_spatial_f32",
+        f"{BASE_OPTS} -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
+        256,
+        False,
+    ),
 ]
 
 
