@@ -1,0 +1,234 @@
+#![no_std]
+
+//! Shared `#![no_std]` binary format (`CHFLX2B7` v1), VRAM layout constants, and Ring-0 `ivshmem`
+//! RPC payloads for the `jf01` Intel Arc Pro B70 FLUX.2-klein-base-4B + AlphaVAE icon unikernel.
+
+pub const CHFLX2_MAGIC: [u8; 8] = *b"CHFLX2B7";
+pub const CHFLX2_VERSION: u32 = 1;
+pub const HEADER_BYTES: usize = 16_384;
+pub const MAX_TENSORS: usize = 1024;
+
+/// Maximum bulk transfer size inside a 64 MiB `ivshmem` window (`BULK_OFFSET = 1 MiB`).
+pub const ICON_BULK_MAX: usize = 32 * 1024 * 1024;
+
+/// Fixed VRAM & GPU VA layout on the 32 GiB Intel Arc Pro B70 (`8086:e223`).
+/// - `0x0000_0000..0x0200_0000` (32 MiB): PPGTT, CCS ISA slots (32 x 64 KiB), driver scratch.
+/// - `0x0200_0000..0x0003_8000_0000` (~14 GiB): Packed `CHFLX2B7` weights (~12.2 GiB resident).
+/// - `0x0004_0000_0000..0x0005_0000_0000` (4 GiB): Activation / latent / VAE / descriptor arena.
+pub const VRAM_WEIGHTS_BASE: u64 = 0x0200_0000;
+pub const GPU_VA_WEIGHTS_BASE: u64 = 0x0000_0010_0000_0000;
+
+pub const VRAM_ACT_BASE: u64 = 0x0000_0004_0000_0000; // 16 GiB offset
+pub const GPU_VA_ACT_BASE: u64 = 0x0000_0020_0000_0000;
+pub const ACT_ARENA_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB activation + VAE + desc arena
+
+/// Kernel slot indices inside `CcsRuntime` (`0..11`).
+pub mod kslot {
+    pub const GEMM_BF16: usize = 0;
+    pub const RMSNORM_BF16: usize = 1;
+    pub const ROPE_1D_BF16: usize = 2;
+    pub const ROPE_4D_BF16: usize = 3;
+    pub const FLASH_ATTN_BF16: usize = 4;
+    pub const ADALN_MOD_BF16: usize = 5;
+    pub const SWIGLU_BF16: usize = 6;
+    pub const ELEM_OPS: usize = 7;
+    pub const VAE_GN_SILU: usize = 8;
+    pub const VAE_CONV2D: usize = 9;
+    pub const VAE_SPATIAL: usize = 10;
+    pub const COUNT: usize = 11;
+}
+
+/// Fixed tensor table indices inside `CHFLX2B7` (must match `tools/pack_flux2_b70.py` 1:1).
+pub mod tid {
+    pub const QWEN_BASE: usize = 0; // 27 * 8 = 216
+    pub const DIT_GLOBAL_BASE: usize = 224; // 9
+    pub const DIT_DOUBLE_BASE: usize = 240; // 5 * 12 = 60
+    pub const DIT_SINGLE_BASE: usize = 304; // 20 * 4 = 80
+    pub const LORA_DOUBLE_BASE: usize = 400; // 5 * 16 = 80
+    pub const LORA_SINGLE_BASE: usize = 480; // 20 * 4 = 80
+    pub const VAE_BASE: usize = 576;
+
+    // Qwen3 per-layer offsets (layer l in 0..27)
+    #[inline]
+    pub const fn qwen_in_norm(l: usize) -> usize { QWEN_BASE + l * 8 + 0 }
+    #[inline]
+    pub const fn qwen_qkv(l: usize) -> usize { QWEN_BASE + l * 8 + 1 }
+    #[inline]
+    pub const fn qwen_q_norm(l: usize) -> usize { QWEN_BASE + l * 8 + 2 }
+    #[inline]
+    pub const fn qwen_k_norm(l: usize) -> usize { QWEN_BASE + l * 8 + 3 }
+    #[inline]
+    pub const fn qwen_o_proj(l: usize) -> usize { QWEN_BASE + l * 8 + 4 }
+    #[inline]
+    pub const fn qwen_post_norm(l: usize) -> usize { QWEN_BASE + l * 8 + 5 }
+    #[inline]
+    pub const fn qwen_gate_up(l: usize) -> usize { QWEN_BASE + l * 8 + 6 }
+    #[inline]
+    pub const fn qwen_down(l: usize) -> usize { QWEN_BASE + l * 8 + 7 }
+
+    // Flux2 DiT globals
+    pub const DIT_TIME_W1: usize = DIT_GLOBAL_BASE + 0;
+    pub const DIT_TIME_W2: usize = DIT_GLOBAL_BASE + 1;
+    pub const DIT_X_EMBED: usize = DIT_GLOBAL_BASE + 2;
+    pub const DIT_CTX_EMBED: usize = DIT_GLOBAL_BASE + 3;
+    pub const DIT_DOUBLE_MOD_IMG: usize = DIT_GLOBAL_BASE + 4;
+    pub const DIT_DOUBLE_MOD_TXT: usize = DIT_GLOBAL_BASE + 5;
+    pub const DIT_SINGLE_MOD: usize = DIT_GLOBAL_BASE + 6;
+    pub const DIT_NORM_OUT: usize = DIT_GLOBAL_BASE + 7;
+    pub const DIT_PROJ_OUT: usize = DIT_GLOBAL_BASE + 8;
+
+    // Flux2 double block b in 0..5
+    #[inline]
+    pub const fn dit_dbl_img_qkv(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 0 }
+    #[inline]
+    pub const fn dit_dbl_img_nq(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 1 }
+    #[inline]
+    pub const fn dit_dbl_img_nk(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 2 }
+    #[inline]
+    pub const fn dit_dbl_img_out(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 3 }
+    #[inline]
+    pub const fn dit_dbl_img_ff_in(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 4 }
+    #[inline]
+    pub const fn dit_dbl_img_ff_out(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 5 }
+    #[inline]
+    pub const fn dit_dbl_txt_qkv(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 6 }
+    #[inline]
+    pub const fn dit_dbl_txt_nq(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 7 }
+    #[inline]
+    pub const fn dit_dbl_txt_nk(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 8 }
+    #[inline]
+    pub const fn dit_dbl_txt_out(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 9 }
+    #[inline]
+    pub const fn dit_dbl_txt_ff_in(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 10 }
+    #[inline]
+    pub const fn dit_dbl_txt_ff_out(b: usize) -> usize { DIT_DOUBLE_BASE + b * 12 + 11 }
+
+    // Flux2 single block b in 0..20
+    #[inline]
+    pub const fn dit_sgl_qkv_mlp(b: usize) -> usize { DIT_SINGLE_BASE + b * 4 + 0 }
+    #[inline]
+    pub const fn dit_sgl_nq(b: usize) -> usize { DIT_SINGLE_BASE + b * 4 + 1 }
+    #[inline]
+    pub const fn dit_sgl_nk(b: usize) -> usize { DIT_SINGLE_BASE + b * 4 + 2 }
+    #[inline]
+    pub const fn dit_sgl_out(b: usize) -> usize { DIT_SINGLE_BASE + b * 4 + 3 }
+
+    // extract_4b LoRA (target idx: 0=img_qkv, 1=img_out, 2=img_ff_in, 3=img_ff_out,
+    //                              4=txt_qkv, 5=txt_out, 6=txt_ff_in, 7=txt_ff_out)
+    #[inline]
+    pub const fn lora_dbl_a(b: usize, tgt: usize) -> usize { LORA_DOUBLE_BASE + b * 16 + tgt * 2 }
+    #[inline]
+    pub const fn lora_dbl_b(b: usize, tgt: usize) -> usize { LORA_DOUBLE_BASE + b * 16 + tgt * 2 + 1 }
+    #[inline]
+    pub const fn lora_sgl_a(b: usize, tgt: usize) -> usize { LORA_SINGLE_BASE + b * 4 + tgt * 2 }
+    #[inline]
+    pub const fn lora_sgl_b(b: usize, tgt: usize) -> usize { LORA_SINGLE_BASE + b * 4 + tgt * 2 + 1 }
+
+    // AlphaVAE (4-ch RGBA, F32)
+    pub const VAE_BN_MEAN: usize = VAE_BASE + 0;
+    pub const VAE_BN_VAR: usize = VAE_BASE + 1;
+    pub const VAE_ENC_CONV_IN_W: usize = VAE_BASE + 2;
+    pub const VAE_ENC_CONV_IN_B: usize = VAE_BASE + 3;
+    pub const VAE_ENC_DOWN_BASE: usize = VAE_BASE + 4; // 4 * 22
+    pub const VAE_ENC_MID_BASE: usize = VAE_BASE + 92; // 30
+    pub const VAE_ENC_NORM_OUT_W: usize = VAE_BASE + 122;
+    pub const VAE_ENC_NORM_OUT_B: usize = VAE_BASE + 123;
+    pub const VAE_ENC_CONV_OUT_W: usize = VAE_BASE + 124;
+    pub const VAE_ENC_CONV_OUT_B: usize = VAE_BASE + 125;
+    pub const VAE_QUANT_CONV_W: usize = VAE_BASE + 126;
+    pub const VAE_QUANT_CONV_B: usize = VAE_BASE + 127;
+
+    pub const VAE_POST_QUANT_W: usize = VAE_BASE + 128;
+    pub const VAE_POST_QUANT_B: usize = VAE_BASE + 129;
+    pub const VAE_DEC_CONV_IN_W: usize = VAE_BASE + 130;
+    pub const VAE_DEC_CONV_IN_B: usize = VAE_BASE + 131;
+    pub const VAE_DEC_MID_BASE: usize = VAE_BASE + 132; // 30
+    pub const VAE_DEC_UP_BASE: usize = VAE_BASE + 162; // 4 * 32
+    pub const VAE_DEC_NORM_OUT_W: usize = VAE_BASE + 290;
+    pub const VAE_DEC_NORM_OUT_B: usize = VAE_BASE + 291;
+    pub const VAE_DEC_CONV_OUT_W: usize = VAE_BASE + 292;
+    pub const VAE_DEC_CONV_OUT_B: usize = VAE_BASE + 293;
+
+    #[inline]
+    pub const fn vae_enc_down_resnet(b: usize, r: usize) -> usize { VAE_ENC_DOWN_BASE + b * 22 + r * 10 }
+    #[inline]
+    pub const fn vae_enc_down_ds_w(b: usize) -> usize { VAE_ENC_DOWN_BASE + b * 22 + 20 }
+    #[inline]
+    pub const fn vae_enc_down_ds_b(b: usize) -> usize { VAE_ENC_DOWN_BASE + b * 22 + 21 }
+
+    #[inline]
+    pub const fn vae_dec_up_resnet(b: usize, r: usize) -> usize { VAE_DEC_UP_BASE + b * 32 + r * 10 }
+    #[inline]
+    pub const fn vae_dec_up_us_w(b: usize) -> usize { VAE_DEC_UP_BASE + b * 32 + 30 }
+    #[inline]
+    pub const fn vae_dec_up_us_b(b: usize) -> usize { VAE_DEC_UP_BASE + b * 32 + 31 }
+}
+
+/// Parsed `CHFLX2B7` binary header (lives in VRAM at `VRAM_WEIGHTS_BASE` or host RAM).
+#[derive(Clone, Copy)]
+pub struct Flux2Header {
+    pub total_bytes: u64,
+    pub offsets: [u64; MAX_TENSORS],
+    pub sizes: [u32; MAX_TENSORS],
+}
+
+impl Flux2Header {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < HEADER_BYTES {
+            return None;
+        }
+        if raw[0..8] != CHFLX2_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let num = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        if ver != CHFLX2_VERSION || num != MAX_TENSORS {
+            return None;
+        }
+        let total_bytes = u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]);
+        let mut offsets = [0u64; MAX_TENSORS];
+        let mut sizes = [0u32; MAX_TENSORS];
+        for i in 0..MAX_TENSORS {
+            let o = 64 + i * 8;
+            offsets[i] = u64::from_le_bytes([
+                raw[o], raw[o + 1], raw[o + 2], raw[o + 3],
+                raw[o + 4], raw[o + 5], raw[o + 6], raw[o + 7],
+            ]);
+            let s = 64 + MAX_TENSORS * 8 + i * 4;
+            sizes[i] = u32::from_le_bytes([raw[s], raw[s + 1], raw[s + 2], raw[s + 3]]);
+        }
+        Some(Self {
+            total_bytes,
+            offsets,
+            sizes,
+        })
+    }
+
+    #[inline]
+    pub fn va(&self, slot: usize) -> u64 {
+        let off = self.offsets[slot];
+        if off == 0 {
+            0
+        } else {
+            GPU_VA_WEIGHTS_BASE + off
+        }
+    }
+}
+
+/// Ring-0 RPC sub-commands carried in `MsgType::TokenStep` (`payload[0..4]`).
+pub const CMD_ENCODE_TEXT: u32 = 1;
+pub const CMD_VAE_ENCODE_REF: u32 = 2;
+pub const CMD_DENOISE_AND_DECODE: u32 = 3;
+pub const CMD_HEALTH: u32 = 4;
+
+/// Flags for `CMD_DENOISE_AND_DECODE`.
+pub const FLAG_USE_EXTRACT_LORA: u32 = 1 << 0;
+pub const FLAG_DO_CFG: u32 = 1 << 1;
+pub const FLAG_SKIP_VAE_DECODE: u32 = 1 << 2;
+
+/// Maximum reference images encoded simultaneously (`style_anchor`, `silhouette_ref` or `composite`, `bg_plate`).
+pub const MAX_REFS: usize = 3;
+/// Text sequence length fixed by `Flux2KleinPipeline` (`max_length = 512`).
+pub const TXT_SEQ_LEN: usize = 512;

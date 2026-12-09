@@ -1,0 +1,19 @@
+[package]
+name = "b70-icon-unikernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS Ring-0 PVH unikernel for FLUX.2-klein-base-4B + AlphaVAE on Intel Arc Pro B70"
+
+[[bin]]
+name = "B70ICON"
+path = "src/main.rs"
+
+[features]
+default = ["pvh"]
+pvh = ["chaos/pvh"]
+
+[dependencies]
+chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-bmg"] }
+chaos-ipc = { git = "https://github.com/sub-net/chaOS" }
+flux2-proto = { path = "../flux2-proto" }

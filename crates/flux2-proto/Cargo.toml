@@ -1,0 +1,8 @@
+[package]
+name = "flux2-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std CHFLX2B7 model header, tensor table indices, and Ring-0 ivshmem RPC protocol"
+
+[dependencies]

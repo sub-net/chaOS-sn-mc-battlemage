@@ -4,12 +4,16 @@ members = [
     "crates/inference",
     "crates/unikernel",
     "crates/host-proxy",
+    "crates/flux2-proto",
+    "crates/b70-icon-unikernel",
+    "crates/b70-icon-proxy",
 ]
-# `unikernel` targets `x86_64-unknown-uefi` and is built explicitly with
-# `cargo build -p chaos-sn-mc-battlemage --target x86_64-unknown-uefi`.
+# `unikernel` targets `x86_64-unknown-uefi` and `b70-icon-unikernel` targets `x86_64-unknown-none`.
 default-members = [
     "crates/inference",
     "crates/host-proxy",
+    "crates/flux2-proto",
+    "crates/b70-icon-proxy",
 ]
 
 [workspace.package]

@@ -1,0 +1,787 @@
+#![no_std]
+#![no_main]
+
+//! `b70-icon-unikernel`: chaOS Ring-0 PVH unikernel serving FLUX.2-klein-base-4B + AlphaVAE
+//! (4-channel native RGBA) on Intel Arc Pro B70 (`0000:33:00.0`, 32 GiB VRAM, `BMG-G31`)
+//! over lock-free `ivshmem-plain` IPC.
+
+mod dit;
+mod gpu_ops;
+mod qwen3;
+mod vae;
+
+use chaos::bmg::ccs::{CcsRuntime, KernelConfig, SimdWidth};
+use chaos::bmg::ctb::GucCtb;
+use chaos::bmg::firmware::UcCssView;
+use chaos::bmg::ggtt::GgttAllocator;
+use chaos::bmg::gpu::{self, ProbedGpu};
+use chaos::bmg::guc;
+use chaos::bmg::lrc::{EngineKind, Xe2Lrc};
+use chaos::bmg::ppgtt::{Ppgtt, VRAM_PPGTT_BASE};
+use chaos::ipc::{BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmLayout};
+use chaos::pci::MmioRegion;
+use chaos::pci::pci::PciDevice;
+use chaos::{BootContext, Module, kprintln, time};
+use flux2_proto::{
+    ACT_ARENA_BYTES, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH, CMD_VAE_ENCODE_REF,
+    FLAG_DO_CFG, FLAG_USE_EXTRACT_LORA, Flux2Header, GPU_VA_ACT_BASE, GPU_VA_WEIGHTS_BASE,
+    HEADER_BYTES, ICON_BULK_MAX, MAX_REFS, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_WEIGHTS_BASE, kslot,
+};
+
+use crate::gpu_ops::{GpuExec, act, act_va, act_vram};
+
+static mut HDR_BUF: [u8; HEADER_BYTES] = [0u8; HEADER_BYTES];
+static mut MODEL_HDR: Option<Flux2Header> = None;
+
+struct B70IconModule;
+
+fn find_tar_entry<'a>(archive: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
+    let mut off = 0usize;
+    while off + 512 <= archive.len() {
+        let hdr = &archive[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let raw_name = core::str::from_utf8(&hdr[..name_end]).ok()?;
+        let base_name = raw_name.rsplit('/').next().unwrap_or(raw_name);
+
+        let mut size = 0usize;
+        for &b in &hdr[124..136] {
+            if b == 0 || b == b' ' {
+                continue;
+            }
+            if !(b'0'..=b'7').contains(&b) {
+                return None;
+            }
+            size = size.checked_mul(8)?.checked_add((b - b'0') as usize)?;
+        }
+
+        let data_start = off + 512;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > archive.len() {
+            return None;
+        }
+        if base_name == wanted {
+            return Some(&archive[data_start..data_end]);
+        }
+        let padded = size.div_ceil(512).checked_mul(512)?;
+        off = data_start.checked_add(padded)?;
+    }
+    None
+}
+
+#[inline]
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+#[inline]
+fn wr_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn wr_u64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static str> {
+    let table: [(usize, &str, KernelConfig); kslot::COUNT] = [
+        (
+            kslot::GEMM_BF16,
+            "flux2_gemm_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 4],
+                threads_per_tg: 16,
+                max_threads: 16,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::RMSNORM_BF16,
+            "flux2_rmsnorm_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 32,
+                num_barriers_enc: 1,
+            },
+        ),
+        (
+            kslot::ROPE_1D_BF16,
+            "flux2_rope_1d_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::ROPE_4D_BF16,
+            "flux2_rope_4d_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::FLASH_ATTN_BF16,
+            "flux2_flash_attn_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::ADALN_MOD_BF16,
+            "flux2_adaln_mod_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 32,
+                num_barriers_enc: 1,
+            },
+        ),
+        (
+            kslot::SWIGLU_BF16,
+            "flux2_swiglu_bf16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 1],
+                threads_per_tg: 8,
+                max_threads: 8,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::ELEM_OPS,
+            "flux2_elem_ops.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 1],
+                threads_per_tg: 8,
+                max_threads: 8,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::VAE_GN_SILU,
+            "vae_gn_silu_f32.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 32,
+                num_barriers_enc: 1,
+            },
+        ),
+        (
+            kslot::VAE_CONV2D,
+            "vae_conv2d_f32.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 1],
+                threads_per_tg: 8,
+                max_threads: 8,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::VAE_SPATIAL,
+            "vae_spatial_f32.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 4, 1],
+                threads_per_tg: 4,
+                max_threads: 4,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+    ];
+
+    for (slot, name, cfg) in table {
+        let blob = find_tar_entry(initrd, name).ok_or("missing kernel in initrd")?;
+        let isa_bytes = rt
+            .load_kernel(slot, blob, cfg)
+            .map_err(|_| "load_kernel failed")?;
+        kprintln!("[ccs]  loaded slot {:2} {:26} ({} B ISA)", slot, name, isa_bytes);
+    }
+    Ok(())
+}
+
+impl Module for B70IconModule {
+    const NAME: &'static str = "b70-icon-unikernel";
+    const VERSION: &'static str = "0.1.0-flux2-rgba";
+
+    fn run(ctx: &mut BootContext) -> ! {
+        kprintln!("[icon] chaOS Ring-0 B70 FLUX.2-klein-base-4B + AlphaVAE starting");
+
+        let initrd = match ctx.initrd {
+            Some(r) => r,
+            None => {
+                kprintln!("[icon] FATAL: no -initrd tar bundle");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let guc_blob = match find_tar_entry(initrd, "bmg_guc_70.bin") {
+            Some(b) => b,
+            None => {
+                kprintln!("[icon] FATAL: bmg_guc_70.bin not in initrd");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        let mut intel_dev: Option<PciDevice> = None;
+        if let Some(ecam) = ctx.ecam {
+            ecam.for_each_device(|dev| {
+                if (dev.is_battlemage_gpu() || dev.is_intel_gpu()) && intel_dev.is_none() {
+                    intel_dev = Some(dev);
+                }
+            });
+        }
+
+        let probed: ProbedGpu = match (ctx.ecam, intel_dev) {
+            (Some(ecam), Some(dev)) => match unsafe { gpu::probe_intel_gpu(&ecam, dev) } {
+                Ok(g) => {
+                    kprintln!(
+                        "[gpu]  {:04x}:{:04x} ({}) BAR0={:#x} BAR2={:#x} ({} MiB) GMD={:#x}",
+                        dev.vendor_id,
+                        dev.device_id,
+                        gpu::card_name(dev.device_id),
+                        g.bar0.addr,
+                        g.bar2.map_or(0, |b| b.addr),
+                        g.bar2.map_or(0, |b| b.size / (1024 * 1024)),
+                        g.gmd.raw
+                    );
+                    g
+                }
+                Err(e) => {
+                    kprintln!("[gpu]  FATAL probe error: {:?}", e);
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+            },
+            _ => {
+                kprintln!("[gpu]  FATAL: no Intel Arc GPU found on PCIe ECAM");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        let bar2 = match probed.bar2 {
+            Some(b) if b.size >= 24 * 1024 * 1024 * 1024 => b,
+            _ => {
+                kprintln!("[gpu]  FATAL: BAR2 ReBAR < 24 GiB");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let vram_bytes = gpu::infer_vram_bytes(probed.pci.device_id, probed.bar2);
+        let vram_total_mib = (vram_bytes / (1024 * 1024)) as u32;
+        let bar0 = unsafe { MmioRegion::new(probed.bar0.addr as usize, probed.bar0.size as usize) };
+
+        // Boot GuC, enable all 4 BMG compute slices -> CCS0, boost GT to fused RP0 (~2800 MHz)
+        let css = match UcCssView::parse(guc_blob) {
+            Ok(c) => c,
+            Err(e) => {
+                kprintln!("[guc]  FATAL UcCssView parse: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let mut sink = ctx.log_writer();
+        let sess = match guc::boot_guc(
+            &bar0,
+            &mut ctx.dma,
+            &css,
+            probed.pci.device_id,
+            vram_bytes,
+            &mut sink,
+            200_000,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                kprintln!("[guc]  FATAL boot_guc: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        kprintln!("[guc]  READY status={:#010x}", sess.status.raw_status);
+
+        let topo = sess.topology;
+        let mut ggtt = match GgttAllocator::new(bar0.len()) {
+            Ok(g) => g,
+            Err(e) => {
+                kprintln!("[bmg]  FATAL GgttAllocator::new: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        let ctb = match GucCtb::init(&bar0, &mut ctx.dma, &mut ggtt, 500_000) {
+            Ok(c) => c,
+            Err(e) => {
+                kprintln!("[ctb]  FATAL GucCtb::init: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        let pre_f = guc::read_gt_freq_telemetry(&bar0);
+        let target_mhz = if pre_f.rp0_mhz >= 1000 { pre_f.rp0_mhz } else { 2400 };
+        guc::request_manual_gt_freq(&bar0, target_mhz);
+        let post_f = guc::read_gt_freq_telemetry(&bar0);
+        kprintln!(
+            "[gpu]  GT freq: {} -> {} MHz (RP0={})",
+            pre_f.act_mhz,
+            post_f.act_mhz,
+            pre_f.rp0_mhz
+        );
+
+        let ppgtt = match unsafe { Ppgtt::new_in_vram(bar2.addr, bar2.size, VRAM_PPGTT_BASE) } {
+            Ok(p) => p,
+            Err(e) => {
+                kprintln!("[mmu]  FATAL Ppgtt::new_in_vram: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let pdp4 = ppgtt.pdp4_descriptor();
+        let bcs_lrc = match Xe2Lrc::create(&bar0, &mut ctx.dma, &mut ggtt, EngineKind::Bcs0, 0, pdp4, 1) {
+            Ok(l) => l,
+            Err(e) => {
+                kprintln!("[lrc]  FATAL bcs0 Xe2Lrc::create: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let ccs_inst = topo.first_ccs_instance().unwrap_or(0);
+        let ccs_lrc = match Xe2Lrc::create(&bar0, &mut ctx.dma, &mut ggtt, EngineKind::Ccs(ccs_inst), 1, pdp4, 1) {
+            Ok(l) => l,
+            Err(e) => {
+                kprintln!("[lrc]  FATAL ccs Xe2Lrc::create: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        if let Err(e) = guc::enable_hw_engines(&bar0, &topo, bcs_lrc.hwsp_ggtt(), Some(ccs_lrc.hwsp_ggtt())) {
+            kprintln!("[gpu]  FATAL enable_hw_engines: {:?}", e);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        kprintln!("[gpu]  engines enabled: ccs_mask={:#x} bcs_mask={:#x}", topo.ccs_mask, topo.bcs_mask);
+
+        let mut rt = match unsafe {
+            CcsRuntime::new(
+                bar0,
+                bar2.addr,
+                bar2.size,
+                &mut ctx.dma,
+                ctb,
+                ppgtt,
+                ccs_lrc,
+                500_000,
+            )
+        } {
+            Ok(r) => r,
+            Err(e) => {
+                kprintln!("[ccs]  FATAL CcsRuntime::new: {:?}", e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        if let Err(msg) = load_flux2_kernels(&mut rt, initrd) {
+            kprintln!("[ccs]  FATAL loading kernels: {}", msg);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+
+        // Map 2 GiB activation + VAE + descriptor arena upfront (2 MiB PPGTT huge pages).
+        if let Err(e) = rt.map_vram_region(GPU_VA_ACT_BASE, VRAM_ACT_BASE, ACT_ARENA_BYTES, true) {
+            kprintln!("[mmu]  FATAL mapping activation arena: {:?}", e);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        kprintln!(
+            "[mmu]  mapped 2 GiB activation arena at GPU VA {:#x} (PT pages={})",
+            GPU_VA_ACT_BASE,
+            rt.pt_pages_used()
+        );
+
+        let shm: &'static ShmLayout = match ctx.ivshmem {
+            Some(s) => s,
+            None => {
+                kprintln!("[ipc]  FATAL: no ivshmem device attached");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+
+        let shm_base = shm as *const ShmLayout as usize;
+        let bulk_base = (shm_base + BULK_OFFSET) as *mut u8;
+
+        shm.init_guest();
+        shm.record_gsp_state(GspState::Ready, vram_bytes);
+        shm.record_gpu_info(
+            probed.pci.vendor_id,
+            probed.pci.device_id,
+            probed.gmd.raw,
+            probed.media_gmd.map_or(0, |m| m.raw),
+            probed.bar0.addr,
+            bar2.addr,
+            bar2.size,
+        );
+        shm.set_guest_state(GuestState::Ready);
+        kprintln!("[ipc]  ivshmem READY (vram={} MiB); entering service loop", vram_total_mib);
+
+        let mut weights_mapped_bytes: u64 = 0;
+        let mut ref_lens: [u32; MAX_REFS] = [0; MAX_REFS];
+        let mut jobs_served: u64 = 0;
+        let mut last_infer_ms: u32 = 0;
+
+        let mut gpu = GpuExec::new(&mut rt);
+
+        loop {
+            let Some(msg) = shm.h2g.try_pop() else {
+                core::hint::spin_loop();
+                continue;
+            };
+
+            let model_hdr_ref: Option<&Flux2Header> = unsafe { (&raw const MODEL_HDR).as_ref().and_then(|o| o.as_ref()) };
+
+            let resp = match msg.kind() {
+                MsgType::Ping => Message::new(MsgType::Pong, msg.seq, &[]),
+                MsgType::InfoRequest => {
+                    let mut p = [0u8; 48];
+                    let vram_used_mib =
+                        ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
+                    wr_u32(&mut p, 0, vram_used_mib);
+                    wr_u32(&mut p, 4, vram_total_mib);
+                    wr_u32(&mut p, 8, if model_hdr_ref.is_some() { 1 } else { 0 });
+                    wr_u32(&mut p, 12, last_infer_ms);
+                    wr_u64(&mut p, 16, jobs_served);
+                    Message::new(MsgType::InfoResponse, msg.seq, &p)
+                }
+                MsgType::ModelInit => {
+                    let total_bytes = rd_u64(&msg.payload, 0);
+                    let aligned = (total_bytes as usize).div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024);
+                    kprintln!("[mdl]  ModelInit {} MiB (aligned {} MiB)", total_bytes / (1024 * 1024), aligned / (1024 * 1024));
+                    match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
+                        Ok(()) => {
+                            weights_mapped_bytes = aligned as u64;
+                            unsafe { *(&raw mut MODEL_HDR) = None; }
+                            Message::new(MsgType::ModelAck, msg.seq, &[])
+                        }
+                        Err(e) => {
+                            kprintln!("[mdl]  map_vram_region failed: {:?}", e);
+                            Message::new(MsgType::ErrorResponse, msg.seq, &[1])
+                        }
+                    }
+                }
+                MsgType::ModelChunk => {
+                    let rel_off = rd_u64(&msg.payload, 0);
+                    let chunk_len = rd_u32(&msg.payload, 8) as usize;
+                    if chunk_len > ICON_BULK_MAX || rel_off + (chunk_len as u64) > weights_mapped_bytes {
+                        Message::new(MsgType::ErrorResponse, msg.seq, &[2])
+                    } else {
+                        let slice = unsafe { core::slice::from_raw_parts(bulk_base, chunk_len) };
+                        match gpu.rt.write_vram_bytes(VRAM_WEIGHTS_BASE + rel_off, slice) {
+                            Ok(()) => Message::new(MsgType::ModelAck, msg.seq, &[]),
+                            Err(_) => Message::new(MsgType::ErrorResponse, msg.seq, &[3]),
+                        }
+                    }
+                }
+                MsgType::ModelFinalize => {
+                    let hdr_buf = unsafe { &mut *(&raw mut HDR_BUF) };
+                    match gpu.rt.read_vram_bytes(VRAM_WEIGHTS_BASE, hdr_buf) {
+                        Ok(()) => match Flux2Header::parse(hdr_buf) {
+                            Some(h) => {
+                                kprintln!("[mdl]  CHFLX2B7 finalized ({} MiB)", h.total_bytes / (1024 * 1024));
+                                unsafe { *(&raw mut MODEL_HDR) = Some(h); }
+                                let mut p = [0u8; 16];
+                                let used_mib =
+                                    ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
+                                wr_u32(&mut p, 0, used_mib);
+                                wr_u32(&mut p, 4, vram_total_mib);
+                                Message::new(MsgType::ModelAck, msg.seq, &p)
+                            }
+                            None => {
+                                kprintln!("[mdl]  ERROR: invalid CHFLX2B7 header");
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[4])
+                            }
+                        },
+                        Err(_) => Message::new(MsgType::ErrorResponse, msg.seq, &[5]),
+                    }
+                }
+                MsgType::TokenStep => {
+                    let cmd = rd_u32(&msg.payload, 0);
+                    match (cmd, model_hdr_ref) {
+                        (CMD_HEALTH, _) => {
+                            let mut p = [0u8; 48];
+                            let vram_used_mib =
+                                ((weights_mapped_bytes + ACT_ARENA_BYTES as u64) / (1024 * 1024)) as u32;
+                            wr_u32(&mut p, 0, vram_used_mib);
+                            wr_u32(&mut p, 4, vram_total_mib);
+                            wr_u32(&mut p, 8, if model_hdr_ref.is_some() { 1 } else { 0 });
+                            wr_u32(&mut p, 12, last_infer_ms);
+                            wr_u64(&mut p, 16, jobs_served);
+                            Message::new(MsgType::InfoResponse, msg.seq, &p)
+                        }
+                        (CMD_ENCODE_TEXT, Some(hdr)) => {
+                            let slot = rd_u32(&msg.payload, 4);
+                            let valid_len = rd_u32(&msg.payload, 8);
+                            let emb_bytes = TXT_SEQ_LEN * 2560 * 2;
+                            let src = unsafe { core::slice::from_raw_parts(bulk_base, emb_bytes) };
+                            let t0 = time::now_us();
+                            let out_va = if slot == 0 {
+                                act_va(act::POS_EMBEDS)
+                            } else {
+                                act_va(act::NEG_EMBEDS)
+                            };
+                            let res = gpu
+                                .rt
+                                .write_vram_bytes(act_vram(act::Q_X), src)
+                                .and_then(|_| qwen3::encode_text(&mut gpu, hdr, valid_len, out_va));
+                            let dt_us = time::now_us().saturating_sub(t0) as u32;
+                            match res {
+                                Ok(()) => {
+                                    let mut p = [0u8; 8];
+                                    wr_u32(&mut p, 0, dt_us);
+                                    Message::new(MsgType::ModelAck, msg.seq, &p)
+                                }
+                                Err(e) => {
+                                    kprintln!("[qwen3] ERROR: {:?}", e);
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[10])
+                                }
+                            }
+                        }
+                        (CMD_VAE_ENCODE_REF, Some(hdr)) => {
+                            let ref_slot = rd_u32(&msg.payload, 4) as usize;
+                            let width = rd_u32(&msg.payload, 8);
+                            let height = rd_u32(&msg.payload, 12);
+                            let bytes = (4 * width * height * 4) as usize;
+                            if ref_slot >= MAX_REFS || bytes > ICON_BULK_MAX {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[11])
+                            } else {
+                                let src = unsafe { core::slice::from_raw_parts(bulk_base, bytes) };
+                                let t0 = time::now_us();
+                                let out_va = act_va(act::REF_LATENTS + (ref_slot as u64) * act::REF_SLOT_STRIDE);
+                                let res = gpu
+                                    .rt
+                                    .write_vram_bytes(act_vram(act::V_A), src)
+                                    .and_then(|_| vae::vae_encode_rgba(&mut gpu, hdr, height, width, out_va));
+                                let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                match res {
+                                    Ok(()) => {
+                                        ref_lens[ref_slot] = (height / 16) * (width / 16);
+                                        let mut p = [0u8; 8];
+                                        wr_u32(&mut p, 0, dt_us);
+                                        wr_u32(&mut p, 4, ref_lens[ref_slot]);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
+                                    }
+                                    Err(e) => {
+                                        kprintln!("[vae_enc] ERROR: {:?}", e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[12])
+                                    }
+                                }
+                            }
+                        }
+                        (CMD_DENOISE_AND_DECODE, Some(hdr)) => {
+                            let width = rd_u32(&msg.payload, 4);
+                            let height = rd_u32(&msg.payload, 8);
+                            let steps = rd_u32(&msg.payload, 12) as usize;
+                            let num_refs = (rd_u32(&msg.payload, 16) as usize).min(MAX_REFS);
+                            let cfg_scale = f32::from_bits(rd_u32(&msg.payload, 20));
+                            let flags = rd_u32(&msg.payload, 24);
+                            let use_lora = (flags & FLAG_USE_EXTRACT_LORA) != 0;
+                            let do_cfg = (flags & FLAG_DO_CFG) != 0;
+
+                            let s_noise = (height / 16) * (width / 16);
+                            let mut s_img = s_noise;
+                            for i in 0..num_refs {
+                                s_img += ref_lens[i];
+                            }
+                            let s_tot = (TXT_SEQ_LEN as u32) + s_img;
+
+                            // Bulk input layout packed by host:
+                            //   0: noise_f32 [s_noise * 128] (s_noise * 512 B)
+                            //   1: rope_cos_f32 [s_tot * 128] (s_tot * 512 B)
+                            //   2: rope_sin_f32 [s_tot * 128] (s_tot * 512 B)
+                            //   3: sigmas_f32 [steps + 1] ((steps + 1) * 4 B)
+                            //   4: t_projs_bf16 [steps * 256] (steps * 512 B)
+                            let noise_bytes = (s_noise as usize) * 128 * 4;
+                            let rope_bytes = (s_tot as usize) * 128 * 4;
+                            let sig_bytes = (steps + 1) * 4;
+                            let tp_bytes = steps * 512;
+                            let total_in = noise_bytes + 2 * rope_bytes + sig_bytes + tp_bytes;
+
+                            if steps == 0 || steps > 64 || total_in > ICON_BULK_MAX {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[13])
+                            } else {
+                                let t0 = time::now_us();
+                                let raw = unsafe { core::slice::from_raw_parts(bulk_base, total_in) };
+                                let o_noise = 0;
+                                let o_cos = o_noise + noise_bytes;
+                                let o_sin = o_cos + rope_bytes;
+                                let o_sig = o_sin + rope_bytes;
+                                let o_tp = o_sig + sig_bytes;
+
+                                let mut sigmas = [0.0f32; 65];
+                                for i in 0..=steps {
+                                    sigmas[i] = f32::from_bits(rd_u32(raw, o_sig + i * 4));
+                                }
+
+                                let res = gpu
+                                    .rt
+                                    .write_vram_bytes(act_vram(act::LATENTS_F32), &raw[o_noise..o_cos])
+                                    .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_COS), &raw[o_cos..o_sin]))
+                                    .and_then(|_| gpu.rt.write_vram_bytes(act_vram(act::ROPE_SIN), &raw[o_sin..o_sig]))
+                                    .and_then(|_| {
+                                        dit::denoise_loop(
+                                            &mut gpu,
+                                            hdr,
+                                            s_noise,
+                                            &ref_lens[..num_refs],
+                                            &sigmas[..=steps],
+                                            &raw[o_tp..o_tp + tp_bytes],
+                                            cfg_scale,
+                                            do_cfg,
+                                            use_lora,
+                                        )
+                                    })
+                                    .and_then(|_| {
+                                        vae::vae_decode_rgba(&mut gpu, hdr, act_va(act::LATENTS_F32), height, width)
+                                    })
+                                    .and_then(|out_act_off| {
+                                        let out_bytes = (4 * width * height * 4) as usize;
+                                        let dst = unsafe { core::slice::from_raw_parts_mut(bulk_base, out_bytes) };
+                                        gpu.rt.read_vram_bytes(act_vram(out_act_off), dst)
+                                    });
+
+                                let dt_ms = (time::now_us().saturating_sub(t0) / 1000) as u32;
+                                match res {
+                                    Ok(()) => {
+                                        jobs_served = jobs_served.saturating_add(1);
+                                        last_infer_ms = dt_ms;
+                                        kprintln!(
+                                            "[icon] job #{} {}x{} steps={} refs={} lora={} done in {} ms",
+                                            jobs_served, width, height, steps, num_refs, use_lora, dt_ms
+                                        );
+                                        let mut p = [0u8; 16];
+                                        wr_u32(&mut p, 0, dt_ms);
+                                        wr_u32(&mut p, 4, width);
+                                        wr_u32(&mut p, 8, height);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
+                                    }
+                                    Err(e) => {
+                                        kprintln!("[icon] DENOISE/DECODE ERROR: {:?}", e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[14])
+                                    }
+                                }
+                            }
+                        }
+                        _ => Message::new(MsgType::ErrorResponse, msg.seq, &[99]),
+                    }
+                }
+                MsgType::Shutdown => {
+                    kprintln!("[ipc]  Shutdown requested");
+                    let _ = shm.g2h.try_push(Message::new(MsgType::ModelAck, msg.seq, &[]));
+                    shm.set_guest_state(GuestState::Offline);
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+                _ => Message::new(MsgType::ErrorResponse, msg.seq, &[0xFF]),
+            };
+
+            while shm.g2h.try_push(resp).is_err() {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+chaos::entry!(B70IconModule);

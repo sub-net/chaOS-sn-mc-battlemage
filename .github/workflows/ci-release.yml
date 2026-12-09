@@ -48,12 +48,18 @@ jobs:
           RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
             cargo build --release --locked -p chaos-sn-mc-battlemage \
               --target x86_64-unknown-none --no-default-features --features pvh
+          RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
+            cargo build --release --locked -p b70-icon-unikernel \
+              --target x86_64-unknown-none --features pvh
           cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p b70-icon-proxy --target x86_64-unknown-linux-musl
           TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
           cp "$TARGET_DIR/x86_64-unknown-uefi/release/BOOTX64.efi" dist/BOOTX64.EFI
           cp "$TARGET_DIR/x86_64-unknown-none/release/BOOTX64" dist/chaos-sn-mc-battlemage-pvh.elf
+          cp "$TARGET_DIR/x86_64-unknown-none/release/B70ICON" dist/b70-icon-pvh.elf
           cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/host-proxy" dist/host-proxy-linux-x86_64
-          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-battlemage-pvh.elf chaos-sn-mc-battlemage-esp.img host-proxy-linux-x86_64 > SHA256SUMS)
+          cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/chaos-b70-icon-proxy" dist/chaos-b70-icon-proxy-linux-x86_64
+          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-battlemage-pvh.elf b70-icon-pvh.elf chaos-sn-mc-battlemage-esp.img host-proxy-linux-x86_64 chaos-b70-icon-proxy-linux-x86_64 > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
