@@ -10,12 +10,13 @@ use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, GuestState, HostState, Message, Msg
 use flux2_proto::{
     CMD_CONCEPT_PROBE, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH, CMD_VAE_ENCODE_REF,
     FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK, FLAG_DO_CFG, FLAG_HICACHE, FLAG_LIMITED_CFG,
-    FLAG_USE_EXTRACT_LORA, ICON_BULK_MAX,
+    FLAG_USE_EXTRACT_LORA, FLAG_USE_INT8, ICON_BULK_MAX,
 };
 
 #[derive(Clone, Copy)]
 pub struct DenoiseOptions {
     pub use_lora: bool,
+    pub use_int8: bool,
     pub do_cfg: bool,
     pub cfg_zero_star: bool,
     pub use_apg: bool,
@@ -274,6 +275,9 @@ impl ShmClient {
         let mut flags = 0u32;
         if opts.use_lora {
             flags |= FLAG_USE_EXTRACT_LORA;
+        }
+        if opts.use_int8 {
+            flags |= FLAG_USE_INT8;
         }
         if opts.do_cfg {
             flags |= FLAG_DO_CFG;

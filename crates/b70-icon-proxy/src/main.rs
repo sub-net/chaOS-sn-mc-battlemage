@@ -77,6 +77,8 @@ struct GenerateReq {
     hicache: bool,
     #[serde(default = "default_cache_interval")]
     cache_interval: u32,
+    #[serde(default = "default_true")]
+    use_int8: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +94,8 @@ struct MaskReq {
     cfg_scale: f32,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default = "default_true")]
+    use_int8: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -288,6 +292,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
         limited_cfg,
         hicache,
         cache_interval,
+        use_int8,
     ) = if ct.starts_with("multipart/form-data") {
             let boundary = ct
                 .split("boundary=")
@@ -322,7 +327,8 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
             let lc = get_bool("limited_cfg", true);
             let hc = get_bool("hicache", true);
             let ci = get_str("cache_interval").and_then(|s| s.parse().ok()).unwrap_or(2);
-            (prompt, neg, style, sil, cfg, steps, seed, width, height, ext, ds, cz, ap, eta, lc, hc, ci)
+            let i8 = get_bool("use_int8", true);
+            (prompt, neg, style, sil, cfg, steps, seed, width, height, ext, ds, cz, ap, eta, lc, hc, ci, i8)
         } else {
             let req: GenerateReq =
                 serde_json::from_slice(body).map_err(|e| format!("parse JSON: {e}"))?;
@@ -355,6 +361,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
                 req.limited_cfg,
                 req.hicache,
                 req.cache_interval,
+                req.use_int8,
             )
         };
 
@@ -371,6 +378,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
     // Stage 1: Undistilled FLUX.2-klein-base-4B with CFG-Zero* + APG + Limited-Interval CFG + HiCache
     let s1_opts = DenoiseOptions {
         use_lora: false,
+        use_int8,
         do_cfg: cfg_scale > 1.001,
         cfg_zero_star,
         use_apg: apg,
@@ -405,6 +413,7 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
         });
         let s2_opts = DenoiseOptions {
             use_lora: true,
+            use_int8,
             do_cfg: true,
             cfg_zero_star: false,
             use_apg: false,
@@ -447,8 +456,8 @@ fn handle_generate(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, 
 
 fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32, &'static str), String> {
     let t0 = Instant::now();
-    let (base_img, labels, seed, steps, cfg_scale, mode_str) = if ct.starts_with("image/png") {
-        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32, "edit".to_string())
+    let (base_img, labels, seed, steps, cfg_scale, mode_str, use_int8) = if ct.starts_with("image/png") {
+        (decode_rgba(body)?, PartLabels::default(), 42u64, 16u32, 4.0f32, "edit".to_string(), true)
     } else if ct.starts_with("multipart/form-data") {
         let boundary = ct
             .split("boundary=")
@@ -468,7 +477,14 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32,
             .get("mode")
             .map(|b| String::from_utf8_lossy(b).trim().to_string())
             .unwrap_or_else(|| "edit".to_string());
-        (decode_rgba(img_bytes)?, labels, 42u64, 16u32, 4.0f32, mode)
+        let i8 = parts
+            .get("use_int8")
+            .map(|b| {
+                let s = String::from_utf8_lossy(b).trim().to_string();
+                s != "false" && s != "0"
+            })
+            .unwrap_or(true);
+        (decode_rgba(img_bytes)?, labels, 42u64, 16u32, 4.0f32, mode, i8)
     } else {
         let req: MaskReq = serde_json::from_slice(body).map_err(|e| format!("parse JSON: {e}"))?;
         let img = decode_rgba(&b64_decode(&req.image_png)?)?;
@@ -479,6 +495,7 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32,
             req.steps,
             req.cfg_scale,
             req.mode.unwrap_or_else(|| "edit".to_string()),
+            req.use_int8,
         )
     };
 
@@ -508,6 +525,7 @@ fn handle_mask(state: &AppState, ct: &str, body: &[u8]) -> Result<(Vec<u8>, u32,
         };
         let edit_opts = DenoiseOptions {
             use_lora: false,
+            use_int8,
             do_cfg: cfg_scale > 1.001,
             cfg_zero_star: true,
             use_apg: false,

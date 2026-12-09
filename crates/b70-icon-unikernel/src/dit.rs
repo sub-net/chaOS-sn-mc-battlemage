@@ -1,5 +1,6 @@
 //! `Flux2Transformer2DModel` (FLUX.2-klein-base-4B, 5 double + 20 single blocks) with:
-//!   1. Pre-merged `extract_4b` LoRA weights in VRAM (`W_base + A @ B`, zero runtime LoRA overhead)
+//!   1. Native Xe2 `INT8 W8A8` XMX DPAS GEMM (`367 TOPS` peak) with split-activation `sgl_out`
+//!      outlier protection (`arxiv:2606.12280`, `arxiv:2606.14598`) and pre-merged `extract_4b` INT8 weights
 //!   2. `CFG-Zero*` (`arxiv:2503.18886`) + Limited-Interval CFG (`arxiv:2404.07724`) + `APG` (`arxiv:2410.02416`)
 //!   3. `HiCache` scaled-Hermite step forecasting (`arxiv:2508.16984`) + `RA-CFGCache` drift gate (`arxiv:2609.36433`)
 //!   4. `ConceptAttention` (`arxiv:2502.04320`) output-space part saliency extraction
@@ -14,11 +15,42 @@ const D_BYTES: u64 = (D_DIM as u64) * 2;
 const FFN_DIM: u32 = 9216;
 const S_TXT: u32 = TXT_SEQ_LEN as u32; // 512
 
-/// GPU VAs of all 80 pre-merged `extract_4b` LoRA weight matrices (`W_base + lora_A @ lora_B`).
+/// Quantized INT8 weight matrix (`W_i8[K, N]`) paired with per-column F32 scales (`W_sc[N]`).
+#[derive(Clone, Copy, Default)]
+pub struct QWeight {
+    pub w_i8: u64,
+    pub w_sc: u64,
+}
+
+/// All quantized DiT weight matrices for one weight set (`base` or pre-merged `extract_4b`).
+/// `sgl_out [12288, 3072]` is split into `sgl_out_attn [3072, 3072]` and `sgl_out_mlp [9216, 3072]`
+/// so attention and SwiGLU activations receive independent per-token dynamic INT8 scales.
 #[derive(Clone, Copy)]
-pub struct MergedLoraTable {
-    pub dbl: [[u64; 8]; 5],
-    pub sgl: [[u64; 2]; 20],
+pub struct Int8Set {
+    pub dbl: [[QWeight; 8]; 5],
+    pub sgl_in: [QWeight; 20],
+    pub sgl_out_attn: [QWeight; 20],
+    pub sgl_out_mlp: [QWeight; 20],
+}
+
+impl Int8Set {
+    const fn zeroed() -> Self {
+        let z = QWeight { w_i8: 0, w_sc: 0 };
+        Self {
+            dbl: [[z; 8]; 5],
+            sgl_in: [z; 20],
+            sgl_out_attn: [z; 20],
+            sgl_out_mlp: [z; 20],
+        }
+    }
+}
+
+/// GPU VAs of both `base` (`3,514 MiB`) and pre-merged `extract_4b` (`3,514 MiB`) INT8 W8A8 weight sets
+/// resident inside `GPU_VA_MERGED_BASE` (`7,680 MiB` arena, zero extra VRAM over BF16 pre-merge).
+#[derive(Clone, Copy)]
+pub struct Int8WeightsTable {
+    pub base: Int8Set,
+    pub extract: Int8Set,
     pub total_bytes: u64,
 }
 
@@ -27,17 +59,28 @@ fn align256(v: u64) -> u64 {
     (v + 255) & !255
 }
 
-/// Pre-merge all 80 `extract_4b` LoRA weight pairs into `GPU_VA_MERGED_BASE` once at `ModelFinalize`.
-pub fn premerge_extract_lora(
+fn alloc_qweight(cursor: &mut u64, k: u32, n: u32) -> QWeight {
+    let w_i8 = GPU_VA_MERGED_BASE + *cursor;
+    *cursor = align256(*cursor + (k as u64) * (n as u64));
+    let w_sc = GPU_VA_MERGED_BASE + *cursor;
+    *cursor = align256(*cursor + (n as u64) * 4);
+    QWeight { w_i8, w_sc }
+}
+
+/// Quantize all 80 base DiT matrices and all 80 pre-merged `extract_4b` (`W_base + A @ B`) matrices
+/// into `GPU_VA_MERGED_BASE` once at `ModelFinalize`. Uses `act::D_QKV_MLP` (`768 MiB` scratch) to
+/// materialize each merged BF16 matrix one at a time before per-column INT8 quantization.
+pub fn prepare_int8_weights(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
-) -> Result<MergedLoraTable, CcsError> {
-    let mut tbl = MergedLoraTable {
-        dbl: [[0u64; 8]; 5],
-        sgl: [[0u64; 2]; 20],
+) -> Result<Int8WeightsTable, CcsError> {
+    let mut tbl = Int8WeightsTable {
+        base: Int8Set::zeroed(),
+        extract: Int8Set::zeroed(),
         total_bytes: 0,
     };
     let mut cursor: u64 = 0;
+    let scratch_bf16 = act_va(act::D_QKV_MLP);
 
     for b in 0..5usize {
         let specs: [(usize, u32, u32); 8] = [
@@ -51,33 +94,64 @@ pub fn premerge_extract_lora(
             (tid::dit_dbl_txt_ff_out(b), FFN_DIM, D_DIM),
         ];
         for (tgt, &(base_slot, k, n)) in specs.iter().enumerate() {
-            let dst_va = GPU_VA_MERGED_BASE + cursor;
-            cursor = align256(cursor + (k as u64) * (n as u64) * 2);
             let base_va = hdr.va(base_slot);
+            let qb = alloc_qweight(&mut cursor, k, n);
+            gpu.quant_weight_i8(base_va, qb.w_i8, qb.w_sc, k, n)?;
+            tbl.base.dbl[b][tgt] = qb;
+
             let la_va = hdr.va(tid::lora_dbl_a(b, tgt));
             let lb_va = hdr.va(tid::lora_dbl_b(b, tgt));
-            gpu.copy_strided_bf16(dst_va, base_va, k, n, n, 0, n, 0)?;
-            gpu.gemm(la_va, lb_va, dst_va, k, n, 32, 2, 32, n, n, 0, 0)?;
+            gpu.copy_strided_bf16(scratch_bf16, base_va, k, n, n, 0, n, 0)?;
+            gpu.gemm(la_va, lb_va, scratch_bf16, k, n, 32, 2, 32, n, n, 0, 0)?;
+            let qe = alloc_qweight(&mut cursor, k, n);
+            gpu.quant_weight_i8(scratch_bf16, qe.w_i8, qe.w_sc, k, n)?;
             gpu.flush()?;
-            tbl.dbl[b][tgt] = dst_va;
+            tbl.extract.dbl[b][tgt] = qe;
         }
     }
 
     for b in 0..20usize {
-        let specs: [(usize, u32, u32); 2] = [
-            (tid::dit_sgl_qkv_mlp(b), D_DIM, 27648),
-            (tid::dit_sgl_out(b), 12288, D_DIM),
-        ];
-        for (tgt, &(base_slot, k, n)) in specs.iter().enumerate() {
-            let dst_va = GPU_VA_MERGED_BASE + cursor;
-            cursor = align256(cursor + (k as u64) * (n as u64) * 2);
-            let base_va = hdr.va(base_slot);
-            let la_va = hdr.va(tid::lora_sgl_a(b, tgt));
-            let lb_va = hdr.va(tid::lora_sgl_b(b, tgt));
-            gpu.copy_strided_bf16(dst_va, base_va, k, n, n, 0, n, 0)?;
-            gpu.gemm(la_va, lb_va, dst_va, k, n, 32, 2, 32, n, n, 0, 0)?;
+        // 1. sgl_in [3072, 27648]
+        {
+            let base_va = hdr.va(tid::dit_sgl_qkv_mlp(b));
+            let k = D_DIM;
+            let n = 27648u32;
+            let qb = alloc_qweight(&mut cursor, k, n);
+            gpu.quant_weight_i8(base_va, qb.w_i8, qb.w_sc, k, n)?;
+            tbl.base.sgl_in[b] = qb;
+
+            let la_va = hdr.va(tid::lora_sgl_a(b, 0));
+            let lb_va = hdr.va(tid::lora_sgl_b(b, 0));
+            gpu.copy_strided_bf16(scratch_bf16, base_va, k, n, n, 0, n, 0)?;
+            gpu.gemm(la_va, lb_va, scratch_bf16, k, n, 32, 2, 32, n, n, 0, 0)?;
+            let qe = alloc_qweight(&mut cursor, k, n);
+            gpu.quant_weight_i8(scratch_bf16, qe.w_i8, qe.w_sc, k, n)?;
             gpu.flush()?;
-            tbl.sgl[b][tgt] = dst_va;
+            tbl.extract.sgl_in[b] = qe;
+        }
+
+        // 2. sgl_out [12288, 3072] split into attn [0..3072, 3072] + mlp [3072..12288, 3072]
+        {
+            let base_va = hdr.va(tid::dit_sgl_out(b));
+            let mlp_off_bytes = (D_DIM as u64) * (D_DIM as u64) * 2;
+            let qb_attn = alloc_qweight(&mut cursor, D_DIM, D_DIM);
+            let qb_mlp = alloc_qweight(&mut cursor, FFN_DIM, D_DIM);
+            gpu.quant_weight_i8(base_va, qb_attn.w_i8, qb_attn.w_sc, D_DIM, D_DIM)?;
+            gpu.quant_weight_i8(base_va + mlp_off_bytes, qb_mlp.w_i8, qb_mlp.w_sc, FFN_DIM, D_DIM)?;
+            tbl.base.sgl_out_attn[b] = qb_attn;
+            tbl.base.sgl_out_mlp[b] = qb_mlp;
+
+            let la_va = hdr.va(tid::lora_sgl_a(b, 1));
+            let lb_va = hdr.va(tid::lora_sgl_b(b, 1));
+            gpu.copy_strided_bf16(scratch_bf16, base_va, 12288, D_DIM, D_DIM, 0, D_DIM, 0)?;
+            gpu.gemm(la_va, lb_va, scratch_bf16, 12288, D_DIM, 32, 2, 32, D_DIM, D_DIM, 0, 0)?;
+            let qe_attn = alloc_qweight(&mut cursor, D_DIM, D_DIM);
+            let qe_mlp = alloc_qweight(&mut cursor, FFN_DIM, D_DIM);
+            gpu.quant_weight_i8(scratch_bf16, qe_attn.w_i8, qe_attn.w_sc, D_DIM, D_DIM)?;
+            gpu.quant_weight_i8(scratch_bf16 + mlp_off_bytes, qe_mlp.w_i8, qe_mlp.w_sc, FFN_DIM, D_DIM)?;
+            gpu.flush()?;
+            tbl.extract.sgl_out_attn[b] = qe_attn;
+            tbl.extract.sgl_out_mlp[b] = qe_mlp;
         }
     }
 
@@ -90,6 +164,7 @@ pub struct DenoiseConfig {
     pub cfg_scale: f32,
     pub do_cfg: bool,
     pub use_lora: bool,
+    pub use_int8: bool,
     pub cfg_zero_star: bool,
     pub use_apg: bool,
     pub apg_eta: f32,
@@ -110,37 +185,68 @@ struct ConceptRun {
 }
 
 #[inline]
-fn dbl_weight_va(
-    hdr: &Flux2Header,
-    merged: Option<&MergedLoraTable>,
+fn select_i8_set<'a>(
+    i8_tbl: Option<&'a Int8WeightsTable>,
+    use_int8: bool,
     use_lora: bool,
-    b: usize,
-    tgt: usize,
-    base_slot: usize,
-) -> u64 {
-    if use_lora {
-        if let Some(m) = merged {
-            return m.dbl[b][tgt];
-        }
+) -> Option<&'a Int8Set> {
+    if !use_int8 {
+        return None;
     }
-    hdr.va(base_slot)
+    i8_tbl.map(|t| if use_lora { &t.extract } else { &t.base })
 }
 
-#[inline]
-fn sgl_weight_va(
-    hdr: &Flux2Header,
-    merged: Option<&MergedLoraTable>,
-    use_lora: bool,
-    b: usize,
-    tgt: usize,
-    base_slot: usize,
-) -> u64 {
-    if use_lora {
-        if let Some(m) = merged {
-            return m.sgl[b][tgt];
+/// Contiguous linear layer dispatch: native 256x256 INT8 W8A8 XMX DPAS when enabled & aligned,
+/// else exact BF16 (with runtime LoRA fallback when `use_lora && !use_int8`).
+#[allow(clippy::too_many_arguments)]
+fn linear_proj(
+    gpu: &mut GpuExec<'_>,
+    a_bf16: u64,
+    w_bf16: u64,
+    w_i8: Option<QWeight>,
+    c_bf16: u64,
+    m: u32,
+    n: u32,
+    k: u32,
+    lora_ab: Option<(u64, u64)>,
+) -> Result<(), CcsError> {
+    if let Some(qw) = w_i8 {
+        if m >= 256 && (m & 255) == 0 && n >= 256 && (n & 255) == 0 && k >= 64 && (k & 63) == 0 {
+            let act_i8 = act_va(act::D_ACT_I8);
+            let act_sc = act_va(act::D_ACT_SC);
+            gpu.quant_act_i8(a_bf16, act_i8, act_sc, m, k, k, 0)?;
+            return gpu.gemm_w8a8_256(act_i8, qw.w_i8, c_bf16, act_sc, qw.w_sc, m, n, k);
         }
     }
-    hdr.va(base_slot)
+    gpu.gemm_maybe_lora(a_bf16, w_bf16, c_bf16, m, n, k, lora_ab)
+}
+
+/// Single-stream `sgl_out` projection (`[rows, 12288] -> [rows, 3072]`):
+/// in INT8 mode, splits `d_cat = [attn(0..3072), mlp(3072..12288)]` into two separately-scaled
+/// W8A8 GEMMs (`d_tmp` + `d_norm`) to prevent SwiGLU outliers from crushing attention precision.
+#[allow(clippy::too_many_arguments)]
+fn sgl_out_proj(
+    gpu: &mut GpuExec<'_>,
+    d_cat: u64,
+    w_bf16: u64,
+    qw_pair: Option<(QWeight, QWeight)>,
+    d_tmp: u64,
+    d_norm_scratch: u64,
+    rows: u32,
+    lora_ab: Option<(u64, u64)>,
+) -> Result<(), CcsError> {
+    if let Some((qw_attn, qw_mlp)) = qw_pair {
+        if rows >= 256 && (rows & 255) == 0 {
+            let act_i8 = act_va(act::D_ACT_I8);
+            let act_sc = act_va(act::D_ACT_SC);
+            gpu.quant_act_i8(d_cat, act_i8, act_sc, rows, D_DIM, 12288, 0)?;
+            gpu.gemm_w8a8_256(act_i8, qw_attn.w_i8, d_tmp, act_sc, qw_attn.w_sc, rows, D_DIM, D_DIM)?;
+            gpu.quant_act_i8(d_cat, act_i8, act_sc, rows, FFN_DIM, 12288, D_DIM)?;
+            gpu.gemm_w8a8_256(act_i8, qw_mlp.w_i8, d_norm_scratch, act_sc, qw_mlp.w_sc, rows, D_DIM, FFN_DIM)?;
+            return gpu.resid_add(d_tmp, d_norm_scratch, rows * D_DIM);
+        }
+    }
+    gpu.gemm_maybe_lora(d_cat, w_bf16, d_tmp, rows, D_DIM, 12288, lora_ab)
 }
 
 /// Run one forward pass of `Flux2Transformer2DModel`, optionally with parallel one-way
@@ -149,18 +255,20 @@ fn sgl_weight_va(
 fn dit_forward(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
-    merged: Option<&MergedLoraTable>,
+    i8_tbl: Option<&Int8WeightsTable>,
     txt_embeds_va: u64,
     lat_in_va: u64,
     t_proj_va: u64,
     s_noise: u32,
     s_img: u32,
     use_lora: bool,
+    use_int8: bool,
     out_pred_va: u64,
     concept: Option<ConceptRun>,
 ) -> Result<(), CcsError> {
     let s_tot = S_TXT + s_img;
-    let fallback_lora = use_lora && merged.is_none();
+    let i8_set = select_i8_set(i8_tbl, use_int8, use_lora);
+    let fallback_lora = use_lora;
 
     // 1. Timestep MLP & shared modulations (M = 1)
     let t_h1 = act_va(act::T_H1);
@@ -249,22 +357,23 @@ fn dit_forward(
             }
         };
 
-        let w_img_qkv = dbl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_dbl_img_qkv(b));
-        let w_img_out = dbl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_dbl_img_out(b));
-        let w_img_fi = dbl_weight_va(hdr, merged, use_lora, b, 2, tid::dit_dbl_img_ff_in(b));
-        let w_img_fo = dbl_weight_va(hdr, merged, use_lora, b, 3, tid::dit_dbl_img_ff_out(b));
-        let w_txt_qkv = dbl_weight_va(hdr, merged, use_lora, b, 4, tid::dit_dbl_txt_qkv(b));
-        let w_txt_out = dbl_weight_va(hdr, merged, use_lora, b, 5, tid::dit_dbl_txt_out(b));
-        let w_txt_fi = dbl_weight_va(hdr, merged, use_lora, b, 6, tid::dit_dbl_txt_ff_in(b));
-        let w_txt_fo = dbl_weight_va(hdr, merged, use_lora, b, 7, tid::dit_dbl_txt_ff_out(b));
+        let w_img_qkv = hdr.va(tid::dit_dbl_img_qkv(b));
+        let w_img_out = hdr.va(tid::dit_dbl_img_out(b));
+        let w_img_fi = hdr.va(tid::dit_dbl_img_ff_in(b));
+        let w_img_fo = hdr.va(tid::dit_dbl_img_ff_out(b));
+        let w_txt_qkv = hdr.va(tid::dit_dbl_txt_qkv(b));
+        let w_txt_out = hdr.va(tid::dit_dbl_txt_out(b));
+        let w_txt_fi = hdr.va(tid::dit_dbl_txt_ff_in(b));
+        let w_txt_fo = hdr.va(tid::dit_dbl_txt_ff_out(b));
+        let qi = |tgt: usize| i8_set.map(|s| s.dbl[b][tgt]);
 
         gpu.adaln_mod(d_h_txt, txt_shift_msa, txt_scale_msa, d_norm_txt, S_TXT, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_msa, img_scale_msa, d_norm_img, s_img, D_DIM, 1e-6)?;
 
         let qkv_txt = d_qkv;
         let qkv_img = d_qkv + (S_TXT as u64) * 9216 * 2;
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_qkv, qkv_txt, S_TXT, 9216, D_DIM, lo(4))?;
-        gpu.gemm_maybe_lora(d_norm_img, w_img_qkv, qkv_img, s_img, 9216, D_DIM, lo(0))?;
+        linear_proj(gpu, d_norm_txt, w_txt_qkv, qi(4), qkv_txt, S_TXT, 9216, D_DIM, lo(4))?;
+        linear_proj(gpu, d_norm_img, w_img_qkv, qi(0), qkv_img, s_img, 9216, D_DIM, lo(0))?;
 
         gpu.rmsnorm(qkv_txt, hdr.va(tid::dit_dbl_txt_nq(b)), qkv_txt, S_TXT, 24, 128, 9216, 9216, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(qkv_txt, hdr.va(tid::dit_dbl_txt_nk(b)), qkv_txt, S_TXT, 24, 128, 9216, 9216, 3072, 3072, false, 1e-6)?;
@@ -326,22 +435,22 @@ fn dit_forward(
 
         let d_tmp_txt = d_tmp;
         let d_tmp_img = d_tmp + (S_TXT as u64) * D_BYTES;
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_out, d_tmp_txt, S_TXT, D_DIM, D_DIM, lo(5))?;
-        gpu.gemm_maybe_lora(d_norm_img, w_img_out, d_tmp_img, s_img, D_DIM, D_DIM, lo(1))?;
+        linear_proj(gpu, d_norm_txt, w_txt_out, qi(5), d_tmp_txt, S_TXT, D_DIM, D_DIM, lo(5))?;
+        linear_proj(gpu, d_norm_img, w_img_out, qi(1), d_tmp_img, s_img, D_DIM, D_DIM, lo(1))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_msa, S_TXT, D_DIM)?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_msa, s_img, D_DIM)?;
 
         gpu.adaln_mod(d_h_txt, txt_shift_mlp, txt_scale_mlp, d_norm_txt, S_TXT, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_mlp, img_scale_mlp, d_norm_img, s_img, D_DIM, 1e-6)?;
 
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_fi, d_qkv, S_TXT, 2 * FFN_DIM, D_DIM, lo(6))?;
+        linear_proj(gpu, d_norm_txt, w_txt_fi, qi(6), d_qkv, S_TXT, 2 * FFN_DIM, D_DIM, lo(6))?;
         gpu.swiglu(d_qkv, d_cat, S_TXT, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, w_txt_fo, d_tmp_txt, S_TXT, D_DIM, FFN_DIM, lo(7))?;
+        linear_proj(gpu, d_cat, w_txt_fo, qi(7), d_tmp_txt, S_TXT, D_DIM, FFN_DIM, lo(7))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_mlp, S_TXT, D_DIM)?;
 
-        gpu.gemm_maybe_lora(d_norm_img, w_img_fi, d_qkv, s_img, 2 * FFN_DIM, D_DIM, lo(2))?;
+        linear_proj(gpu, d_norm_img, w_img_fi, qi(2), d_qkv, s_img, 2 * FFN_DIM, D_DIM, lo(2))?;
         gpu.swiglu(d_qkv, d_cat, s_img, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, w_img_fo, d_tmp_img, s_img, D_DIM, FFN_DIM, lo(3))?;
+        linear_proj(gpu, d_cat, w_img_fo, qi(3), d_tmp_img, s_img, D_DIM, FFN_DIM, lo(3))?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_mlp, s_img, D_DIM)?;
     }
 
@@ -360,11 +469,13 @@ fn dit_forward(
             }
         };
 
-        let w_sgl_in = sgl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_sgl_qkv_mlp(b));
-        let w_sgl_out = sgl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_sgl_out(b));
+        let w_sgl_in = hdr.va(tid::dit_sgl_qkv_mlp(b));
+        let w_sgl_out = hdr.va(tid::dit_sgl_out(b));
+        let qi_in = i8_set.map(|s| s.sgl_in[b]);
+        let qi_out = i8_set.map(|s| (s.sgl_out_attn[b], s.sgl_out_mlp[b]));
 
         gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, s_tot, D_DIM, 1e-6)?;
-        gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, s_tot, 27648, D_DIM, lo(0))?;
+        linear_proj(gpu, d_norm, w_sgl_in, qi_in, d_qkv, s_tot, 27648, D_DIM, lo(0))?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nq(b)), d_qkv, s_tot, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nk(b)), d_qkv, s_tot, 24, 128, 27648, 27648, 3072, 3072, false, 1e-6)?;
         gpu.rope_4d(d_qkv, d_qkv, cos_va, sin_va, s_tot, 24, 27648, 27648, 0, 3072)?;
@@ -428,7 +539,7 @@ fn dit_forward(
         }
 
         gpu.swiglu(d_qkv, d_cat, s_tot, FFN_DIM, 27648, 9216, 12288, 3072)?;
-        gpu.gemm_maybe_lora(d_cat, w_sgl_out, d_tmp, s_tot, D_DIM, 12288, lo(1))?;
+        sgl_out_proj(gpu, d_cat, w_sgl_out, qi_out, d_tmp, d_norm, s_tot, lo(1))?;
         gpu.gated_resid(d_h, d_tmp, sgl_gate, s_tot, D_DIM)?;
     }
 
@@ -454,7 +565,7 @@ fn dit_forward(
 fn dit_forward_batched(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
-    merged: Option<&MergedLoraTable>,
+    i8_tbl: Option<&Int8WeightsTable>,
     pos_emb_va: u64,
     neg_emb_va: u64,
     lat_in_va: u64,
@@ -462,6 +573,7 @@ fn dit_forward_batched(
     s_noise: u32,
     s_img: u32,
     use_lora: bool,
+    use_int8: bool,
     pos_pred_va: u64,
     neg_pred_va: u64,
 ) -> Result<(), CcsError> {
@@ -469,7 +581,8 @@ fn dit_forward_batched(
     let b2_txt = 2 * S_TXT; // 1024
     let b2_img = 2 * s_img;
     let b2_tot = 2 * s_tot;
-    let fallback_lora = use_lora && merged.is_none();
+    let i8_set = select_i8_set(i8_tbl, use_int8, use_lora);
+    let fallback_lora = use_lora;
 
     // 1. Timestep MLP & shared modulations (M = 1, identical for both pos & neg)
     let t_h1 = act_va(act::T_H1);
@@ -547,20 +660,21 @@ fn dit_forward_batched(
             }
         };
 
-        let w_img_qkv = dbl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_dbl_img_qkv(b));
-        let w_img_out = dbl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_dbl_img_out(b));
-        let w_img_fi = dbl_weight_va(hdr, merged, use_lora, b, 2, tid::dit_dbl_img_ff_in(b));
-        let w_img_fo = dbl_weight_va(hdr, merged, use_lora, b, 3, tid::dit_dbl_img_ff_out(b));
-        let w_txt_qkv = dbl_weight_va(hdr, merged, use_lora, b, 4, tid::dit_dbl_txt_qkv(b));
-        let w_txt_out = dbl_weight_va(hdr, merged, use_lora, b, 5, tid::dit_dbl_txt_out(b));
-        let w_txt_fi = dbl_weight_va(hdr, merged, use_lora, b, 6, tid::dit_dbl_txt_ff_in(b));
-        let w_txt_fo = dbl_weight_va(hdr, merged, use_lora, b, 7, tid::dit_dbl_txt_ff_out(b));
+        let w_img_qkv = hdr.va(tid::dit_dbl_img_qkv(b));
+        let w_img_out = hdr.va(tid::dit_dbl_img_out(b));
+        let w_img_fi = hdr.va(tid::dit_dbl_img_ff_in(b));
+        let w_img_fo = hdr.va(tid::dit_dbl_img_ff_out(b));
+        let w_txt_qkv = hdr.va(tid::dit_dbl_txt_qkv(b));
+        let w_txt_out = hdr.va(tid::dit_dbl_txt_out(b));
+        let w_txt_fi = hdr.va(tid::dit_dbl_txt_ff_in(b));
+        let w_txt_fo = hdr.va(tid::dit_dbl_txt_ff_out(b));
+        let qi = |tgt: usize| i8_set.map(|s| s.dbl[b][tgt]);
 
         gpu.adaln_mod(d_h_txt, txt_shift_msa, txt_scale_msa, d_norm_txt, b2_txt, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_msa, img_scale_msa, d_norm_img, b2_img, D_DIM, 1e-6)?;
 
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_qkv, cat_qkv_txt, b2_txt, 9216, D_DIM, lo(4))?;
-        gpu.gemm_maybe_lora(d_norm_img, w_img_qkv, cat_qkv_img, b2_img, 9216, D_DIM, lo(0))?;
+        linear_proj(gpu, d_norm_txt, w_txt_qkv, qi(4), cat_qkv_txt, b2_txt, 9216, D_DIM, lo(4))?;
+        linear_proj(gpu, d_norm_img, w_img_qkv, qi(0), cat_qkv_img, b2_img, 9216, D_DIM, lo(0))?;
 
         gpu.rmsnorm(cat_qkv_txt, hdr.va(tid::dit_dbl_txt_nq(b)), cat_qkv_txt, b2_txt, 24, 128, 9216, 9216, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(cat_qkv_txt, hdr.va(tid::dit_dbl_txt_nk(b)), cat_qkv_txt, b2_txt, 24, 128, 9216, 9216, 3072, 3072, false, 1e-6)?;
@@ -585,22 +699,22 @@ fn dit_forward_batched(
         gpu.copy_strided_bf16(d_norm_img, b0_attn + (S_TXT as u64) * D_BYTES, s_img, D_DIM, D_DIM, 0, D_DIM, 0)?;
         gpu.copy_strided_bf16(d_norm_img + (s_img as u64) * D_BYTES, b1_attn + (S_TXT as u64) * D_BYTES, s_img, D_DIM, D_DIM, 0, D_DIM, 0)?;
 
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_out, d_tmp_txt, b2_txt, D_DIM, D_DIM, lo(5))?;
-        gpu.gemm_maybe_lora(d_norm_img, w_img_out, d_tmp_img, b2_img, D_DIM, D_DIM, lo(1))?;
+        linear_proj(gpu, d_norm_txt, w_txt_out, qi(5), d_tmp_txt, b2_txt, D_DIM, D_DIM, lo(5))?;
+        linear_proj(gpu, d_norm_img, w_img_out, qi(1), d_tmp_img, b2_img, D_DIM, D_DIM, lo(1))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_msa, b2_txt, D_DIM)?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_msa, b2_img, D_DIM)?;
 
         gpu.adaln_mod(d_h_txt, txt_shift_mlp, txt_scale_mlp, d_norm_txt, b2_txt, D_DIM, 1e-6)?;
         gpu.adaln_mod(d_h_img, img_shift_mlp, img_scale_mlp, d_norm_img, b2_img, D_DIM, 1e-6)?;
 
-        gpu.gemm_maybe_lora(d_norm_txt, w_txt_fi, d_qkv, b2_txt, 2 * FFN_DIM, D_DIM, lo(6))?;
+        linear_proj(gpu, d_norm_txt, w_txt_fi, qi(6), d_qkv, b2_txt, 2 * FFN_DIM, D_DIM, lo(6))?;
         gpu.swiglu(d_qkv, d_cat, b2_txt, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, w_txt_fo, d_tmp_txt, b2_txt, D_DIM, FFN_DIM, lo(7))?;
+        linear_proj(gpu, d_cat, w_txt_fo, qi(7), d_tmp_txt, b2_txt, D_DIM, FFN_DIM, lo(7))?;
         gpu.gated_resid(d_h_txt, d_tmp_txt, txt_gate_mlp, b2_txt, D_DIM)?;
 
-        gpu.gemm_maybe_lora(d_norm_img, w_img_fi, d_qkv, b2_img, 2 * FFN_DIM, D_DIM, lo(2))?;
+        linear_proj(gpu, d_norm_img, w_img_fi, qi(2), d_qkv, b2_img, 2 * FFN_DIM, D_DIM, lo(2))?;
         gpu.swiglu(d_qkv, d_cat, b2_img, FFN_DIM, 2 * FFN_DIM, 0, FFN_DIM, 0)?;
-        gpu.gemm_maybe_lora(d_cat, w_img_fo, d_tmp_img, b2_img, D_DIM, FFN_DIM, lo(3))?;
+        linear_proj(gpu, d_cat, w_img_fo, qi(3), d_tmp_img, b2_img, D_DIM, FFN_DIM, lo(3))?;
         gpu.gated_resid(d_h_img, d_tmp_img, img_gate_mlp, b2_img, D_DIM)?;
     }
 
@@ -615,10 +729,11 @@ fn dit_forward_batched(
     gpu.copy_strided_bf16(d_h, d_tmp, b2_tot, D_DIM, D_DIM, 0, D_DIM, 0)?;
 
     // 4. 20 Single-Stream Blocks — 100% zero-copy batched B = 2!
-    static mut PROFILED_ONCE: bool = false;
+    static mut PROFILED_MASK: u8 = 0;
+    let prof_bit: u8 = if i8_set.is_some() { 2 } else { 1 };
     let do_prof = unsafe {
-        if !PROFILED_ONCE {
-            PROFILED_ONCE = true;
+        if (PROFILED_MASK & prof_bit) == 0 {
+            PROFILED_MASK |= prof_bit;
             true
         } else {
             false
@@ -639,8 +754,10 @@ fn dit_forward_batched(
             }
         };
 
-        let w_sgl_in = sgl_weight_va(hdr, merged, use_lora, b, 0, tid::dit_sgl_qkv_mlp(b));
-        let w_sgl_out = sgl_weight_va(hdr, merged, use_lora, b, 1, tid::dit_sgl_out(b));
+        let w_sgl_in = hdr.va(tid::dit_sgl_qkv_mlp(b));
+        let w_sgl_out = hdr.va(tid::dit_sgl_out(b));
+        let qi_in = i8_set.map(|s| s.sgl_in[b]);
+        let qi_out = i8_set.map(|s| (s.sgl_out_attn[b], s.sgl_out_mlp[b]));
 
         if do_prof && b == 0 {
             gpu.flush()?;
@@ -648,7 +765,7 @@ fn dit_forward_batched(
             gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, b2_tot, D_DIM, 1e-6)?;
             gpu.flush()?;
             let t1 = chaos::time::now_us();
-            gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
+            linear_proj(gpu, d_norm, w_sgl_in, qi_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
             gpu.flush()?;
             let t2 = chaos::time::now_us();
             gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nq(b)), d_qkv, b2_tot, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
@@ -664,19 +781,19 @@ fn dit_forward_batched(
             gpu.swiglu(d_qkv, d_cat, b2_tot, FFN_DIM, 27648, 9216, 12288, 3072)?;
             gpu.flush()?;
             let t5 = chaos::time::now_us();
-            gpu.gemm_maybe_lora(d_cat, w_sgl_out, d_tmp, b2_tot, D_DIM, 12288, lo(1))?;
+            sgl_out_proj(gpu, d_cat, w_sgl_out, qi_out, d_tmp, d_norm, b2_tot, lo(1))?;
             gpu.gated_resid(d_h, d_tmp, sgl_gate, b2_tot, D_DIM)?;
             gpu.flush()?;
             let t6 = chaos::time::now_us();
             chaos::kprintln!(
-                "[prof] sgl0 b2_tot={}: adaln={}us gemm_in={}us norm_rope={}us attn2={}us swiglu={}us gemm_out={}us",
-                b2_tot, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5
+                "[prof] sgl0 b2_tot={} i8={}: adaln={}us gemm_in={}us norm_rope={}us attn2={}us swiglu={}us gemm_out={}us",
+                b2_tot, i8_set.is_some(), t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5
             );
             continue;
         }
 
         gpu.adaln_mod(d_h, sgl_shift, sgl_scale, d_norm, b2_tot, D_DIM, 1e-6)?;
-        gpu.gemm_maybe_lora(d_norm, w_sgl_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
+        linear_proj(gpu, d_norm, w_sgl_in, qi_in, d_qkv, b2_tot, 27648, D_DIM, lo(0))?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nq(b)), d_qkv, b2_tot, 24, 128, 27648, 27648, 0, 0, false, 1e-6)?;
         gpu.rmsnorm(d_qkv, hdr.va(tid::dit_sgl_nk(b)), d_qkv, b2_tot, 24, 128, 27648, 27648, 3072, 3072, false, 1e-6)?;
         gpu.rope_4d(d_qkv, d_qkv, cos_va, sin_va, s_tot, 24, 27648, 27648, 0, 3072)?;
@@ -684,7 +801,7 @@ fn dit_forward_batched(
         gpu.flash_attn(d_qkv, d_qkv, d_qkv, d_cat, s_tot, s_tot, 24, 24, 27648, 27648, 27648, 12288, 0, 3072, 6144, 0, false)?;
         gpu.flash_attn(sgl_qkv_b1, sgl_qkv_b1, sgl_qkv_b1, sgl_cat_b1, s_tot, s_tot, 24, 24, 27648, 27648, 27648, 12288, 0, 3072, 6144, 0, false)?;
         gpu.swiglu(d_qkv, d_cat, b2_tot, FFN_DIM, 27648, 9216, 12288, 3072)?;
-        gpu.gemm_maybe_lora(d_cat, w_sgl_out, d_tmp, b2_tot, D_DIM, 12288, lo(1))?;
+        sgl_out_proj(gpu, d_cat, w_sgl_out, qi_out, d_tmp, d_norm, b2_tot, lo(1))?;
         gpu.gated_resid(d_h, d_tmp, sgl_gate, b2_tot, D_DIM)?;
     }
 
@@ -815,7 +932,7 @@ fn approx_sqrt(x: f32) -> f32 {
 pub fn denoise_loop(
     gpu: &mut GpuExec<'_>,
     hdr: &Flux2Header,
-    merged: Option<&MergedLoraTable>,
+    i8_tbl: Option<&Int8WeightsTable>,
     s_noise: u32,
     ref_lens: &[u32],
     sigmas: &[f32],
@@ -936,7 +1053,7 @@ pub fn denoise_loop(
                 dit_forward_batched(
                     gpu,
                     hdr,
-                    merged,
+                    i8_tbl,
                     pos_emb_va,
                     neg_emb_va,
                     d_lat_in_va,
@@ -944,6 +1061,7 @@ pub fn denoise_loop(
                     s_noise,
                     s_img,
                     cfg.use_lora,
+                    cfg.use_int8,
                     pos_pred_va,
                     neg_pred_va,
                 )?;
@@ -956,13 +1074,14 @@ pub fn denoise_loop(
                 dit_forward(
                     gpu,
                     hdr,
-                    merged,
+                    i8_tbl,
                     pos_emb_va,
                     d_lat_in_va,
                     t_proj_va,
                     s_noise,
                     s_img,
                     cfg.use_lora,
+                    cfg.use_int8,
                     pos_pred_va,
                     concept_run,
                 )?;
@@ -975,13 +1094,14 @@ pub fn denoise_loop(
                     dit_forward(
                         gpu,
                         hdr,
-                        merged,
+                        i8_tbl,
                         neg_emb_va,
                         d_lat_in_va,
                         t_proj_va,
                         s_noise,
                         s_img,
                         cfg.use_lora,
+                        cfg.use_int8,
                         neg_pred_va,
                         None,
                     )?;
@@ -1091,6 +1211,7 @@ pub fn concept_probe(
             t_proj_va,
             s_noise,
             s_noise,
+            false,
             false,
             pos_pred_va,
             Some(ConceptRun {

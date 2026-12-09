@@ -28,7 +28,7 @@ pub const VRAM_MERGED_BASE: u64 = 0x0000_0004_8000_0000; // 18 GiB offset
 pub const GPU_VA_MERGED_BASE: u64 = 0x0000_0030_0000_0000;
 pub const MERGED_ARENA_BYTES: usize = 7_680 * 1024 * 1024; // 7.5 GiB (2 MiB aligned)
 
-/// Kernel slot indices inside `CcsRuntime` (`0..12`).
+/// Kernel slot indices inside `CcsRuntime` (`0..14`).
 pub mod kslot {
     pub const GEMM_BF16: usize = 0;
     pub const RMSNORM_BF16: usize = 1;
@@ -42,7 +42,9 @@ pub mod kslot {
     pub const VAE_CONV2D: usize = 9;
     pub const VAE_SPATIAL: usize = 10;
     pub const GEMM_BF16_256: usize = 11;
-    pub const COUNT: usize = 12;
+    pub const GEMM_W8A8_256: usize = 12;
+    pub const QUANT_I8: usize = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// Fixed tensor table indices inside `CHFLX2B7` (must match `tools/pack_flux2_b70.py` 1:1).
@@ -246,6 +248,8 @@ pub const FLAG_LIMITED_CFG: u32 = 1 << 5;
 pub const FLAG_HICACHE: u32 = 1 << 6;
 /// `ConceptAttention` (`arxiv:2502.04320`): compute output-space part saliency maps during denoising.
 pub const FLAG_CONCEPT_MASK: u32 = 1 << 7;
+/// Native `INT8 W8A8` XMX DPAS (`367 TOPS`, `arxiv:2606.14598` / `arxiv:2606.12280`) for DiT linear layers.
+pub const FLAG_USE_INT8: u32 = 1 << 8;
 
 /// Maximum concept tokens supported by `ConceptAttention`.
 pub const MAX_CONCEPT_TOKENS: usize = 64;

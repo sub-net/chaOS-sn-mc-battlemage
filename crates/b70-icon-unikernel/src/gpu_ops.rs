@@ -61,6 +61,10 @@ pub mod act {
     pub const D_TMP: u64 = SCRATCH + 0x5900_0000; // 128 MiB ([S_tot, 3072])
     pub const D_LORA_TMP: u64 = SCRATCH + 0x6100_0000; // 8 MiB ([S_tot, 32])
 
+    // Dynamic INT8 W8A8 activation scratch (only used during DiT, disjoint from AlphaVAE & ConceptAttention)
+    pub const D_ACT_I8: u64 = 0x6A00_0000; // 128 MiB ([S_tot, 9216] INT8)
+    pub const D_ACT_SC: u64 = 0x7200_0000; // 1 MiB (per-token F32 activation scales)
+
     // AlphaVAE scratch (F32 NCHW, up to 512x512 or 1024x1024)
     pub const V_A: u64 = SCRATCH + 0x0000_0000; // 512 MiB
     pub const V_B: u64 = SCRATCH + 0x2000_0000; // 512 MiB
@@ -256,6 +260,74 @@ impl<'a> GpuExec<'a> {
             [ceil_div(n, 128), ceil_div(m, 128), 1],
             &desc,
         )
+    }
+
+    /// Dynamic per-token activation quantization: `X_bf16[M, K] -> X_i8[M, K] + A_sc[M] (F32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_act_i8(
+        &mut self,
+        src_bf16_va: u64,
+        dst_i8_va: u64,
+        scales_va: u64,
+        m: u32,
+        k: u32,
+        src_stride: u32,
+        src_col_off: u32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            src_bf16_va,
+            dst_i8_va,
+            scales_va,
+            pack_u32x2(0, m),
+            pack_u32x2(k, src_stride),
+            src_col_off as u64,
+        ];
+        self.push_op(kslot::QUANT_I8, [1, m, 1], &desc)
+    }
+
+    /// Per-column weight quantization (runs once at `ModelFinalize`): `W_bf16[K, N] -> W_i8[K, N] + W_sc[N]`.
+    pub fn quant_weight_i8(
+        &mut self,
+        src_bf16_va: u64,
+        dst_i8_va: u64,
+        scales_va: u64,
+        k: u32,
+        n: u32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            src_bf16_va,
+            dst_i8_va,
+            scales_va,
+            pack_u32x2(1, k),
+            pack_u32x2(n, n),
+            0,
+        ];
+        self.push_op(kslot::QUANT_I8, [ceil_div(n, 128), 1, 1], &desc)
+    }
+
+    /// Native 256x256 Xe2 INT8 W8A8 XMX DPAS GEMM (`367 TOPS` peak) with fused BF16 dequant epilogue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_w8a8_256(
+        &mut self,
+        a_i8_va: u64,
+        b_i8_va: u64,
+        c_bf16_va: u64,
+        a_sc_va: u64,
+        w_sc_va: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), CcsError> {
+        let desc = [
+            a_i8_va,
+            b_i8_va,
+            c_bf16_va,
+            a_sc_va,
+            w_sc_va,
+            pack_u32x2(m, n),
+            k as u64,
+        ];
+        self.push_op(kslot::GEMM_W8A8_256, [n / 256, m / 256, 1], &desc)
     }
 
     /// Simple contiguous BF16 GEMM (`C = A @ B`), optionally applying rank-32 LoRA `(A_lo, B_lo)`.

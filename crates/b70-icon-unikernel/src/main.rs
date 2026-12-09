@@ -25,17 +25,18 @@ use chaos::{BootContext, Module, kprintln, time};
 use flux2_proto::{
     ACT_ARENA_BYTES, CMD_CONCEPT_PROBE, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH,
     CMD_VAE_ENCODE_REF, FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK, FLAG_DO_CFG, FLAG_HICACHE,
-    FLAG_LIMITED_CFG, FLAG_USE_EXTRACT_LORA, Flux2Header, GPU_VA_ACT_BASE, GPU_VA_MERGED_BASE,
-    GPU_VA_WEIGHTS_BASE, HEADER_BYTES, ICON_BULK_MAX, MAX_CONCEPT_TOKENS, MAX_REFS,
-    MERGED_ARENA_BYTES, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_MERGED_BASE, VRAM_WEIGHTS_BASE, kslot,
+    FLAG_LIMITED_CFG, FLAG_USE_EXTRACT_LORA, FLAG_USE_INT8, Flux2Header, GPU_VA_ACT_BASE,
+    GPU_VA_MERGED_BASE, GPU_VA_WEIGHTS_BASE, HEADER_BYTES, ICON_BULK_MAX, MAX_CONCEPT_TOKENS,
+    MAX_REFS, MERGED_ARENA_BYTES, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_MERGED_BASE, VRAM_WEIGHTS_BASE,
+    kslot,
 };
 
-use crate::dit::{DenoiseConfig, MergedLoraTable};
+use crate::dit::{DenoiseConfig, Int8WeightsTable};
 use crate::gpu_ops::{GpuExec, act, act_va, act_vram};
 
 static mut HDR_BUF: [u8; HEADER_BYTES] = [0u8; HEADER_BYTES];
 static mut MODEL_HDR: Option<Flux2Header> = None;
-static mut MERGED_LORA: Option<MergedLoraTable> = None;
+static mut INT8_TBL: Option<Int8WeightsTable> = None;
 
 struct B70IconModule;
 
@@ -277,6 +278,36 @@ fn load_flux2_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static
                 l1_uncached: false,
                 slm_bytes: 0,
                 num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::GEMM_W8A8_256,
+            "flux2_gemm_w8a8_256.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 4],
+                threads_per_tg: 32,
+                max_threads: 2047,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+            },
+        ),
+        (
+            kslot::QUANT_I8,
+            "flux2_quant_i8.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                local_size: [16, 8, 1],
+                threads_per_tg: 8,
+                max_threads: 2047,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 32,
+                num_barriers_enc: 1,
             },
         ),
     ];
@@ -556,7 +587,7 @@ impl Module for B70IconModule {
             };
 
             let model_hdr_ref: Option<&Flux2Header> = unsafe { (&raw const MODEL_HDR).as_ref().and_then(|o| o.as_ref()) };
-            let merged_ref: Option<&MergedLoraTable> = unsafe { (&raw const MERGED_LORA).as_ref().and_then(|o| o.as_ref()) };
+            let i8_ref: Option<&Int8WeightsTable> = unsafe { (&raw const INT8_TBL).as_ref().and_then(|o| o.as_ref()) };
 
             let resp = match msg.kind() {
                 MsgType::Ping => Message::new(MsgType::Pong, msg.seq, &[]),
@@ -581,7 +612,7 @@ impl Module for B70IconModule {
                             merged_bytes = 0;
                             unsafe {
                                 *(&raw mut MODEL_HDR) = None;
-                                *(&raw mut MERGED_LORA) = None;
+                                *(&raw mut INT8_TBL) = None;
                             }
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
@@ -610,19 +641,19 @@ impl Module for B70IconModule {
                         Ok(()) => match Flux2Header::parse(hdr_buf) {
                             Some(h) => {
                                 let t0 = time::now_us();
-                                match dit::premerge_extract_lora(&mut gpu, &h) {
+                                match dit::prepare_int8_weights(&mut gpu, &h) {
                                     Ok(tbl) => {
                                         let dt_ms = (time::now_us().saturating_sub(t0) / 1000) as u32;
                                         merged_bytes = tbl.total_bytes;
                                         kprintln!(
-                                            "[mdl]  CHFLX2B7 finalized ({} MiB) + extract_4b pre-merged ({} MiB in {} ms)",
+                                            "[mdl]  CHFLX2B7 finalized ({} MiB) + INT8 W8A8 base+extract quantized ({} MiB in {} ms)",
                                             h.total_bytes / (1024 * 1024),
                                             merged_bytes / (1024 * 1024),
                                             dt_ms
                                         );
                                         unsafe {
                                             *(&raw mut MODEL_HDR) = Some(h);
-                                            *(&raw mut MERGED_LORA) = Some(tbl);
+                                            *(&raw mut INT8_TBL) = Some(tbl);
                                         }
                                         let mut p = [0u8; 16];
                                         let used_mib = ((weights_mapped_bytes + merged_bytes + ACT_ARENA_BYTES as u64)
@@ -741,9 +772,10 @@ impl Module for B70IconModule {
                                 cfg_scale,
                                 do_cfg,
                                 use_lora,
+                                use_int8: (flags & FLAG_USE_INT8) != 0,
                                 cfg_zero_star: (flags & FLAG_CFG_ZERO_STAR) != 0,
                                 use_apg: (flags & FLAG_APG) != 0,
-                                apg_eta: if apg_eta_raw.is_finite() { apg_eta_raw } else { 0.25 },
+                                apg_eta: if apg_eta_raw.is_finite() { apg_eta_raw } else { 0.5 },
                                 limited_cfg: (flags & FLAG_LIMITED_CFG) != 0,
                                 use_hicache: (flags & FLAG_HICACHE) != 0,
                                 cache_interval: if cache_interval == 0 { 2 } else { cache_interval },
@@ -789,7 +821,7 @@ impl Module for B70IconModule {
                                         let st = dit::denoise_loop(
                                             &mut gpu,
                                             hdr,
-                                            merged_ref,
+                                            i8_ref,
                                             s_noise,
                                             &ref_lens[..num_refs],
                                             &sigmas[..=steps],
@@ -822,8 +854,8 @@ impl Module for B70IconModule {
                                         jobs_served = jobs_served.saturating_add(1);
                                         last_infer_ms = dt_ms;
                                         kprintln!(
-                                            "[icon] job #{} {}x{} steps={} refs={} lora={} dit={}/{} csteps={} done in {} ms",
-                                            jobs_served, width, height, steps, num_refs, use_lora,
+                                            "[icon] job #{} {}x{} steps={} refs={} lora={} i8={} dit={}/{} csteps={} done in {} ms",
+                                            jobs_served, width, height, steps, num_refs, use_lora, dcfg.use_int8,
                                             stats_out.0, stats_out.1, stats_out.2, dt_ms
                                         );
                                         let mut p = [0u8; 24];

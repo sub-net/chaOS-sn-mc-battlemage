@@ -37,6 +37,13 @@ FLUX2_KERNELS: list[tuple[str, str, int, bool]] = [
         256,
         True,
     ),
+    (
+        "flux2_gemm_w8a8_256",
+        f"{BASE_OPTS} -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
+        256,
+        True,
+    ),
+    ("flux2_quant_i8", BASE_OPTS, 128, False),
     ("flux2_rmsnorm_bf16", BASE_OPTS, 128, False),
     ("flux2_rope_1d_bf16", BASE_OPTS, 128, False),
     ("flux2_rope_4d_bf16", BASE_OPTS, 128, False),
