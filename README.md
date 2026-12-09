@@ -31,21 +31,22 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/b70-icon-unikernel/` — Ring-0 PVH ELF unikernel that runs Qwen3-4B (27-layer text encoder), FLUX.2-klein-base-4B (5 double + 20 single MMDiT blocks with true CFG and `extract_4b` LoRA), and 4-channel AlphaVAE (`512x512` native 32-bit RGBA) directly on `BMG-G31` (`15.0 GiB / 32 GiB` VRAM resident).
 - `crates/b70-icon-proxy/` — Linux IPv6 HTTP/PNG host proxy (`GET /healthz`, `POST /v1/icon/generate`, `POST /v1/icon/mask`) over lock-free `ivshmem-plain`.
 - `kernels/` — 7 clean-room MIT Xe2-HPG (`bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `flash_attn_decode`, `eco_step`, `ai_flow`, `vecadd`).
-- `kernels/flux2/` — 11 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
+- `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
 - `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
 - `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
 - `infra/tofu/` & `infra/ansible/` — sanitized Proxmox VE VFIO + 32 GiB ReBAR + `ivshmem-plain` setup.
 
 ## Measured FLUX.2-klein-4B + AlphaVAE Timings (`1x Intel Arc Pro B70 32 GB`)
 
-| Stage (`512x512`, `2800 MHz`, `spill=0`, `22,068 / 32,768 MiB` VRAM) | Measured Time | Notes |
+| Stage (`512x512`, `2800 MHz`, `spill=0`, `22,075 / 32,768 MiB` VRAM) | Measured Time | Notes |
 |---|---:|---|
-| `extract_4b` LoRA GPU pre-merge (`80` matrices, `7,020 MiB`) | `122 ms` | One-time at `ModelFinalize` |
+| INT8 W8A8 base + pre-merged `extract_4b` GPU quant (`160` matrices, `7,027 MiB`) | `737 ms` | One-time at `ModelFinalize` |
 | Qwen3-4B text encode (`27` layers, `512` tok) | `57–59 ms` | `256x256` BF16 XMX GEMM + `Q_TILE=128` XMX FA-2 |
 | AlphaVAE encode (`512x512` -> `1024` tok) | `911 ms` | F32 SLM-tiled conv + 256-GRF spatial attn |
-| Single-stream `gemm_in` (`5120x3072x27648`, `B=2` batched) | `7.23 ms` | **`120.2 TFLOPS`** live BF16 XMX DPAS |
-| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA | **`23.4 s`** | **`4.03x` faster than v1 (`94.4 s`)**; bit-exact `MAE = 0.00/255` |
-| 16-step `CFG=4.0` RGB part mask (`mode=edit`, default) | **`10.75 s`** | **`4.42x` faster than v1 (`47.5 s`)**; pixel-aligned 3-channel mask |
+| Single-stream `gemm_in` (`5120x3072x27648`, `B=2` batched, `INT8 W8A8`) | `4.29 ms` | **`202.8 TOPS`** e2e (incl. dynamic quant; `1.67x` vs BF16 `7.15 ms`) |
+| Single-stream `gemm_out` (`5120x12288x3072`, split attn/MLP, `INT8 W8A8`) | `3.62 ms` | **`106.7 TOPS`** e2e (Panel-M swizzle; `2.63x` vs BF16 `9.52 ms`) |
+| 20-step `CFG=4.0` base + 6-step `extract_4b` RGBA (`INT8 W8A8`, default) | **`18.75–19.2 s`** | **`5.03x` faster than v1 (`94.4 s`)** (`use_int8=false` BF16: `23.9–24.1 s`) |
+| 16-step `CFG=4.0` RGB part mask (`mode=edit`, `INT8 W8A8`, default) | **`8.05–9.01 s`** | **`5.90x` faster than v1 (`47.5 s`)** (`use_int8=false` BF16: `10.0–10.8 s`) |
 | `ConceptAttention` RGB part mask (`mode=concept`) | **`1.37 s`** | **`34.7x` faster than v1** (`321 ms` GPU probe + bilateral upsample) |
 
 ## Build Kernels and Proxmox ESP Image
