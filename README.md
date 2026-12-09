@@ -15,6 +15,12 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 | `flash_attn_decode` (`128-GRF`, 2 MiB `PagedKvPool`) | `T=2048, Hq=32, Hkv=4, D=128` | `689 us` | `2x2 MiB` PPGTT pages reclaimed | `max_err_milli=0` |
 | `eco_step` + `ai_flow` (`0x88B5` coprocessor) | 48 tiles / 48 agents | `132 us` / `137 us` | Chained 2-walker `311 us`, 272-dispatch wrap | `EXACT` |
 
+## Architecture
+
+![chaOS-sn-mc-battlemage Bare-Metal Ring-0 Architecture](docs/architecture.svg)
+
+*Source: [`docs/architecture.d2`](docs/architecture.d2), rendered to self-contained SVG via [d.sub-net.at](https://d.sub-net.at/llms.txt) (`D2 + ELK`).*
+
 ## How It Composes with chaOS
 
 `chaOS` provides the modular Ring-0 Rust OS, and `chaOS-sn-mc-battlemage` enables only the Cargo features this appliance needs:

@@ -1,0 +1,184 @@
+# chaOS-sn-mc-battlemage — Bare-Metal Ring-0 Intel Arc Pro B70 (BMG-G31) Architecture (v0.7.0)
+# Designed for crisp 1:1 readability inside GitHub's ~900px README column and release posts.
+# Regenerate via Sub-Net Kroki / D2:
+#   curl -fsS -X POST -H 'Content-Type: text/plain' --data-binary @docs/architecture.d2 \
+#     "https://d.sub-net.at/d2/svg?layout=elk" > docs/architecture.svg
+
+vars: {
+  d2-config: {
+    pad: 24
+  }
+}
+
+style: {
+  fill: "#151C24"
+}
+
+direction: down
+
+classes: {
+  tier-host: {
+    style: {
+      fill: "#1E2A36"
+      stroke: "#52718F"
+      stroke-width: 2
+      font-size: 22
+      font-color: "#ECF2F8"
+      bold: true
+      border-radius: 10
+    }
+  }
+  tier-chaos: {
+    style: {
+      fill: "#132920"
+      stroke: "#2ECC71"
+      stroke-width: 3
+      font-size: 22
+      font-color: "#58D68D"
+      bold: true
+      border-radius: 10
+    }
+  }
+  tier-gpu: {
+    style: {
+      fill: "#172536"
+      stroke: "#5DADE2"
+      stroke-width: 2
+      font-size: 22
+      font-color: "#85C1E9"
+      bold: true
+      border-radius: 10
+    }
+  }
+  card: {
+    style: {
+      fill: "#263647"
+      stroke: "#52718F"
+      stroke-width: 2
+      font-size: 19
+      font-color: "#FFFFFF"
+      border-radius: 8
+    }
+  }
+  card-green: {
+    style: {
+      fill: "#1B3F2E"
+      stroke: "#2ECC71"
+      stroke-width: 2
+      font-size: 19
+      font-color: "#F2FBF6"
+      border-radius: 8
+    }
+  }
+  card-dark: {
+    style: {
+      fill: "#151C24"
+      stroke: "#27AE60"
+      stroke-width: 2
+      font-size: 19
+      font-color: "#FFFFFF"
+      border-radius: 8
+    }
+  }
+  card-blue: {
+    style: {
+      fill: "#1E354D"
+      stroke: "#5DADE2"
+      stroke-width: 2
+      font-size: 19
+      font-color: "#F4FAFF"
+      border-radius: 8
+    }
+  }
+  edge-flow: {
+    style: {
+      stroke: "#2ECC71"
+      stroke-width: 3
+      font-size: 19
+      font-color: "#A9DFBF"
+      bold: true
+      italic: false
+    }
+  }
+}
+
+# ---------- TIER 1: WORKLOAD ENDPOINTS ----------
+clients: "1. Local Apache 2.0 Diffusion & Compute Endpoints  (v0.7.0 · MIT)" {
+  class: tier-host
+  grid-columns: 2
+  grid-gap: 18
+
+  gen: "POST /v1/icon/generate  (18.75 s · 5.03x)\nFLUX.2-klein-base-4B (CFG 4.0) + 6-Step extract_4b\nNative 32-bit Straight RGBA PNG (512 -> 128, 0 Halo)" {
+    class: card-green
+    width: 500
+  }
+  mask: "POST /v1/icon/mask  (8.05 s edit / 1.37 s concept)\n1:1 3-Channel RGB Part Masks (Metal / Guard / Shaft)\n+ Core v0.6.0 Compute (119.4 TF FP16 · 0x88B5 L2)" {
+    class: card-dark
+    width: 500
+  }
+}
+
+# ---------- TIER 2: LINUX HOST PROXY (PURE RUST) ----------
+host: "2. Pure Rust IPv6 Host Proxy  (1.5 MiB Static Musl · Zero Python)" {
+  class: tier-host
+  grid-columns: 3
+  grid-gap: 16
+
+  proxy: "b70-icon-proxy ([::]:8475)\nQwen3 BPE Tokenizer\nBorder Plate + Lanczos 128" {
+    class: card
+    width: 328
+  }
+  pack: "CHFLX2B7 v1 (12.70 GiB)\n775 Packed Tensors\n742 MiB Host Embed Table" {
+    class: card
+    width: 328
+  }
+  ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n32 MiB Zero-Copy Bulk" {
+    class: card-dark
+    width: 328
+  }
+}
+
+# ---------- TIER 3: CHAOS RING-0 UNIKERNEL (HERO) ----------
+vm: "3. chaOS Ring-0 PVH Unikernel  (Zero Linux Guest · Zero xe.ko · Zero Level Zero)" {
+  class: tier-chaos
+  grid-columns: 3
+  grid-gap: 16
+
+  boot: "b70-icon.elf (781 KiB)\n~50 ms Cold PVH Boot\nZero Guest L3 Surface" {
+    class: card-dark
+    width: 328
+  }
+  drv: "chaos-bmg Xe2 Driver (MIT)\nGuC v70.72.1 · 2800 MHz RP0\n5-Level 2 MiB PPGTT (32G)" {
+    class: card-green
+    width: 328
+  }
+  dit: "Chained CCS0 DiT Engine\nB=2 CFG · CFG-Zero* + APG\nHiCache · ConceptAttention" {
+    class: card-green
+    width: 328
+  }
+}
+
+# ---------- TIER 4: INTEL ARC PRO B70 SILICON ----------
+gpu: "4. Intel Arc Pro B70 (BMG-G31 · 32 Xe2 / 256 XMX)  ·  14 + 7 Zero-Spill Kernels" {
+  class: tier-gpu
+  grid-columns: 3
+  grid-gap: 16
+
+  w8a8: "Native INT8 W8A8 XMX DPAS\n202.8 TOPS gemm_in (4.29 ms)\n106.7 TOPS split sgl_out (2.63x)" {
+    class: card-blue
+    width: 328
+  }
+  fa2: "Q_TILE=128 Bank-Free FA-2\n16 SGs · Stride-33 SLM\n35.1 TFLOPS · 0 B Spill" {
+    class: card-blue
+    width: 328
+  }
+  vram: "22.1 / 32.0 GiB Resident\n737 ms Boot INT8 Quant\nQwen3 (58ms) + AlphaVAE F32" {
+    class: card-green
+    width: 328
+  }
+}
+
+# ---------- VERTICAL FLOW ----------
+clients <-> host: "  IPv6 HTTP / JSON / Multipart PNG  (use_int8=true Default · BF16 Override)  " {class: edge-flow}
+host <-> vm: "  PCIe BAR2 ivshmem  (Zero-Copy SPSC + 32 MiB Bulk)  " {class: edge-flow}
+vm <-> gpu: "  4-cslice CCS0 Chained Walker  ->  ZEBin v1.73 Zero-Spill ISA  " {class: edge-flow}
