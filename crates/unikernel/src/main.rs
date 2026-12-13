@@ -1026,7 +1026,7 @@ fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
         },
         ChainStep {
             slot: SLOT_AI_FLOW,
-            num_groups: [1, 1, 1],
+            num_groups: [48u32.div_ceil(32), 1, 1],
             inline_data: [
                 ai_in_va as u32,
                 (ai_in_va >> 32) as u32,

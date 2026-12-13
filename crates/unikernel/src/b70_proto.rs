@@ -514,10 +514,11 @@ pub fn ai_flow_gpu(
         0,
         0,
     ];
+    let groups = count.div_ceil(32).max(1) as u32;
     let metrics = ccs.dispatch(
         SLOT_AI_FLOW,
         &DispatchParams {
-            num_groups: [1, 1, 1],
+            num_groups: [groups, 1, 1],
             inline_data,
             indirect_data: &[],
             max_polls: 2_000_000,
