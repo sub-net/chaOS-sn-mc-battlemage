@@ -15,12 +15,12 @@ use b70_proto::{
     ARENA_AI_IN_OFF, ARENA_AI_OUT_OFF, ARENA_ECO_IN_OFF, ARENA_ECO_OUT_OFF, AiAgentWork,
     B70_CLUSTER_ID, B70BatchState, B70Telemetry, EcoTileWork, HW_FLAG_BATCH_V2_OK,
     HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK, HW_FLAG_CCS_ECO_OK, HW_FLAG_CCS_V2_GPU_OK,
-    HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_CTB_OK, HW_FLAG_GPU_STORE_OK,
-    HW_FLAG_LLM_DECODE_OK, HW_FLAG_RING_WRAP_OK, HW_FLAG_VOXEL_LOS_OK, MSG_AI_FLOW_REQ,
-    MSG_AI_FLOW_RESP, MSG_AI_FLOW_V2_REQ, MSG_AI_FLOW_V2_RESP, MSG_B70_PING_REQ,
-    MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, MSG_ECO_STEP_V2_REQ,
-    MSG_ECO_STEP_V2_RESP, MSG_VOXEL_LOS_REQ, MSG_VOXEL_LOS_RESP, SLOT_AI_FLOW, SLOT_ECO_STEP,
-    SLOT_VOXEL_LOS, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF, VoxelLosRay,
+    HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_COMBAT_NET_OK, HW_FLAG_CTB_OK,
+    HW_FLAG_GPU_STORE_OK, HW_FLAG_LLM_DECODE_OK, HW_FLAG_RING_WRAP_OK, HW_FLAG_VOXEL_LOS_OK,
+    MSG_AI_COMBAT_REQ, MSG_AI_COMBAT_RESP, MSG_AI_FLOW_REQ, MSG_AI_FLOW_RESP, MSG_AI_FLOW_V2_REQ,
+    MSG_AI_FLOW_V2_RESP, MSG_B70_PING_REQ, MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP,
+    MSG_ECO_STEP_V2_REQ, MSG_ECO_STEP_V2_RESP, MSG_VOXEL_LOS_REQ, MSG_VOXEL_LOS_RESP, SLOT_AI_FLOW,
+    SLOT_COMBAT_NET, SLOT_ECO_STEP, SLOT_VOXEL_LOS, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF, VoxelLosRay,
 };
 use chaos::bmg::ccs::{
     self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig, SimdWidth,
@@ -49,6 +49,7 @@ const KERNEL_RMSNORM_ROPE_ESP: &str = "\\EFI\\INTEL\\rmsnorm_rope.bin";
 const KERNEL_W8A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w8a16_gemv.bin";
 const KERNEL_FLASH_ATTN_ESP: &str = "\\EFI\\INTEL\\flash_attn_decode.bin";
 const KERNEL_VOXEL_LOS_ESP: &str = "\\EFI\\INTEL\\voxel_los.bin";
+const KERNEL_COMBAT_NET_ESP: &str = "\\EFI\\INTEL\\combat_net.bin";
 
 /// Static BSS staging state for v2 multi-frame jumbo batches (single-threaded Ring-0 loop).
 static mut BATCH_STATE: B70BatchState = B70BatchState::new();
@@ -169,7 +170,8 @@ impl Module for BattlemageModule {
         let mut gpu_vram_bytes = 0u64;
         let mut guc_status = 0u32;
         let mut hwconfig_bytes = 0u32;
-        let mut hw_exec_flags = HW_FLAG_BATCH_V2_OK | HW_FLAG_VOXEL_LOS_OK;
+        let mut hw_exec_flags =
+            HW_FLAG_BATCH_V2_OK | HW_FLAG_VOXEL_LOS_OK | HW_FLAG_COMBAT_NET_OK;
         let mut vram_ok = false;
         let mut vram_checksum = 0u64;
         let mut ccs_runtime: Option<CcsRuntime> = None;
@@ -635,6 +637,9 @@ fn try_boot_and_prove_gpu(
         if let Some(los_bin) = load_staged_kernel(ctx, KERNEL_VOXEL_LOS_ESP, "voxel_los.bin") {
             let _ = run_boot_voxel_los_parity(rt, los_bin);
         }
+        if let Some(cn_bin) = load_staged_kernel(ctx, KERNEL_COMBAT_NET_ESP, "combat_net.bin") {
+            let _ = run_boot_combat_net_parity(rt, cn_bin);
+        }
 
         if rt.has_kernel(SLOT_ECO_STEP) && rt.has_kernel(SLOT_AI_FLOW) {
             let _ = run_boot_chain_parity(rt);
@@ -959,6 +964,62 @@ fn run_boot_voxel_los_parity(rt: &mut CcsRuntime, los_bin: &[u8]) -> bool {
         }
         Err(err) => {
             kprintln!("[bmg]  ccs_voxel_los=FAIL dispatch {:?}", err);
+            false
+        }
+    }
+}
+
+fn run_boot_combat_net_parity(rt: &mut CcsRuntime, cn_bin: &[u8]) -> bool {
+    // `combat_net.cl` uses 3,680 B SLM (weights + per-lane h1/h2), 128 GRF, SIMD32.
+    let isa_bytes = match rt.load_kernel(SLOT_COMBAT_NET, cn_bin, KernelConfig::simd32_rpc(4_096)) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_combat_net=FAIL load {:?}", err);
+            return false;
+        }
+    };
+    // SAFETY: single-threaded boot path prior to `service_loop`.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(BATCH_STATE) };
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    for w in batch.combat_weights.iter_mut().take(464) {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *w = (seed >> 32) as u32;
+    }
+    // shifts: shift1=7, shift2=7, shift3=6
+    batch.combat_weights[464] = 7u32 | (7u32 << 8) | (6u32 << 16);
+    for i in 0..64usize {
+        let base = i * 8;
+        batch.combat_in_words[base] = 30_000 + i as u32;
+        batch.combat_in_words[base + 1] = (0xFFu32 ^ ((i as u32 & 3) << 1)) & 0xFF;
+        for k in 0..6 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            batch.combat_in_words[base + 2 + k] = (seed >> 32) as u32;
+        }
+    }
+    let mut cpu_out = [0u32; 64 * 4];
+    b70_proto::combat_net_cpu_ref(&batch.combat_weights, &batch.combat_in_words, 64, &mut cpu_out);
+    match b70_proto::combat_net_gpu(
+        rt,
+        &batch.combat_weights,
+        &batch.combat_in_words,
+        64,
+        &mut batch.combat_out_words,
+        chaos::time::now_us,
+    ) {
+        Ok(m) if batch.combat_out_words[..64 * 4] == cpu_out[..] => {
+            kprintln!(
+                "[bmg]  ccs_combat_net=OK agents=64 parity=EXACT isa={}B dt={}us",
+                isa_bytes,
+                m.gpu_us
+            );
+            true
+        }
+        Ok(_) => {
+            kprintln!("[bmg]  ccs_combat_net=FAIL parity");
+            false
+        }
+        Err(err) => {
+            kprintln!("[bmg]  ccs_combat_net=FAIL dispatch {:?}", err);
             false
         }
     }
@@ -1550,6 +1611,24 @@ fn b70_service_loop(
                                     v2_bufs[v2_reply_count][..chunk.len()].copy_from_slice(chunk);
                                     pending_v2_replies[v2_reply_count] =
                                         (src, MSG_VOXEL_LOS_RESP, chunk.len());
+                                    v2_reply_count += 1;
+                                }
+                            },
+                        );
+                    }
+                    MSG_AI_COMBAT_REQ => {
+                        let src = frame.src_mac;
+                        b70_proto::handle_ai_combat(
+                            frame.payload,
+                            tel,
+                            ccs.as_mut(),
+                            batch,
+                            chaos::time::now_us,
+                            |chunk| {
+                                if v2_reply_count < 6 && chunk.len() <= 8_448 {
+                                    v2_bufs[v2_reply_count][..chunk.len()].copy_from_slice(chunk);
+                                    pending_v2_replies[v2_reply_count] =
+                                        (src, MSG_AI_COMBAT_RESP, chunk.len());
                                     v2_reply_count += 1;
                                 }
                             },

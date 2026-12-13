@@ -17,6 +17,8 @@ pub const MSG_AI_FLOW_V2_REQ: u8 = 0x09;
 pub const MSG_AI_FLOW_V2_RESP: u8 = 0x0A;
 pub const MSG_VOXEL_LOS_REQ: u8 = 0x0B;
 pub const MSG_VOXEL_LOS_RESP: u8 = 0x0C;
+pub const MSG_AI_COMBAT_REQ: u8 = 0x0D;
+pub const MSG_AI_COMBAT_RESP: u8 = 0x0E;
 
 pub const REALM_ANY: u32 = 0;
 pub const REALM_DEV: u32 = 1;
@@ -42,6 +44,8 @@ pub const HW_FLAG_BATCH_V2_OK: u32 = 1 << 9;
 pub const HW_FLAG_VOXEL_LOS_OK: u32 = 1 << 10;
 /// Boot-verified v2 multi-workgroup GPU kernels (>64 tiles / >64 agents) active on Xe2 `CCS0`.
 pub const HW_FLAG_CCS_V2_GPU_OK: u32 = 1 << 11;
+/// Batched `QuantizedCombatNet` INT8 MLP (`24->32->24->8`) active (`MSG_AI_COMBAT_REQ` / `RESP`).
+pub const HW_FLAG_COMBAT_NET_OK: u32 = 1 << 12;
 
 /// Kernel ISA slots inside `CcsRuntime`.
 pub const SLOT_ECO_STEP: usize = 0;
@@ -51,6 +55,7 @@ pub const SLOT_RMSNORM_ROPE: usize = 3;
 pub const SLOT_W8A16_GEMV: usize = 4;
 pub const SLOT_FLASH_ATTN: usize = 5;
 pub const SLOT_VOXEL_LOS: usize = 6;
+pub const SLOT_COMBAT_NET: usize = 7;
 
 /// Sub-allocations inside `CcsRuntime`'s reusable 256 KiB BAR2 VRAM RPC arena (`0x00000..0x40000`).
 pub const ARENA_ECO_IN_OFF: u64 = 0x0000_0000;
@@ -61,12 +66,18 @@ pub const ARENA_AI_OUT_OFF: u64 = 0x0003_0000;
 pub const ARENA_LOS_RAYS_OFF: u64 = 0x0000_0000;
 pub const ARENA_LOS_OCC_OFF: u64 = 0x0001_0000;
 pub const ARENA_LOS_OUT_OFF: u64 = 0x0002_0000;
+/// CombatNet shares the sequential 256 KiB RPC arena (`weights: 4 KiB`, `in: 64 KiB`, `out: 32 KiB`).
+pub const ARENA_COMBAT_WEIGHTS_OFF: u64 = 0x0000_0000;
+pub const ARENA_COMBAT_IN_OFF: u64 = 0x0001_0000;
+pub const ARENA_COMBAT_OUT_OFF: u64 = 0x0002_0000;
 
 pub const MAX_ECO_TILES: usize = 64;
 pub const MAX_AI_AGENTS: usize = 64;
 pub const MAX_ECO_TILES_V2: usize = 1_024;
 pub const MAX_AI_AGENTS_V2: usize = 2_048;
 pub const MAX_VOXEL_LOS_RAYS: usize = 2_048;
+pub const MAX_COMBAT_AGENTS: usize = 2_048;
+pub const COMBAT_WEIGHT_WORDS: usize = 465;
 pub const V2_OUT_CHUNK_MAX: usize = 512;
 pub const VOXEL_LOS_OCC_WORDS: usize = 4_096;
 
@@ -76,11 +87,15 @@ pub const AI_AGENT_IN_BYTES: usize = 16;
 pub const AI_AGENT_OUT_BYTES: usize = 16;
 pub const VOXEL_LOS_RAY_IN_BYTES: usize = 16;
 pub const VOXEL_LOS_OUT_BYTES: usize = 8;
+pub const COMBAT_AGENT_IN_BYTES: usize = 32;
+pub const COMBAT_AGENT_OUT_BYTES: usize = 16;
 
 /// Chunk request flags (`flags` field at bytes `22..24` in v2 requests).
 pub const V2_FLAG_FINAL_CHUNK: u16 = 1 << 0;
 /// Voxel LOS sub-chunk kind (`flags` bit 1 = occupancy bitset chunk, else ray chunk).
 pub const V2_FLAG_LOS_OCC_CHUNK: u16 = 1 << 1;
+/// CombatNet weights upload chunk (`465 u32s = 1,860 B`, cached in BSS across ticks).
+pub const V2_FLAG_COMBAT_WEIGHTS_CHUNK: u16 = 1 << 2;
 
 /// BAR2 VRAM scratch offsets (above 2 MiB to stay clear of offset 0 and top-of-VRAM stolen regions).
 pub const VRAM_SELFTEST_OFF: u64 = 0x0020_0000;
@@ -785,6 +800,14 @@ pub struct B70BatchState {
     pub los_in_words: [u32; MAX_VOXEL_LOS_RAYS * 4],
     pub los_out_words: [u32; MAX_VOXEL_LOS_RAYS * 2],
 
+    pub combat_req_id: u64,
+    pub combat_total: usize,
+    pub combat_received: usize,
+    pub combat_weights_loaded: bool,
+    pub combat_weights: [u32; COMBAT_WEIGHT_WORDS],
+    pub combat_in_words: [u32; MAX_COMBAT_AGENTS * 8],
+    pub combat_out_words: [u32; MAX_COMBAT_AGENTS * 4],
+
     pub tx_buf: [u8; 8_448],
 }
 
@@ -843,6 +866,13 @@ impl B70BatchState {
             los_rays: [ZERO_RAY; MAX_VOXEL_LOS_RAYS],
             los_in_words: [0; MAX_VOXEL_LOS_RAYS * 4],
             los_out_words: [0; MAX_VOXEL_LOS_RAYS * 2],
+            combat_req_id: 0,
+            combat_total: 0,
+            combat_received: 0,
+            combat_weights_loaded: false,
+            combat_weights: [0; COMBAT_WEIGHT_WORDS],
+            combat_in_words: [0; MAX_COMBAT_AGENTS * 8],
+            combat_out_words: [0; MAX_COMBAT_AGENTS * 4],
             tx_buf: [0; 8_448],
         }
     }
@@ -1613,6 +1643,272 @@ pub fn handle_voxel_los(
             write_u32(out, off + 4, state.los_out_words[idx * 2 + 1]);
         }
         emit_frame(&out[..32 + take * VOXEL_LOS_OUT_BYTES]);
+        sent += take;
+    }
+}
+
+/// Bit-exact CPU reference for `QuantizedCombatNet` (`24 -> 32 -> 24 -> 8`) matching
+/// `kernels/combat_net.cl` and `nfa_sim_core::ai::combat_policy::QuantizedCombatNet` bit-for-bit.
+pub fn combat_net_cpu_ref(
+    weights: &[u32; COMBAT_WEIGHT_WORDS],
+    in_words: &[u32],
+    count: usize,
+    out_words: &mut [u32],
+) {
+    #[inline]
+    fn w_byte(w: &[u32; COMBAT_WEIGHT_WORDS], byte_off: usize) -> i32 {
+        (((w[byte_off >> 2] >> ((byte_off & 3) * 8)) & 0xFF) as u8 as i8) as i32
+    }
+    #[inline]
+    fn w_i16(w: &[u32; COMBAT_WEIGHT_WORDS], byte_off: usize) -> i32 {
+        (((w[byte_off >> 2] >> ((byte_off & 3) * 8)) & 0xFFFF) as u16 as i16) as i32
+    }
+
+    let shifts = weights[464];
+    let s1 = (shifts & 0xFF).min(20);
+    let s2 = ((shifts >> 8) & 0xFF).min(20);
+    let s3 = ((shifts >> 16) & 0xFF).min(20);
+    let n = count.min(MAX_COMBAT_AGENTS);
+
+    for idx in 0..n {
+        let ib = idx * 8;
+        let entity_id = in_words[ib];
+        let mut legal_mask = in_words[ib + 1] & 0xFF;
+        if legal_mask == 0 {
+            legal_mask = 1;
+        }
+        let mut obs = [0i32; 24];
+        for k in 0..6 {
+            let word = in_words[ib + 2 + k];
+            obs[k * 4] = (word & 0xFF) as u8 as i8 as i32;
+            obs[k * 4 + 1] = ((word >> 8) & 0xFF) as u8 as i8 as i32;
+            obs[k * 4 + 2] = ((word >> 16) & 0xFF) as u8 as i8 as i32;
+            obs[k * 4 + 3] = ((word >> 24) & 0xFF) as u8 as i8 as i32;
+        }
+
+        let mut h1 = [0i32; 32];
+        for o in 0..32 {
+            let mut acc = w_i16(weights, 768 + o * 2) << s1;
+            let row = o * 24;
+            for i in 0..24 {
+                acc += w_byte(weights, row + i) * obs[i];
+            }
+            h1[o] = (acc >> s1).clamp(0, 127);
+        }
+
+        let mut h2 = [0i32; 24];
+        for o2 in 0..24 {
+            let mut acc = w_i16(weights, 1600 + o2 * 2) << s2;
+            let row = 832 + o2 * 32;
+            for i in 0..32 {
+                acc += w_byte(weights, row + i) * h1[i];
+            }
+            h2[o2] = (acc >> s2).clamp(0, 127);
+        }
+
+        let mut best_a = 0u32;
+        let mut best_v = i32::MIN;
+        let mut second_a = 0u32;
+        let mut second_v = i32::MIN;
+        let mut lhash = 0x811c_9dc5u32;
+
+        for o3 in 0..8usize {
+            let mut acc = w_i16(weights, 1840 + o3 * 2) << s3;
+            let row = 1648 + o3 * 24;
+            for i in 0..24 {
+                acc += w_byte(weights, row + i) * h2[i];
+            }
+            let logit = acc >> s3;
+            lhash ^= logit as u32;
+            lhash = lhash.wrapping_mul(0x0100_0193);
+
+            if (legal_mask & (1u32 << o3)) != 0 {
+                if logit > best_v {
+                    second_v = best_v;
+                    second_a = best_a;
+                    best_v = logit;
+                    best_a = o3 as u32;
+                } else if logit > second_v {
+                    second_v = logit;
+                    second_a = o3 as u32;
+                }
+            }
+        }
+
+        let ob = idx * 4;
+        out_words[ob] = entity_id;
+        out_words[ob + 1] = (best_a & 0xFF) | ((legal_mask & 0xFF) << 8) | ((second_a & 0xFF) << 16);
+        out_words[ob + 2] = best_v as u32;
+        out_words[ob + 3] = lhash;
+    }
+}
+
+/// Dispatch `kernels/combat_net.cl` on Xe2 `CCS0` (up to `MAX_COMBAT_AGENTS = 2,048` NPCs).
+pub fn combat_net_gpu(
+    ccs: &mut CcsRuntime,
+    weights: &[u32; COMBAT_WEIGHT_WORDS],
+    in_words: &[u32],
+    count: usize,
+    out_words: &mut [u32],
+    now_us: impl Fn() -> u64,
+) -> Result<DispatchMetrics, CcsError> {
+    let n = count.min(MAX_COMBAT_AGENTS);
+    let w_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_COMBAT_WEIGHTS_OFF;
+    let in_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_COMBAT_IN_OFF;
+    let out_va = GPU_VA_CCS_RT_ARENA_BASE + ARENA_COMBAT_OUT_OFF;
+    ccs.write_arena_u32(ARENA_COMBAT_WEIGHTS_OFF, weights)?;
+    ccs.write_arena_u32(ARENA_COMBAT_IN_OFF, &in_words[..n * 8])?;
+    let inline_data: [u32; 8] = [
+        w_va as u32,
+        (w_va >> 32) as u32,
+        in_va as u32,
+        (in_va >> 32) as u32,
+        out_va as u32,
+        (out_va >> 32) as u32,
+        n as u32,
+        0,
+    ];
+    let groups = n.div_ceil(32).max(1) as u32;
+    let metrics = ccs.dispatch(
+        SLOT_COMBAT_NET,
+        &DispatchParams {
+            num_groups: [groups, 1, 1],
+            inline_data,
+            indirect_data: &[],
+            max_polls: 4_000_000,
+        },
+        now_us,
+    )?;
+    ccs.read_arena_u32(ARENA_COMBAT_OUT_OFF, &mut out_words[..n * 4])?;
+    Ok(metrics)
+}
+
+/// Handle one chunk of `MSG_AI_COMBAT_REQ` (`0x0D`): either a `465`-word weights upload
+/// (`V2_FLAG_COMBAT_WEIGHTS_CHUNK`) or a `<= 256`-agent observation chunk.
+pub fn handle_ai_combat(
+    payload: &[u8],
+    tel: &mut B70Telemetry,
+    mut ccs: Option<&mut CcsRuntime>,
+    state: &mut B70BatchState,
+    now_us: impl Fn() -> u64,
+    mut emit_frame: impl FnMut(&[u8]),
+) {
+    if payload.len() < 24 {
+        return;
+    }
+    let req_id = read_u64(payload, 0);
+    let req_realm = read_u32(payload, 8);
+    if !realm_matches(tel.realm_tag, req_realm) {
+        return;
+    }
+    let tick = read_u32(payload, 12);
+    let total_agents = (read_u16(payload, 16) as usize).min(MAX_COMBAT_AGENTS);
+    let chunk_offset = read_u16(payload, 18) as usize;
+    let chunk_count = read_u16(payload, 20) as usize;
+    let flags = read_u16(payload, 22);
+
+    if (flags & V2_FLAG_COMBAT_WEIGHTS_CHUNK) != 0 {
+        if chunk_offset.saturating_add(chunk_count) > COMBAT_WEIGHT_WORDS
+            || payload.len() < 24 + chunk_count * 4
+        {
+            return;
+        }
+        for i in 0..chunk_count {
+            state.combat_weights[chunk_offset + i] = read_u32(payload, 24 + i * 4);
+        }
+        if chunk_offset + chunk_count >= COMBAT_WEIGHT_WORDS {
+            state.combat_weights_loaded = true;
+        }
+        return;
+    }
+
+    if !state.combat_weights_loaded
+        || total_agents == 0
+        || chunk_offset.saturating_add(chunk_count) > total_agents
+        || payload.len() < 24 + chunk_count * COMBAT_AGENT_IN_BYTES
+    {
+        return;
+    }
+    if state.combat_req_id != req_id {
+        state.combat_req_id = req_id;
+        state.combat_total = total_agents;
+        state.combat_received = 0;
+    }
+    for i in 0..chunk_count {
+        let off = 24 + i * COMBAT_AGENT_IN_BYTES;
+        let base = (chunk_offset + i) * 8;
+        for w in 0..8 {
+            state.combat_in_words[base + w] = read_u32(payload, off + w * 4);
+        }
+    }
+    state.combat_received = state.combat_received.saturating_add(chunk_count);
+    if (flags & V2_FLAG_FINAL_CHUNK) == 0 || state.combat_received < total_agents {
+        return;
+    }
+
+    let t0 = now_us();
+    let mut used_gpu = false;
+    let mut gpu_us = 0u32;
+    if let Some(rt) = ccs.as_deref_mut() {
+        if rt.has_kernel(SLOT_COMBAT_NET) {
+            if let Ok(m) = combat_net_gpu(
+                rt,
+                &state.combat_weights,
+                &state.combat_in_words,
+                total_agents,
+                &mut state.combat_out_words,
+                &now_us,
+            ) {
+                used_gpu = true;
+                gpu_us = m.gpu_us;
+            }
+        }
+    }
+    if !used_gpu {
+        combat_net_cpu_ref(
+            &state.combat_weights,
+            &state.combat_in_words,
+            total_agents,
+            &mut state.combat_out_words,
+        );
+    }
+    let vram_hash = fnv1a_u32(&state.combat_out_words[..total_agents * 4]);
+    let compute_us = if used_gpu {
+        tel.last_gpu_us = gpu_us;
+        gpu_us
+    } else {
+        now_us().saturating_sub(t0) as u32
+    };
+    tel.jobs_served = tel.jobs_served.saturating_add(1);
+    tel.last_job_us = compute_us;
+    if vram_hash != 0 {
+        tel.vram_checksum = vram_hash;
+    }
+
+    let mut sent = 0usize;
+    while sent < total_agents {
+        let take = (total_agents - sent).min(V2_OUT_CHUNK_MAX);
+        let is_final = sent + take >= total_agents;
+        let resp_flags =
+            u16::from(tel.vram_ok) | (u16::from(used_gpu) << 1) | (u16::from(is_final) << 2);
+        let out = &mut state.tx_buf;
+        write_u64(out, 0, req_id);
+        write_u32(out, 8, tick);
+        write_u16(out, 12, total_agents as u16);
+        write_u16(out, 14, sent as u16);
+        write_u16(out, 16, take as u16);
+        write_u16(out, 18, resp_flags);
+        write_u32(out, 20, compute_us);
+        write_u64(out, 24, vram_hash);
+        for i in 0..take {
+            let idx = sent + i;
+            let off = 32 + i * COMBAT_AGENT_OUT_BYTES;
+            write_u32(out, off, state.combat_out_words[idx * 4]);
+            write_u32(out, off + 4, state.combat_out_words[idx * 4 + 1]);
+            write_u32(out, off + 8, state.combat_out_words[idx * 4 + 2]);
+            write_u32(out, off + 12, state.combat_out_words[idx * 4 + 3]);
+        }
+        emit_frame(&out[..32 + take * COMBAT_AGENT_OUT_BYTES]);
         sent += take;
     }
 }

@@ -38,6 +38,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("w8a16_gemv", BASE_OPTS, 128, True),
     ("flash_attn_decode", BASE_OPTS, 128, False),
     ("voxel_los", BASE_OPTS, 128, False),
+    ("combat_net", BASE_OPTS, 128, False),
 ]
 
 
