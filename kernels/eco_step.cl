@@ -1,7 +1,7 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Spatial Ecology Step compute kernel.
+/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Spatial Ecology Step compute kernel (v2: up to 1,024 tiles).
  *
  * Exact Q16.16 Filippov-refuge Lotka-Volterra + 4-neighbor spatial dispersal kernel
- * matching `handle_eco_step` in `crates/unikernel/src/b70_proto.rs` bit-for-bit.
+ * matching `eco_step_cpu_ref` in `crates/unikernel/src/b70_proto.rs` bit-for-bit.
  *
  * Input layout (`in_tiles`, 7 u32s = 28 bytes per tile, matches `EcoTileWork`):
  *   [0] = (tx: i16) | ((tz: i16) << 16)
@@ -25,6 +25,7 @@
  * Stage onto UEFI ESP at `\EFI\INTEL\eco_step.bin`.
  */
 
+#define MAX_TILES     1024u
 #define Q16_ONE       65536L
 #define REFUGE_Q16    16384L
 #define ETA_Q16_U32   58982u
@@ -63,17 +64,17 @@ __kernel void eco_step(
     __global uint *out_tiles,
     uint count
 ) {
-    // Clamped biomass fits in [4096, 65536] -> 32-bit int halves SLM (1,536 B vs 2,304 B)
-    // and eliminates all emulated 64-bit integer divisions in Pass 2.
-    __local int  next_f[64];
-    __local int  next_p[64];
-    __local int  next_r[64];
-    __local int  tile_tx[64];
-    __local int  tile_tz[64];
-    __local uint tile_xy[64];
+    // Clamped biomass fits in [4096, 65536] -> 32-bit int keeps 1,024 tiles in 24 KiB SLM
+    // (18.75% of Xe2's 128 KiB per-Xe-core SLM) with zero global barriers.
+    __local int  next_f[MAX_TILES];
+    __local int  next_p[MAX_TILES];
+    __local int  next_r[MAX_TILES];
+    __local int  tile_tx[MAX_TILES];
+    __local int  tile_tz[MAX_TILES];
+    __local uint tile_xy[MAX_TILES];
 
     uint lid = get_sub_group_local_id();
-    uint n = count > 64u ? 64u : count;
+    uint n = count > MAX_TILES ? MAX_TILES : count;
 
     // Pass 1: Local Q16.16 logistic regrowth + Lotka-Volterra predation + Filippov refuge harvest.
     for (uint i = lid; i < n; i += 32u) {

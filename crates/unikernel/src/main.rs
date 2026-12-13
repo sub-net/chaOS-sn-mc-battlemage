@@ -13,11 +13,14 @@ mod llm_bench;
 
 use b70_proto::{
     ARENA_AI_IN_OFF, ARENA_AI_OUT_OFF, ARENA_ECO_IN_OFF, ARENA_ECO_OUT_OFF, AiAgentWork,
-    B70_CLUSTER_ID, B70Telemetry, EcoTileWork, HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK,
-    HW_FLAG_CCS_ECO_OK, HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_CTB_OK,
-    HW_FLAG_GPU_STORE_OK, HW_FLAG_LLM_DECODE_OK, HW_FLAG_RING_WRAP_OK, MSG_AI_FLOW_REQ,
-    MSG_AI_FLOW_RESP, MSG_B70_PING_REQ, MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP,
-    SLOT_AI_FLOW, SLOT_ECO_STEP, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF,
+    B70_CLUSTER_ID, B70BatchState, B70Telemetry, EcoTileWork, HW_FLAG_BATCH_V2_OK,
+    HW_FLAG_BLT_COPY_OK, HW_FLAG_CCS_AI_OK, HW_FLAG_CCS_ECO_OK, HW_FLAG_CCS_V2_GPU_OK,
+    HW_FLAG_CCS_VECADD_OK, HW_FLAG_CCS_XMX_OK, HW_FLAG_CTB_OK, HW_FLAG_GPU_STORE_OK,
+    HW_FLAG_LLM_DECODE_OK, HW_FLAG_RING_WRAP_OK, HW_FLAG_VOXEL_LOS_OK, MSG_AI_FLOW_REQ,
+    MSG_AI_FLOW_RESP, MSG_AI_FLOW_V2_REQ, MSG_AI_FLOW_V2_RESP, MSG_B70_PING_REQ,
+    MSG_B70_PING_RESP, MSG_ECO_STEP_REQ, MSG_ECO_STEP_RESP, MSG_ECO_STEP_V2_REQ,
+    MSG_ECO_STEP_V2_RESP, MSG_VOXEL_LOS_REQ, MSG_VOXEL_LOS_RESP, SLOT_AI_FLOW, SLOT_ECO_STEP,
+    SLOT_VOXEL_LOS, SLOT_XMX_GEMM, VRAM_SELFTEST_OFF, VoxelLosRay,
 };
 use chaos::bmg::ccs::{
     self, CcsRuntime, ChainStep, DispatchParams, GPU_VA_CCS_RT_ARENA_BASE, KernelConfig, SimdWidth,
@@ -45,6 +48,12 @@ const KERNEL_XMX_GEMM_ESP: &str = "\\EFI\\INTEL\\xmx_gemm.bin";
 const KERNEL_RMSNORM_ROPE_ESP: &str = "\\EFI\\INTEL\\rmsnorm_rope.bin";
 const KERNEL_W8A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w8a16_gemv.bin";
 const KERNEL_FLASH_ATTN_ESP: &str = "\\EFI\\INTEL\\flash_attn_decode.bin";
+const KERNEL_VOXEL_LOS_ESP: &str = "\\EFI\\INTEL\\voxel_los.bin";
+
+/// Static BSS staging state for v2 multi-frame jumbo batches (single-threaded Ring-0 loop).
+static mut BATCH_STATE: B70BatchState = B70BatchState::new();
+/// Static BSS reply staging slots for up to 6 jumbo `0x88B5` replies per poll cycle.
+static mut V2_REPLY_BUFS: [[u8; 8_448]; 6] = [[0u8; 8_448]; 6];
 
 /// BAR2 VRAM base and PPGTT GPU VA for the boot XMX DPAS FP16 GEMM benchmark (2 MiB aligned; 32 MiB for 2048^3).
 const VRAM_XMX_GEMM_BASE: u64 = 0x0200_0000;
@@ -160,7 +169,7 @@ impl Module for BattlemageModule {
         let mut gpu_vram_bytes = 0u64;
         let mut guc_status = 0u32;
         let mut hwconfig_bytes = 0u32;
-        let mut hw_exec_flags = 0u32;
+        let mut hw_exec_flags = HW_FLAG_BATCH_V2_OK | HW_FLAG_VOXEL_LOS_OK;
         let mut vram_ok = false;
         let mut vram_checksum = 0u64;
         let mut ccs_runtime: Option<CcsRuntime> = None;
@@ -246,7 +255,7 @@ impl Module for BattlemageModule {
                         uc_state = st;
                         guc_status = raw_st;
                         hwconfig_bytes = hwcfg;
-                        hw_exec_flags = exec_flags;
+                        hw_exec_flags |= exec_flags;
                         ccs_runtime = rt;
                     }
 
@@ -598,20 +607,33 @@ fn try_boot_and_prove_gpu(
     };
 
     if let Some(rt) = runtime.as_mut() {
+        let mut eco_v2_gpu_ok = false;
+        let mut ai_v2_gpu_ok = false;
         if let Some(eco_bin) = load_staged_kernel(ctx, KERNEL_ECO_STEP_ESP, "eco_step.bin") {
-            if run_boot_eco_step_parity(rt, eco_bin) {
+            let (v1_ok, v2_ok) = run_boot_eco_step_parity(rt, eco_bin);
+            if v1_ok {
                 flags |= HW_FLAG_CCS_ECO_OK;
             }
+            eco_v2_gpu_ok = v2_ok;
         } else {
             kprintln!("[bmg]  ccs_eco_step=SKIP (eco_step.bin not staged)");
         }
 
         if let Some(ai_bin) = load_staged_kernel(ctx, KERNEL_AI_FLOW_ESP, "ai_flow.bin") {
-            if run_boot_ai_flow_parity(rt, ai_bin) {
+            let (v1_ok, v2_ok) = run_boot_ai_flow_parity(rt, ai_bin);
+            if v1_ok {
                 flags |= HW_FLAG_CCS_AI_OK;
             }
+            ai_v2_gpu_ok = v2_ok;
         } else {
             kprintln!("[bmg]  ccs_ai_flow=SKIP (ai_flow.bin not staged)");
+        }
+        if eco_v2_gpu_ok && ai_v2_gpu_ok {
+            flags |= HW_FLAG_CCS_V2_GPU_OK;
+        }
+
+        if let Some(los_bin) = load_staged_kernel(ctx, KERNEL_VOXEL_LOS_ESP, "voxel_los.bin") {
+            let _ = run_boot_voxel_los_parity(rt, los_bin);
         }
 
         if rt.has_kernel(SLOT_ECO_STEP) && rt.has_kernel(SLOT_AI_FLOW) {
@@ -698,13 +720,13 @@ fn make_test_eco_tiles() -> [EcoTileWork; 48] {
     tiles
 }
 
-fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> bool {
-    // `eco_step.cl` uses 1536 B SLM (`int next_f/p/r` + `tile_tx/tz/xy`), 1 SIMD32 thread, L1 UC.
-    let isa_bytes = match rt.load_kernel(SLOT_ECO_STEP, eco_bin, KernelConfig::simd32_rpc(1536)) {
+fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> (bool, bool) {
+    // Allocate 24 KiB SLM (`6 * 1024 * 4 B`) so both v1 (64 tiles) and v2 (1,024 tiles) kernels fit.
+    let isa_bytes = match rt.load_kernel(SLOT_ECO_STEP, eco_bin, KernelConfig::simd32_rpc(24_576)) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_eco_step=FAIL load {:?}", err);
-            return false;
+            return (false, false);
         }
     };
     let ze = rt.kernel_ze_info(SLOT_ECO_STEP).unwrap_or_default();
@@ -718,7 +740,7 @@ fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> bool {
         Ok(m) => m,
         Err(err) => {
             kprintln!("[bmg]  ccs_eco_step=FAIL dispatch {:?}", err);
-            return false;
+            return (false, false);
         }
     };
 
@@ -730,19 +752,59 @@ fn run_boot_eco_step_parity(rt: &mut CcsRuntime, eco_bin: &[u8]) -> bool {
                 cpu_out[i],
                 gpu_out[i]
             );
-            return false;
+            return (false, false);
+        }
+    }
+
+    // Verify whether staged `eco_step.bin` supports v2 batches (> 64 tiles).
+    let mut v2_ok = false;
+    // SAFETY: single-threaded boot path prior to `service_loop`.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(BATCH_STATE) };
+    for i in 0..128usize {
+        let tx = (i % 16) as i16 - 8;
+        let tz = (i / 16) as i16 - 4;
+        batch.eco_tiles[i] = EcoTileWork {
+            tx,
+            tz,
+            forage: 24_000 + ((i as u32 * 271) % 36_000),
+            prey: 18_000 + ((i as u32 * 419) % 32_000),
+            pred: 12_000 + ((i as u32 * 193) % 24_000),
+            h_forage: (i as u32 % 5) * 1_100,
+            h_prey: (i as u32 % 7) * 900,
+            h_pred: (i as u32 % 3) * 600,
+        };
+    }
+    let mut v2_cpu = [0u32; 128 * 4];
+    b70_proto::eco_step_cpu_ref_v2(
+        &batch.eco_tiles[..128],
+        &mut batch.eco_next_f,
+        &mut batch.eco_next_p,
+        &mut batch.eco_next_r,
+        &mut v2_cpu,
+    );
+    if let Ok(m2) = b70_proto::eco_step_gpu_v2(
+        rt,
+        &batch.eco_tiles[..128],
+        &mut batch.eco_in_words,
+        &mut batch.eco_out_words,
+        chaos::time::now_us,
+    ) {
+        if batch.eco_out_words[..128 * 4] == v2_cpu[..] {
+            v2_ok = true;
+            kprintln!("[bmg]  ccs_eco_step_v2=OK tiles=128 parity=EXACT dt={}us", m2.gpu_us);
         }
     }
 
     kprintln!(
-        "[bmg]  ccs_eco_step=OK tiles=48 parity=EXACT isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
+        "[bmg]  ccs_eco_step=OK tiles=48 parity=EXACT v2_gpu={} isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
+        v2_ok,
         isa_bytes,
         ze.slm_size,
         ze.spill_mem_size,
         metrics.gpu_us,
         metrics.ring_tail
     );
-    true
+    (true, v2_ok)
 }
 
 fn make_test_ai_agents() -> [AiAgentWork; 48] {
@@ -762,12 +824,13 @@ fn make_test_ai_agents() -> [AiAgentWork; 48] {
     agents
 }
 
-fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> bool {
-    let isa_bytes = match rt.load_kernel(SLOT_AI_FLOW, ai_bin, KernelConfig::simd32_rpc(1024)) {
+fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> (bool, bool) {
+    // Allocate 3,072 B SLM (`256 * 3 * 4 B`) so both v1 (64 agents) and v2 tiled (2,048 agents) fit.
+    let isa_bytes = match rt.load_kernel(SLOT_AI_FLOW, ai_bin, KernelConfig::simd32_rpc(3_072)) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_ai_flow=FAIL load {:?}", err);
-            return false;
+            return (false, false);
         }
     };
     let ze = rt.kernel_ze_info(SLOT_AI_FLOW).unwrap_or_default();
@@ -781,7 +844,7 @@ fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> bool {
         Ok(m) => m,
         Err(err) => {
             kprintln!("[bmg]  ccs_ai_flow=FAIL dispatch {:?}", err);
-            return false;
+            return (false, false);
         }
     };
 
@@ -793,19 +856,112 @@ fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> bool {
                 cpu_out[i],
                 gpu_out[i]
             );
-            return false;
+            return (false, false);
+        }
+    }
+
+    // Verify whether staged `ai_flow.bin` supports multi-workgroup v2 batches (> 64 agents).
+    let mut v2_ok = false;
+    // SAFETY: single-threaded boot path prior to `service_loop`.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(BATCH_STATE) };
+    for i in 0..128usize {
+        let cluster = (i / 8) as i32;
+        let sub = (i % 8) as i32;
+        batch.ai_agents[i] = AiAgentWork {
+            entity_id: 20_000 + i as u32,
+            faction: (i % 4) as u8,
+            role: (i % 4) as u8,
+            flags: (i & 7) as u16,
+            x_mm: (cluster - 8) * 4_500 + (sub - 3) * 650,
+            z_mm: ((cluster % 4) - 2) * 3_800 + ((sub * 3) % 7 - 3) * 600,
+        };
+    }
+    let mut v2_cpu = [0u32; 128 * 4];
+    b70_proto::ai_flow_cpu_ref_v2(&batch.ai_agents[..128], &mut v2_cpu);
+    if let Ok(m2) = b70_proto::ai_flow_gpu_v2(
+        rt,
+        &batch.ai_agents[..128],
+        &mut batch.ai_in_words,
+        &mut batch.ai_out_words,
+        chaos::time::now_us,
+    ) {
+        if batch.ai_out_words[..128 * 4] == v2_cpu[..] {
+            v2_ok = true;
+            kprintln!("[bmg]  ccs_ai_flow_v2=OK agents=128 parity=EXACT dt={}us", m2.gpu_us);
         }
     }
 
     kprintln!(
-        "[bmg]  ccs_ai_flow=OK agents=48 parity=EXACT isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
+        "[bmg]  ccs_ai_flow=OK agents=48 parity=EXACT v2_gpu={} isa={}B slm={}B spill={} dt={}us ring_tail={:#x}",
+        v2_ok,
         isa_bytes,
         ze.slm_size,
         ze.spill_mem_size,
         metrics.gpu_us,
         metrics.ring_tail
     );
-    true
+    (true, v2_ok)
+}
+
+fn run_boot_voxel_los_parity(rt: &mut CcsRuntime, los_bin: &[u8]) -> bool {
+    let isa_bytes = match rt.load_kernel(SLOT_VOXEL_LOS, los_bin, KernelConfig::simd32_rpc(0)) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_voxel_los=FAIL load {:?}", err);
+            return false;
+        }
+    };
+    // SAFETY: single-threaded boot path prior to `service_loop`.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(BATCH_STATE) };
+    batch.los_occ_words.fill(0);
+    // Solid stone wall at x = 32, y = 0..16, z = 16..48.
+    for y in 0..16usize {
+        for z in 16..48usize {
+            let idx = (y * 64 + z) * 64 + 32;
+            batch.los_occ_words[idx >> 5] |= 1u32 << (idx & 31);
+        }
+    }
+    for i in 0..64usize {
+        batch.los_rays[i] = VoxelLosRay {
+            ray_id: i as u32,
+            sx: 10,
+            sy: (i % 24) as u8,
+            sz: (8 + (i % 48)) as u8,
+            max_steps: 96,
+            ex: 54,
+            ey: ((i * 3) % 24) as u8,
+            ez: (8 + ((i * 5) % 48)) as u8,
+            flags: 0,
+            reserved: 0,
+        };
+    }
+    let mut cpu_out = [0u32; 64 * 2];
+    b70_proto::voxel_los_cpu_ref(&batch.los_rays[..64], &batch.los_occ_words, &mut cpu_out);
+    match b70_proto::voxel_los_gpu(
+        rt,
+        &batch.los_rays[..64],
+        &batch.los_occ_words,
+        &mut batch.los_in_words,
+        &mut batch.los_out_words,
+        chaos::time::now_us,
+    ) {
+        Ok(m) if batch.los_out_words[..64 * 2] == cpu_out[..] => {
+            kprintln!(
+                "[bmg]  ccs_voxel_los=OK rays=64 parity=EXACT isa={}B dt={}us",
+                isa_bytes,
+                m.gpu_us
+            );
+            true
+        }
+        Ok(_) => {
+            kprintln!("[bmg]  ccs_voxel_los=FAIL parity");
+            false
+        }
+        Err(err) => {
+            kprintln!("[bmg]  ccs_voxel_los=FAIL dispatch {:?}", err);
+            false
+        }
+    }
 }
 
 /// Prove multi-walker CCS0 batching (`eco_step` + `ai_flow` chained in 1 GuC submit + 1 fence).
@@ -1279,20 +1435,24 @@ fn b70_service_loop(
                 rx_irq_armed = false;
             }
             let mut reply_count = 0usize;
+            let mut v2_reply_count = 0usize;
+            let mut pending_v2_replies: [([u8; 6], u8, usize); 6] = [([0u8; 6], 0, 0); 6];
             let mut handled_any = false;
             let my_mac = fabric.mac();
+            // SAFETY: single-threaded Ring-0 service loop; exclusive mutable access to static BSS staging.
+            let batch = unsafe { &mut *core::ptr::addr_of_mut!(BATCH_STATE) };
+            let v2_bufs = unsafe { &mut *core::ptr::addr_of_mut!(V2_REPLY_BUFS) };
             let _ = fabric.poll_recv(|frame| {
-                if frame.cluster_id != B70_CLUSTER_ID || reply_count >= 4 {
+                if frame.cluster_id != B70_CLUSTER_ID {
                     return;
                 }
                 if frame.dst_mac != my_mac && frame.dst_mac != chaos::l2::BROADCAST_MAC {
                     return;
                 }
                 handled_any = true;
-                let dst_buf = &mut reply_bufs[reply_count];
                 match frame.msg_type {
                     MSG_B70_PING_REQ => {
-                        if frame.payload.len() >= 12 {
+                        if reply_count < 4 && frame.payload.len() >= 12 {
                             let req_id =
                                 u64::from_le_bytes(frame.payload[0..8].try_into().unwrap());
                             let req_realm =
@@ -1300,7 +1460,7 @@ fn b70_service_loop(
                             if b70_proto::realm_matches(tel.realm_tag, req_realm) {
                                 let uptime_ms = chaos::time::now_us() / 1_000;
                                 if let Some(n) = b70_proto::encode_ping_resp(
-                                    dst_buf,
+                                    &mut reply_bufs[reply_count],
                                     req_id,
                                     tel,
                                     uptime_ms,
@@ -1313,28 +1473,87 @@ fn b70_service_loop(
                         }
                     }
                     MSG_ECO_STEP_REQ => {
-                        if let Some(n) = b70_proto::handle_eco_step(
-                            frame.payload,
-                            tel,
-                            ccs.as_mut(),
-                            dst_buf,
-                            chaos::time::now_us,
-                        ) {
-                            pending_replies[reply_count] = (frame.src_mac, MSG_ECO_STEP_RESP, n);
-                            reply_count += 1;
+                        if reply_count < 4 {
+                            if let Some(n) = b70_proto::handle_eco_step(
+                                frame.payload,
+                                tel,
+                                ccs.as_mut(),
+                                &mut reply_bufs[reply_count],
+                                chaos::time::now_us,
+                            ) {
+                                pending_replies[reply_count] =
+                                    (frame.src_mac, MSG_ECO_STEP_RESP, n);
+                                reply_count += 1;
+                            }
                         }
                     }
                     MSG_AI_FLOW_REQ => {
-                        if let Some(n) = b70_proto::handle_ai_flow(
+                        if reply_count < 4 {
+                            if let Some(n) = b70_proto::handle_ai_flow(
+                                frame.payload,
+                                tel,
+                                ccs.as_mut(),
+                                &mut reply_bufs[reply_count],
+                                chaos::time::now_us,
+                            ) {
+                                pending_replies[reply_count] = (frame.src_mac, MSG_AI_FLOW_RESP, n);
+                                reply_count += 1;
+                            }
+                        }
+                    }
+                    MSG_ECO_STEP_V2_REQ => {
+                        let src = frame.src_mac;
+                        b70_proto::handle_eco_step_v2(
                             frame.payload,
                             tel,
                             ccs.as_mut(),
-                            dst_buf,
+                            batch,
                             chaos::time::now_us,
-                        ) {
-                            pending_replies[reply_count] = (frame.src_mac, MSG_AI_FLOW_RESP, n);
-                            reply_count += 1;
-                        }
+                            |chunk| {
+                                if v2_reply_count < 6 && chunk.len() <= 8_448 {
+                                    v2_bufs[v2_reply_count][..chunk.len()].copy_from_slice(chunk);
+                                    pending_v2_replies[v2_reply_count] =
+                                        (src, MSG_ECO_STEP_V2_RESP, chunk.len());
+                                    v2_reply_count += 1;
+                                }
+                            },
+                        );
+                    }
+                    MSG_AI_FLOW_V2_REQ => {
+                        let src = frame.src_mac;
+                        b70_proto::handle_ai_flow_v2(
+                            frame.payload,
+                            tel,
+                            ccs.as_mut(),
+                            batch,
+                            chaos::time::now_us,
+                            |chunk| {
+                                if v2_reply_count < 6 && chunk.len() <= 8_448 {
+                                    v2_bufs[v2_reply_count][..chunk.len()].copy_from_slice(chunk);
+                                    pending_v2_replies[v2_reply_count] =
+                                        (src, MSG_AI_FLOW_V2_RESP, chunk.len());
+                                    v2_reply_count += 1;
+                                }
+                            },
+                        );
+                    }
+                    MSG_VOXEL_LOS_REQ => {
+                        let src = frame.src_mac;
+                        b70_proto::handle_voxel_los(
+                            frame.payload,
+                            tel,
+                            ccs.as_mut(),
+                            batch,
+                            chaos::time::now_us,
+                            |chunk| {
+                                if v2_reply_count < 6 && chunk.len() <= 8_448 {
+                                    v2_bufs[v2_reply_count][..chunk.len()].copy_from_slice(chunk);
+                                    pending_v2_replies[v2_reply_count] =
+                                        (src, MSG_VOXEL_LOS_RESP, chunk.len());
+                                    v2_reply_count += 1;
+                                }
+                            },
+                        );
                     }
                     _ => {}
                 }
@@ -1346,6 +1565,11 @@ fn b70_service_loop(
                 pending_replies.iter().take(reply_count).enumerate()
             {
                 let _ = fabric.send(dst_mac, B70_CLUSTER_ID, msg_type, &reply_bufs[slot][..len]);
+            }
+            for (slot, &(dst_mac, msg_type, len)) in
+                pending_v2_replies.iter().take(v2_reply_count).enumerate()
+            {
+                let _ = fabric.send(dst_mac, B70_CLUSTER_ID, msg_type, &v2_bufs[slot][..len]);
             }
         }
 
