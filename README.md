@@ -79,3 +79,5 @@ cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for B
 - Clean-room MIT source code only.
 - Do not commit Intel firmware (`bmg_guc_*.bin`), compiled binary shaders, or model weights.
 - Keep private Proxmox inventories, PCIe bus addresses, hostnames, and state files in a private repository.
+
+> **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.
