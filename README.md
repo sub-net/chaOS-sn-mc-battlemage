@@ -1,6 +1,6 @@
 # chaOS-sn-mc-battlemage
 
-Bare-metal Ring-0 inference and compute module built on [chaOS](https://github.com/sub-net/chaOS) for Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPUs — specifically **Intel Arc Pro B70 32 GB** (`8086:e223`, 32 Xe2-cores / 256 XMX engines, `183.5 TFLOPS` FP16 XMX peak, `608 GB/s` GDDR6) — on Proxmox VE.
+Bare-metal Ring-0 inference and compute module built on [chaOS](https://git.exil.es/chaos/chaOS) for Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPUs — specifically **Intel Arc Pro B70 32 GB** (`8086:e223`, 32 Xe2-cores / 256 XMX engines, `183.5 TFLOPS` FP16 XMX peak, `608 GB/s` GDDR6) — on Proxmox VE.
 
 ## Live Measured Silicon Benchmarks (`v0.6.0`, `1x Intel Arc Pro B70 32 GB`)
 
