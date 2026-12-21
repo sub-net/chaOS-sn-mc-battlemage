@@ -479,6 +479,25 @@ impl Module for B70IconModule {
             }
         };
 
+        let hwcfg_info = match guc::fetch_hwconfig(&bar0, &mut ctx.dma, &mut ggtt, 200_000) {
+            Ok(hc) => {
+                kprintln!(
+                    "[guc]  H2G GET_HWCONFIG OK: dss={} eu/dss={} tpe={} ccs={} bcs={}",
+                    hc.max_subslices,
+                    hc.max_eu_per_dss,
+                    hc.threads_per_eu,
+                    hc.max_ccs,
+                    hc.max_bcs
+                );
+                Some(hc)
+            }
+            Err(e) => {
+                kprintln!("[guc]  H2G GET_HWCONFIG skipped: {:?}", e);
+                None
+            }
+        };
+        let hw_max_threads = guc::compute_max_hw_threads(hwcfg_info.as_ref(), probed.gmd);
+
         let ctb = match GucCtb::init(&bar0, &mut ctx.dma, &mut ggtt, 500_000) {
             Ok(c) => c,
             Err(e) => {
@@ -559,6 +578,26 @@ impl Module for B70IconModule {
                 }
             }
         };
+
+        rt.set_hw_max_threads(hw_max_threads);
+        match rt.selftest_bcs_high_vram_dma(VRAM_ACT_BASE) {
+            Ok(hash) => {
+                kprintln!(
+                    "[bmg]  bcs_high_vram_dma=OK off={:#x} ({} MiB) fnv64={:#018x} max_threads={} rebar={}",
+                    VRAM_ACT_BASE,
+                    VRAM_ACT_BASE / (1024 * 1024),
+                    hash,
+                    rt.hw_max_threads(),
+                    rt.has_rebar()
+                );
+            }
+            Err(e) => {
+                kprintln!("[bmg]  FATAL bcs_high_vram_dma at {:#x}: {:?}", VRAM_ACT_BASE, e);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
 
         if let Err(msg) = load_flux2_kernels(&mut rt, initrd) {
             kprintln!("[ccs]  FATAL loading kernels: {}", msg);

@@ -62,7 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 dependencies = [
  "chaos-crc32",
  "chaos-dma",
@@ -75,17 +75,17 @@ dependencies = [
 [[package]]
 name = "chaos-crc32"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 
 [[package]]
 name = "chaos-drv-bmg"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 dependencies = [
  "chaos-dma",
  "chaos-pci",
@@ -94,12 +94,12 @@ dependencies = [
 [[package]]
 name = "chaos-ipc"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://git.exil.es/chaos/chaOS#ec24fc4cf387d0d144e68098aae1030975ee016f"
+source = "git+https://git.exil.es/chaos/chaOS#f3718e9eef9fcca94e0d50e123a1239966ef896e"
 
 [[package]]
 name = "chaos-sn-mc-battlemage"

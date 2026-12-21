@@ -761,9 +761,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 parse_arg(&args, "--tokenizer")
                     .unwrap_or_else(|| "/srv/ai-models/flux2-klein-base-4b/tokenizer/tokenizer.json".to_string()),
             );
-            let gpu_label = parse_arg(&args, "--gpu-label")
-                .or_else(|| std::env::var("B70_ICON_GPU_LABEL").ok())
-                .unwrap_or_else(|| DEFAULT_GPU_LABEL.to_string());
+            let explicit_gpu_label = parse_arg(&args, "--gpu-label")
+                .or_else(|| std::env::var("B70_ICON_GPU_LABEL").ok());
 
             eprintln!("[proxy] loading tokenizer {}", tok_json.display());
             let tok = Qwen3Tokenizer::load(&tok_json, &embed_bin)?;
@@ -778,7 +777,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(Duration::from_millis(200));
             }
             let rtt = client.ping()?;
-            eprintln!("[proxy] Ring-0 guest ready (ping {:.2} ms)", rtt.as_secs_f64() * 1000.0);
+            let dev_id = client
+                .layout()
+                .header
+                .gpu_device_id
+                .load(std::sync::atomic::Ordering::Acquire) as u16;
+            let gpu_label = explicit_gpu_label.unwrap_or_else(|| {
+                match dev_id {
+                    0xE211 | 0xE215 | 0xE216 => "Intel Arc Pro B60 24 GB",
+                    0xE212 => "Intel Arc Pro B50 16 GB",
+                    0xE20B => "Intel Arc B580 12 GB",
+                    0xE20C => "Intel Arc B570 10 GB",
+                    0xE223 | 0xE220 | 0xE221 | 0xE222 => "Intel Arc Pro B70 32 GB",
+                    _ => DEFAULT_GPU_LABEL,
+                }
+                .to_string()
+            });
+            eprintln!(
+                "[proxy] Ring-0 guest ready ({gpu_label}, dev={dev_id:#06x}, ping {:.2} ms)",
+                rtt.as_secs_f64() * 1000.0
+            );
 
             // Load weights into B70 GDDR6 VRAM unless already loaded (e.g. proxy restart)
             let h = client.health()?;

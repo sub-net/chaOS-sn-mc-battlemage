@@ -307,6 +307,7 @@ impl Module for BattlemageModule {
                             g.bar2.map_or(0, |b| b.addr),
                             cpu_bar2_size,
                             g.pci.device_id,
+                            g.gmd,
                             gpu_vram_bytes,
                             g.vram.usable_bytes,
                         );
@@ -405,6 +406,7 @@ fn try_boot_and_prove_gpu(
     bar2_addr: u64,
     bar2_size: u64,
     device_id: u16,
+    gmd: gpu::GmdId,
     vram_bytes: u64,
     usable_vram_bytes: u64,
 ) -> (GspState, u32, u32, u32, Option<CcsRuntime>) {
@@ -457,6 +459,7 @@ fn try_boot_and_prove_gpu(
     };
 
     // Gate M4A.1: Full GET_HWCONFIG KLV blob fetch + parse.
+    let mut hwcfg_info: Option<guc::HwConfigInfo> = None;
     let hwcfg_bytes = match guc::fetch_hwconfig(&bar0, &mut ctx.dma, &mut ggtt, 200_000) {
         Ok(hc) => {
             flags |= ((hc.entry_count & 0xFFFF) as u32) << 16;
@@ -472,6 +475,7 @@ fn try_boot_and_prove_gpu(
                 hc.max_bcs,
                 hc.l3_cache_kb
             );
+            hwcfg_info = Some(hc);
             hc.raw_bytes
         }
         Err(err) => {
@@ -479,6 +483,7 @@ fn try_boot_and_prove_gpu(
             0
         }
     };
+    let hw_max_threads = guc::compute_max_hw_threads(hwcfg_info.as_ref(), gmd);
 
     // Gate M4A.2: Register coherent H2G/G2H CTB channel and verify live CTB round-trip.
     let mut ctb = match GucCtb::init(&bar0, &mut ctx.dma, &mut ggtt, 200_000) {
@@ -668,20 +673,41 @@ fn try_boot_and_prove_gpu(
     };
 
     if let Some(rt) = runtime.as_mut() {
+        rt.set_hw_max_threads(hw_max_threads);
         match rt.selftest_bcs_high_vram_dma(VRAM_BCS_DMA_SELFTEST_OFF) {
             Ok(hash) => {
                 kprintln!(
-                    "[bmg]  bcs_high_vram_dma=OK off={:#x} fnv64={:#018x} dma_ops={} dma_bytes={} rebar={} pt_pages={}",
+                    "[bmg]  bcs_high_vram_dma=OK off={:#x} fnv64={:#018x} dma_ops={} dma_bytes={} rebar={} max_threads={} pt_pages={}",
                     VRAM_BCS_DMA_SELFTEST_OFF,
                     hash,
                     rt.bcs_dma_ops(),
                     rt.bcs_dma_bytes(),
                     rt.has_rebar(),
+                    rt.hw_max_threads(),
                     rt.pt_pages_used()
                 );
             }
             Err(err) => {
                 kprintln!("[bmg]  bcs_high_vram_dma=FAIL off={:#x} {:?}", VRAM_BCS_DMA_SELFTEST_OFF, err);
+            }
+        }
+        // Also prove top-of-VRAM BCS0 DMA (~23.8 GiB on 24 GiB B60, ~31.8 GiB on 32 GiB B70).
+        if usable_vram_bytes >= 1024 * 1024 * 1024 {
+            let top_off = (usable_vram_bytes - 64 * 1024 * 1024) & !0xFFF;
+            match rt.selftest_bcs_high_vram_dma(top_off) {
+                Ok(hash) => {
+                    kprintln!(
+                        "[bmg]  bcs_top_vram_dma=OK off={:#x} ({} MiB) fnv64={:#018x} dma_ops={} dma_bytes={}",
+                        top_off,
+                        top_off / (1024 * 1024),
+                        hash,
+                        rt.bcs_dma_ops(),
+                        rt.bcs_dma_bytes()
+                    );
+                }
+                Err(err) => {
+                    kprintln!("[bmg]  bcs_top_vram_dma=FAIL off={:#x} {:?}", top_off, err);
+                }
             }
         }
         let mut eco_v2_gpu_ok = false;
