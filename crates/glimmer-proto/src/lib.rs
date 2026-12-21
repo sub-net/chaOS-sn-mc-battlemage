@@ -30,6 +30,18 @@ pub const SWA_WINDOW: usize = 2048;
 
 pub const DF_NUM_LAYERS: usize = 5;
 pub const DF_NUM_TAPS: usize = 5;
+pub const DF_BLOCK_SIZE: usize = 16;
+pub const DF_NUM_DRAFTS: usize = DF_BLOCK_SIZE - 1;
+pub const DF_Q_HEADS: usize = 32;
+pub const DF_KV_HEADS: usize = 8;
+pub const DF_Q_DIM: usize = DF_Q_HEADS * HEAD_DIM; // 4,096
+pub const DF_KV_DIM: usize = DF_KV_HEADS * HEAD_DIM; // 1,024
+pub const DF_QKV_DIM: usize = DF_Q_DIM + 2 * DF_KV_DIM; // 6,144
+pub const DF_CONV_GROUPS: usize = HIDDEN_SIZE / 16; // 416
+pub const DF_CONV_PROJ_DIM: usize = DF_CONV_GROUPS * 4; // 1,664
+/// Lossless BF16 DFlash-2 KV ring bytes across 5 layers x 2048 rows x (K[1024]+V[1024]) BF16 (`40 MiB`).
+pub const DF_KV_RING_LAYER_BYTES: u64 = (SWA_WINDOW * 2 * DF_KV_DIM * 2) as u64; // 8 MiB
+pub const DF_KV_RING_BYTES: u64 = (DF_NUM_LAYERS as u64) * DF_KV_RING_LAYER_BYTES; // 40 MiB
 
 pub const LAYER_KIND_SWA: u32 = 0;
 pub const LAYER_KIND_GLOBAL: u32 = 1;
@@ -61,8 +73,8 @@ pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2;
 /// Total SWA-2048 BF16 KV bytes across all 39 SWA layers (`78.0 MiB`, rounded up to `80 MiB`).
 pub const SWA_KV_BYTES: u64 = 80 * 1024 * 1024;
-/// Stage-1 LM head grid size (`512` WGs x `8` SGs = `4,096` subgroups covering 202,048 vocab rows).
-pub const LM_HEAD_GRID: u32 = 512;
+/// Stage-1 LM head grid size (`256` WGs x `16` SGs x `4` rows = `16,384` rows/iter over 202,048 vocab).
+pub const LM_HEAD_GRID: u32 = 256;
 
 // ---------------------------------------------------------------------------
 // Unified 24 GiB B60 / 32 GiB B70 VRAM & PPGTT VA layout (all 2 MiB aligned)
@@ -78,13 +90,13 @@ pub const VRAM_WEIGHTS_BASE: u64 = 0x0400_0000;
 pub const WEIGHTS_ARENA_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
 pub const GPU_VA_WEIGHTS_BASE: u64 = 0x0000_0008_0000_0000;
 
-/// `64 MiB` activation scratch arena starting at `17.0 GiB` (holds `B <= 128` prefill buffers).
+/// `128 MiB` activation & DFlash-2 scratch arena starting at `17.0 GiB`.
 pub const VRAM_SCRATCH_BASE: u64 = 0x0000_0004_4000_0000;
-pub const SCRATCH_ARENA_BYTES: usize = 64 * 1024 * 1024;
+pub const SCRATCH_ARENA_BYTES: usize = 128 * 1024 * 1024;
 pub const GPU_VA_SCRATCH_BASE: u64 = 0x0000_000E_0000_0000;
 
-/// Lossless BF16 KV arena starting at `17.0625 GiB` (`80 MiB` SWA + up to `1.625 GiB` Global = `128K` ctx).
-pub const VRAM_KV_BASE: u64 = 0x0000_0004_4400_0000;
+/// Lossless BF16 KV arena starting at `17.125 GiB` (`80 MiB` SWA + `40 MiB` DFlash-2 ring + Global `128K` ctx).
+pub const VRAM_KV_BASE: u64 = 0x0000_0004_4800_0000;
 pub const GPU_VA_KV_BASE: u64 = 0x0000_0010_0000_0000;
 
 /// Minimum usable VRAM required (`19.5 GiB` — leaves `~4.4 GiB` headroom on a 24 GiB Arc Pro B60!).
@@ -107,7 +119,23 @@ pub mod kslot {
     pub const GQA_PREFILL: usize = 9;
     pub const LM_HEAD_PART: usize = 10;
     pub const LM_HEAD_REDUCE: usize = 11;
-    pub const COUNT: usize = 12;
+    pub const NVFP4_GATE_UP_SWIGLU: usize = 12;
+    pub const NVFP4_GEMM_PREFILL_256: usize = 13;
+    pub const NVFP4_GEMM_M16: usize = 14;
+    pub const DF_TAP_COPY: usize = 15;
+    pub const DF_CONV2_PROJ_PRE: usize = 16;
+    pub const DF_CONV2_APPLY: usize = 17;
+    pub const DF_CONV2_POST_ADD_NORM: usize = 18;
+    pub const DF_QK_ROPE_RING: usize = 19;
+    pub const DF_WINDOW_GQA: usize = 20;
+    pub const LM_HEAD_M16_PART: usize = 21;
+    pub const LM_HEAD_M16_REDUCE: usize = 22;
+    pub const DF_HIDDEN_PROJ: usize = 23;
+    pub const DF_PAIR_SCORES: usize = 24;
+    pub const DF_SELECT_WALK: usize = 25;
+    pub const F32_TO_F16: usize = 26;
+    pub const NVFP4_M16_GATE_UP_SWIGLU: usize = 27;
+    pub const COUNT: usize = 28;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).
@@ -138,6 +166,54 @@ pub mod scratch {
     pub const GATE_UP: u64 = 0x0170_0000;
     /// SwiGLU activation `[128, 19968]` f32 (`9.75 MiB` -> `10 MiB` slot; ends at `0x0350_0000` = `53 MiB`).
     pub const FFN_ACT: u64 = 0x02B0_0000;
+    /// Split-K delta partial buffer `[3, 128, 6656]` f32 (`9.75 MiB`; `0x0350_0000 .. 0x03EC_0000` < `64 MiB`).
+    pub const SPLIT_DELTA: u64 = 0x0350_0000;
+
+    // DFlash-2 scratch buffers (`64 MiB .. 128 MiB` inside 128 MiB scratch arena).
+    /// Target residual taps `[128, 5 * 6656]` f32 (`16.25 MiB` -> `18 MiB` slot).
+    pub const DF_TAPS: u64 = 0x0400_0000;
+    /// Split-K `fc` partial output `[5, 16, 6656]` f32 (`2.03 MiB`) or prefill `[128, 6656]` (`3.25 MiB`).
+    pub const DF_CTX_SPLIT: u64 = 0x0520_0000;
+    /// Hidden-normed DFlash-2 context `[128, 6656]` f32 (`3.25 MiB` -> `4 MiB` slot).
+    pub const DF_CTX: u64 = 0x0560_0000;
+    /// Draft block residual `[16, 6656]` f32 (`416 KiB` -> `1 MiB` slot).
+    pub const DF_X: u64 = 0x05A0_0000;
+    /// Draft block normed `[16, 6656]` f32 (`1 MiB` slot).
+    pub const DF_XN: u64 = 0x05B0_0000;
+    /// Conv2 Split-K partials `[2, 16, 1664]` f32 (`1 MiB` slot).
+    pub const DF_CONV_PART: u64 = 0x05C0_0000;
+    /// Conv2 reduced coeffs `[16, 1664]` f32 (`1 MiB` slot).
+    pub const DF_CONV_COEFF: u64 = 0x05D0_0000;
+    /// Conv2 side-0 output `[16, 6656]` f32 (`1 MiB` slot).
+    pub const DF_CONV_OUT: u64 = 0x05E0_0000;
+    /// DFlash-2 QKV projection (`[128, 2048]` commit or `[16, 6144]` draft; `4 MiB` slot).
+    pub const DF_QKV: u64 = 0x05F0_0000;
+    /// DFlash-2 rotated Q `[16, 4096]` f32 (`1 MiB` slot).
+    pub const DF_Q_ROT: u64 = 0x0630_0000;
+    /// DFlash-2 block K `[16, 1024]` f32 (`1 MiB` slot).
+    pub const DF_K_BLK: u64 = 0x0640_0000;
+    /// DFlash-2 block V `[16, 1024]` f32 (`1 MiB` slot).
+    pub const DF_V_BLK: u64 = 0x0650_0000;
+    /// DFlash-2 attention output `[16, 4096]` f32 (`1 MiB` slot).
+    pub const DF_ATTN_OUT: u64 = 0x0660_0000;
+    /// DFlash-2 MLP gate_up `[16, 39936]` f32 (`2.44 MiB` -> `4 MiB` slot).
+    pub const DF_GATE_UP: u64 = 0x0670_0000;
+    /// DFlash-2 MLP SwiGLU act `[16, 19968]` f32 (`1.22 MiB` -> `2 MiB` slot).
+    pub const DF_FFN_ACT: u64 = 0x06B0_0000;
+    /// Batched LM head partials: vals `[16, 256, 16]` f32 (`1 MiB`) + ids (`1 MiB`).
+    pub const DF_LM_PART_VALS: u64 = 0x06D0_0000;
+    pub const DF_LM_PART_IDS: u64 = 0x06E0_0000;
+    /// CandidateSelector top-16 vals/ids `[15, 16]`, sel_h `[15, 256]`, pair scores `[15, 16, 16]`.
+    pub const DF_CAND_VALS: u64 = 0x06F0_0000;
+    pub const DF_CAND_IDS: u64 = 0x06F1_0000;
+    pub const DF_SEL_H: u64 = 0x06F2_0000;
+    pub const DF_PAIR_SCORES: u64 = 0x06F3_0000;
+    /// Draft token IDs `[16]` u32 (`draft_ids[0] = anchor`, `draft_ids[1..16] = 15 drafts`).
+    pub const DF_DRAFT_IDS: u64 = 0x06F4_0000;
+    /// Target verified token IDs `[16]` u32.
+    pub const DF_VERIFY_TOKS: u64 = 0x06F5_0000;
+    /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x0800_0000` = `16 MiB`).
+    pub const X_F16: u64 = 0x0700_0000;
 }
 
 /// `MsgType::TokenStep` sub-commands in `payload[0..4]`.
@@ -153,6 +229,15 @@ pub const CMD_PREFILL: u32 = 2;
 /// `payload[12..20] = rng_seed`).
 /// Reply `ModelAck`: `payload[0..4] = next_tok`, `payload[4..8] = new_pos`, `payload[8..12] = dt_us`.
 pub const CMD_DECODE_STEP: u32 = 3;
+/// Run a single-layer + LM-head micro-benchmark (`payload[4..8] = prefill_m`, e.g. 120) and print
+/// exact per-kernel microseconds + effective GB/s & TFLOPS to serial console.
+pub const CMD_BENCH: u32 = 4;
+/// DFlash-2 `B=16` speculative decode step (`payload[4..8] = anchor_tok`,
+/// `payload[8..12] = inv_temp.to_bits()`, `payload[12..20] = rng_seed`,
+/// `payload[20..24] = max_emit (1..=16)`).
+/// Reply `ModelAck`: `payload[0..4] = accept_cnt (1..=16)`, `payload[4..8] = new_pos`,
+/// `payload[8..12] = dt_us`; emitted token IDs (`u32[accept_cnt]`) written to `ivshmem` bulk buffer!
+pub const CMD_DECODE_SPEC: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Exact `CHGL4NV4` v1 binary header (`7,288` bytes at file offset `0`)
@@ -327,9 +412,10 @@ mod tests {
         assert!(VRAM_WEIGHTS_BASE + WEIGHTS_ARENA_MAX_BYTES <= VRAM_SCRATCH_BASE);
         assert!(VRAM_SCRATCH_BASE + SCRATCH_ARENA_BYTES as u64 <= VRAM_KV_BASE);
 
-        // Full 128K lossless BF16 KV + 16.34 GiB CHGL4NV4 fits well below 24 GiB B60 usable VRAM!
-        let kv_end = VRAM_KV_BASE + SWA_KV_BYTES + global_kv_bytes(DEFAULT_MAX_SEQ_LEN);
+        // Full 128K lossless BF16 KV + 40 MiB DFlash-2 ring + 16.34 GiB CHGL4NV4 fits well below 24 GiB B60!
+        let kv_end = VRAM_KV_BASE + SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(DEFAULT_MAX_SEQ_LEN);
         assert!(kv_end <= 20 * GIB);
         assert!(MIN_USABLE_VRAM_BYTES <= 23 * GIB);
+        assert!(scratch::DF_VERIFY_TOKS + 64 * 1024 <= SCRATCH_ARENA_BYTES as u64);
     }
 }

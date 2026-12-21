@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaos_ipc::{BULK_OFFSET, GuestState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 use glimmer_proto::{
-    CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, GLIMMER_BULK_MAX, GlimmerHeader,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
+    GLIMMER_BULK_MAX, GlimmerHeader,
 };
 use serde::Deserialize;
 
@@ -235,6 +236,31 @@ impl MappedShm {
         Ok((next, pos, dt_us))
     }
 
+    fn decode_spec(
+        &mut self,
+        anchor_tok: u32,
+        inv_temp: f32,
+        seed: u64,
+        max_emit: usize,
+    ) -> Result<(Vec<u32>, u32, u32), String> {
+        let mut p = [0u8; 24];
+        p[0..4].copy_from_slice(&CMD_DECODE_SPEC.to_le_bytes());
+        p[4..8].copy_from_slice(&anchor_tok.to_le_bytes());
+        p[8..12].copy_from_slice(&inv_temp.to_bits().to_le_bytes());
+        p[12..20].copy_from_slice(&seed.to_le_bytes());
+        p[20..24].copy_from_slice(&(max_emit.clamp(1, 16) as u32).to_le_bytes());
+        let ack = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(60))?;
+        let acc = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap()) as usize;
+        let pos = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
+        let dt_us = u32::from_le_bytes(ack.payload[8..12].try_into().unwrap());
+        let mut toks = Vec::with_capacity(acc);
+        let raw = self.bulk_mut(acc * 4);
+        for i in 0..acc {
+            toks.push(u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        Ok((toks, pos, dt_us))
+    }
+
     fn health(&mut self) -> Result<serde_json::Value, String> {
         let did = self.layout().header.gpu_device_id.load(Ordering::Acquire);
         let resp = self.rpc(MsgType::TokenStep, &CMD_HEALTH.to_le_bytes(), Duration::from_secs(5))?;
@@ -404,7 +430,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 return;
             }
             let t_start = Instant::now();
-            let (mut cur_tok, _, pf_us) = match shm.prefill(&prompt_tokens, inv_temp, base_seed) {
+            let (cur_tok, _, pf_us) = match shm.prefill(&prompt_tokens, inv_temp, base_seed) {
                 Ok(r) => r,
                 Err(e) => {
                     send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
@@ -425,41 +451,55 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let mut out_bytes: Vec<u8> = Vec::new();
             let mut gen_count = 0usize;
+            let mut spec_steps = 0usize;
             let mut finish_reason = "length";
             let mut in_header = enable_thinking;
+            let mut pending: Vec<u32> = vec![cur_tok];
+            let mut stopped = false;
 
-            for step in 0..max_tok {
-                if state.tok.is_stop_token(cur_tok) {
-                    finish_reason = "stop";
-                    break;
-                }
-                if cur_tok == GLIMMER_START || cur_tok == GLIMMER_EOM {
-                    in_header = true;
-                } else if cur_tok == GLIMMER_MESSAGE {
-                    in_header = false;
-                } else if !in_header {
-                    let tb = state.tok.token_bytes(cur_tok);
-                    out_bytes.extend_from_slice(tb);
-                    if req.stream && !tb.is_empty() {
-                        let piece = String::from_utf8_lossy(tb);
-                        let chunk = serde_json::json!({
-                            "id": format!("chatcmpl-{created}"),
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": MODEL_ID,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": serde_json::Value::Null}]
-                        });
-                        let _ = write!(stream, "data: {}\n\n", chunk);
-                        let _ = stream.flush();
+            while gen_count < max_tok && !stopped {
+                let mut last_tok = 0u32;
+                for &t in &pending {
+                    if gen_count >= max_tok {
+                        break;
                     }
+                    if state.tok.is_stop_token(t) {
+                        finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    if t == GLIMMER_START || t == GLIMMER_EOM {
+                        in_header = true;
+                    } else if t == GLIMMER_MESSAGE {
+                        in_header = false;
+                    } else if !in_header {
+                        let tb = state.tok.token_bytes(t);
+                        out_bytes.extend_from_slice(tb);
+                        if req.stream && !tb.is_empty() {
+                            let piece = String::from_utf8_lossy(tb);
+                            let chunk = serde_json::json!({
+                                "id": format!("chatcmpl-{created}"),
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": MODEL_ID,
+                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": serde_json::Value::Null}]
+                            });
+                            let _ = write!(stream, "data: {}\n\n", chunk);
+                            let _ = stream.flush();
+                        }
+                    }
+                    last_tok = t;
+                    gen_count += 1;
                 }
-                gen_count += 1;
-                if step + 1 >= max_tok {
+                if stopped || gen_count >= max_tok {
                     break;
                 }
-                let seed = base_seed.wrapping_add((step as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                match shm.decode_step(cur_tok, inv_temp, seed) {
-                    Ok((nxt, _, _)) => cur_tok = nxt,
+                let rem = (max_tok - gen_count).min(16);
+                spec_steps += 1;
+                let seed = base_seed.wrapping_add((spec_steps as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                match shm.decode_spec(last_tok, inv_temp, seed, rem) {
+                    Ok((toks, _, _)) if !toks.is_empty() => pending = toks,
+                    Ok(_) => break,
                     Err(e) => {
                         eprintln!("[proxy] decode err: {e}");
                         break;
@@ -470,10 +510,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let total_ms = t_start.elapsed().as_millis();
             eprintln!(
-                "[proxy] prompt={} tok ({} ms) | gen={} tok | total={} ms",
+                "[proxy] prompt={} tok ({} ms) | gen={} tok ({} spec steps) | total={} ms",
                 prompt_tokens.len(),
                 pf_us / 1000,
                 gen_count,
+                spec_steps,
                 total_ms
             );
 
@@ -519,6 +560,8 @@ fn main() {
     let mut prompt: Option<String> = None;
     let mut max_tokens: usize = 64;
     let mut skip_upload = false;
+    let mut no_spec = false;
+    let mut bench_m: Option<u32> = None;
 
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
@@ -530,6 +573,8 @@ fn main() {
             "--prompt" => prompt = Some(args.next().expect("--prompt value")),
             "--max-tokens" => max_tokens = args.next().expect("--max-tokens").parse().unwrap(),
             "--skip-upload" => skip_upload = true,
+            "--no-spec" => no_spec = true,
+            "--bench" => bench_m = Some(args.next().expect("--bench M value").parse().unwrap()),
             _ => {
                 eprintln!("unknown arg: {a}");
                 std::process::exit(2);
@@ -547,12 +592,24 @@ fn main() {
         shm.upload_model(&mp).expect("upload CHGL4NV4 model");
     }
 
+    if let Some(pm) = bench_m {
+        let mut pl = [0u8; 8];
+        pl[0..4].copy_from_slice(&CMD_BENCH.to_le_bytes());
+        pl[4..8].copy_from_slice(&pm.to_le_bytes());
+        shm.rpc(MsgType::TokenStep, &pl, Duration::from_secs(60))
+            .expect("CMD_BENCH");
+        eprintln!("[bench] completed (see guest serial console for per-kernel breakdown)");
+        if prompt.is_none() {
+            return;
+        }
+    }
+
     if let Some(p_text) = prompt {
         let msgs = vec![("user".to_string(), p_text)];
         let ids = tok.encode_chat(&msgs, false, Some("none"));
         shm.reset().expect("reset");
         let t0 = Instant::now();
-        let (mut cur, _, pf_us) = shm.prefill(&ids, 0.0, 1).expect("prefill");
+        let (cur, _, pf_us) = shm.prefill(&ids, 0.0, 1).expect("prefill");
         eprintln!(
             "[cli]  prefill {} tok in {:.2} ms ({:.1} tok/s)",
             ids.len(),
@@ -560,30 +617,50 @@ fn main() {
             (ids.len() as f64) / ((pf_us as f64) / 1e6).max(1e-6)
         );
         let t_dec = Instant::now();
-        let mut out = Vec::new();
         let mut n_dec = 0usize;
-        for step in 0..max_tokens {
-            if tok.is_stop_token(cur) {
+        let mut n_steps = 0usize;
+        let mut pending: Vec<u32> = vec![cur];
+        let mut stopped = false;
+        while n_dec < max_tokens && !stopped {
+            let mut last_tok = 0u32;
+            for &t in &pending {
+                if n_dec >= max_tokens {
+                    break;
+                }
+                if tok.is_stop_token(t) {
+                    stopped = true;
+                    break;
+                }
+                let tb = tok.token_bytes(t);
+                print!("{}", String::from_utf8_lossy(tb));
+                let _ = std::io::stdout().flush();
+                last_tok = t;
+                n_dec += 1;
+            }
+            if stopped || n_dec >= max_tokens {
                 break;
             }
-            let tb = tok.token_bytes(cur);
-            out.extend_from_slice(tb);
-            print!("{}", String::from_utf8_lossy(tb));
-            let _ = std::io::stdout().flush();
-            n_dec += 1;
-            if step + 1 >= max_tokens {
-                break;
+            n_steps += 1;
+            if no_spec {
+                let (nxt, _, _) = shm.decode_step(last_tok, 0.0, n_steps as u64 + 1).expect("decode");
+                pending = vec![nxt];
+            } else {
+                let rem = (max_tokens - n_dec).min(16);
+                let (toks, _, _) = shm.decode_spec(last_tok, 0.0, n_steps as u64 + 1, rem).expect("decode_spec");
+                pending = toks;
             }
-            let (nxt, _, _) = shm.decode_step(cur, 0.0, step as u64 + 2).expect("decode");
-            cur = nxt;
         }
         println!();
         let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let avg_acc = if n_steps > 0 { (n_dec.saturating_sub(1) as f64) / (n_steps as f64) } else { 1.0 };
         eprintln!(
-            "[cli]  generated {} tok in {:.2}s ({:.2} tok/s, total {:.2}s)",
+            "[cli]  generated {} tok in {:.2}s ({:.2} tok/s, steps={}, avg_acc={:.2}, mode={}, total {:.2}s)",
             n_dec,
             dec_s,
             (n_dec as f64) / dec_s,
+            n_steps,
+            avg_acc,
+            if no_spec { "serial" } else { "dflash2" },
             t0.elapsed().as_secs_f64()
         );
         return;

@@ -21,11 +21,12 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use glimmer_proto::{
-    CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES,
-    GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE,
-    GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES,
-    SCRATCH_ARENA_BYTES, SWA_KV_BYTES, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE,
-    VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes, kslot,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
+    DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES, GLIMMER_BULK_MAX,
+    GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE,
+    GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, SCRATCH_ARENA_BYTES, SWA_KV_BYTES,
+    VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
+    WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes, kslot,
 };
 
 use crate::gpu_exec::GpuExec;
@@ -168,11 +169,11 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
-                threads_per_tg: 8,
+                slm_bytes: 16000,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
                 max_threads: 2047,
-                local_size: [128, 1, 1],
+                local_size: [256, 1, 1],
             },
         ),
         (
@@ -180,14 +181,14 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
             "gl_nvfp4_gemm_prefill.bin",
             KernelConfig {
                 simd: SimdWidth::Simd16,
-                large_grf: false,
+                large_grf: true,
                 systolic: true,
                 l1_uncached: false,
-                slm_bytes: 6144,
+                slm_bytes: 17408,
                 num_barriers_enc: 1,
-                threads_per_tg: 8,
+                threads_per_tg: 16,
                 max_threads: 2047,
-                local_size: [128, 1, 1],
+                local_size: [256, 1, 1],
             },
         ),
         (
@@ -273,11 +274,11 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 64,
+                slm_bytes: 16128,
                 num_barriers_enc: 1,
-                threads_per_tg: 8,
+                threads_per_tg: 16,
                 max_threads: 2047,
-                local_size: [128, 1, 1],
+                local_size: [256, 1, 1],
             },
         ),
         (
@@ -295,6 +296,246 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 local_size: [16, 1, 1],
             },
         ),
+        (
+            kslot::NVFP4_GATE_UP_SWIGLU,
+            "gl_nvfp4_gate_up_swiglu.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 16000,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::NVFP4_GEMM_PREFILL_256,
+            "gl_nvfp4_gemm_prefill_256.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 17408,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::NVFP4_GEMM_M16,
+            "gl_nvfp4_gemm_m16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 1024,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_TAP_COPY,
+            "gl_df_tap_copy.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_CONV2_PROJ_PRE,
+            "gl_df_conv2_proj_pre.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 10240,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_CONV2_APPLY,
+            "gl_df_conv2_apply.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 3328,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_CONV2_POST_ADD_NORM,
+            "gl_df_conv2_post_add_norm.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 3392,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_QK_ROPE_RING,
+            "gl_df_qk_rope_ring.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 544,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_WINDOW_GQA,
+            "gl_df_window_gqa.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 4,
+                max_threads: 2047,
+                local_size: [64, 1, 1],
+            },
+        ),
+        (
+            kslot::LM_HEAD_M16_PART,
+            "gl_lm_head_m16_part.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 19456,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::LM_HEAD_M16_REDUCE,
+            "gl_lm_head_m16_reduce.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 128,
+                num_barriers_enc: 1,
+                threads_per_tg: 1,
+                max_threads: 2047,
+                local_size: [16, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_HIDDEN_PROJ,
+            "gl_df_hidden_proj.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_PAIR_SCORES,
+            "gl_df_pair_scores.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 1024,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::DF_SELECT_WALK,
+            "gl_df_select_walk.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 64,
+                num_barriers_enc: 1,
+                threads_per_tg: 1,
+                max_threads: 2047,
+                local_size: [16, 1, 1],
+            },
+        ),
+        (
+            kslot::F32_TO_F16,
+            "gl_f32_to_f16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
+        (
+            kslot::NVFP4_M16_GATE_UP_SWIGLU,
+            "gl_nvfp4_m16_gate_up_swiglu.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 1024,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
     ];
 
     for (slot, name, cfg) in specs {
@@ -307,7 +548,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.8.0-muse-glimmer";
+    const VERSION: &'static str = "0.9.0-muse-glimmer-df2";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -523,15 +764,17 @@ impl Module for B70GlimmerModule {
         rt.map_vram_region(GPU_VA_SCRATCH_BASE, VRAM_SCRATCH_BASE, SCRATCH_ARENA_BYTES, true)
             .expect("map SCRATCH");
 
-        let kv_avail = vram.usable_bytes.saturating_sub(VRAM_KV_BASE + SWA_KV_BYTES);
+        let kv_avail = vram
+            .usable_bytes
+            .saturating_sub(VRAM_KV_BASE + SWA_KV_BYTES + DF_KV_RING_BYTES);
         let max_seq_len = DEFAULT_MAX_SEQ_LEN.min(
             (kv_avail / ((glimmer_proto::NUM_GLOBAL_LAYERS * glimmer_proto::KV_ROW_BYTES) as u64)) as u32,
         );
-        let kv_map_bytes = (SWA_KV_BYTES + global_kv_bytes(max_seq_len)) as usize;
+        let kv_map_bytes = (SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(max_seq_len)) as usize;
         rt.map_vram_region(GPU_VA_KV_BASE, VRAM_KV_BASE, kv_map_bytes, true)
             .expect("map KV");
         kprintln!(
-            "[mmu]  mapped DESC_RING=16MiB SCRATCH=64MiB KV={}MiB (max_seq={} tok, pt_pages={})",
+            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB (incl 40MiB DF2 ring, max_seq={} tok, pt_pages={})",
             kv_map_bytes / (1024 * 1024),
             max_seq_len,
             rt.pt_pages_used()
@@ -713,6 +956,7 @@ impl Module for B70GlimmerModule {
                                         seq_pos,
                                         max_seq_len,
                                         sample_last && is_last,
+                                        true,
                                         inv_temp,
                                         rng_seed,
                                     ) {
@@ -763,6 +1007,7 @@ impl Module for B70GlimmerModule {
                                 seq_pos,
                                 max_seq_len,
                                 true,
+                                true,
                                 inv_temp,
                                 rng_seed,
                             ) {
@@ -781,6 +1026,57 @@ impl Module for B70GlimmerModule {
                                 Err(e) => {
                                     kprintln!("[dec]  ERROR at pos={}: {:?}", seq_pos, e);
                                     Message::new(MsgType::ErrorResponse, msg.seq, &[13])
+                                }
+                            }
+                        }
+                        (CMD_DECODE_SPEC, Some(hdr)) => {
+                            let anchor_tok = rd_u32(&msg.payload, 4);
+                            let inv_temp = f32::from_bits(rd_u32(&msg.payload, 8));
+                            let rng_seed = rd_u64(&msg.payload, 12);
+                            let max_emit = (rd_u32(&msg.payload, 20) as usize).clamp(1, 16);
+                            let t0 = time::now_us();
+                            match engine::speculative_step(
+                                &mut gpu,
+                                hdr,
+                                anchor_tok,
+                                seq_pos,
+                                seq_pos,
+                                max_seq_len,
+                                max_emit,
+                                inv_temp,
+                                rng_seed,
+                            ) {
+                                Ok((acc, emitted)) => {
+                                    seq_pos = seq_pos.saturating_add(acc as u32);
+                                    tokens_generated += acc as u64;
+                                    let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                    last_step_us = dt_us;
+                                    let bulk = unsafe {
+                                        core::slice::from_raw_parts_mut(bulk_base, acc * 4)
+                                    };
+                                    for i in 0..acc {
+                                        bulk[i * 4..i * 4 + 4]
+                                            .copy_from_slice(&emitted[i].to_le_bytes());
+                                    }
+                                    let mut p = [0u8; 16];
+                                    wr_u32(&mut p, 0, acc as u32);
+                                    wr_u32(&mut p, 4, seq_pos);
+                                    wr_u32(&mut p, 8, dt_us);
+                                    Message::new(MsgType::ModelAck, msg.seq, &p)
+                                }
+                                Err(e) => {
+                                    kprintln!("[spec] ERROR at pos={}: {:?}", seq_pos, e);
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[15])
+                                }
+                            }
+                        }
+                        (CMD_BENCH, Some(hdr)) => {
+                            let pm = rd_u32(&msg.payload, 4).clamp(4, MAX_PREFILL_BATCH as u32);
+                            match engine::bench_breakdown(&mut gpu, hdr, pm) {
+                                Ok(()) => Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                Err(e) => {
+                                    kprintln!("[bench] ERROR: {:?}", e);
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[14])
                                 }
                             }
                         }

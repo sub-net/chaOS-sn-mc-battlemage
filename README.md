@@ -41,11 +41,25 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/b70-glimmer-unikernel/` — Ring-0 PVH unikernel serving 52-layer `Meta Muse Glimmer 1.5 30B NVFP4` (`CHGL4NV4` v1) on B60 (with or without ReBAR) and B70.
 - `crates/b70-glimmer-proxy/` — Linux IPv6 OpenAI HTTP/SSE host proxy (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) + CLI client with `GlimmerTokenizer` (`o200k` BPE).
 - `kernels/` — 13 clean-room MIT Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `w8a16_gate_up`, `w4a16_gemv`, `flash_attn_decode`, `flash_attn_splitk_part`, `flash_attn_splitk_reduce`, `eco_step`, `ai_flow`, `voxel_los`, `combat_net`, `vecadd`).
-- `kernels/glimmer/` — 12 zero-spill `128-GRF` Xe2 OpenCL C kernels for `Meta Muse Glimmer 1.5 30B NVFP4` (W4A16 NVFP4 decode matvec, XMX DPAS prefill GEMM, SWA-2048 + Global-NoPE Split-K GQA, fused post/pre RMSNorm, full-vocab NVFP4 LM head).
+- `kernels/glimmer/` — 28 zero-spill Xe2 (`bmg_g21` / `bmg_g31`) OpenCL C kernels for `Meta Muse Glimmer 1.5 30B NVFP4` + DFlash-2 (`B=16`) speculative decoding (persistent `SLM256` `half2` decode matvec & fused Gate+Up+SwiGLU, zero-barrier 2D-block-read software-pipelined `M=16` DPAS & batched LM head, `256-GRF` 2D-block-read prefill GEMMs, SWA-2048 + Global-NoPE Split-K GQA, lossless BF16 DFlash-2 ring & CandidateSelector).
 - `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
 - `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
 - `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
 - `infra/tofu/` & `infra/ansible/` — sanitized Proxmox VE VFIO + 32 GiB ReBAR + `ivshmem-plain` setup.
+
+## Measured Meta Muse Glimmer 1.5 30B NVFP4 Timings (`v0.9.0`, `1x Intel Arc Pro B70 32 GB`)
+
+Fits in **`18,644 MiB`** VRAM (`131,072`-token lossless BF16 KV + `40 MiB` DFlash-2 BF16 ring -> `~5.8 GiB` free on 24 GiB Arc Pro B60, verified identically with `rebar=true` and forced `bmg_bar2_mib=256` `rebar=false`):
+
+| Workload (`CHGL4NV4` v1, 28 zero-spill kernels on `bmg_g31` & `bmg_g21`) | `v0.8.0` Baseline | `v0.9.0` Tuned | Speedup / Notes |
+|---|---:|---:|---|
+| Model upload (`16.34 GiB`, BCS0 DMA, ReBAR & non-ReBAR) | `233 s` (`0.07 GiB/s`) | **`38–42 s`** (`0.40–0.43 GiB/s`) | `6.0x` faster on ReBAR |
+| Prefill (`127 tok`, `256-GRF` 2D-block-read XMX DPAS) | `87.5 tok/s` | **`673.5 tok/s`** (`188.6 ms`) | **`7.7x`** (`pf_gu256` `37.0 TFLOPS`; `251 tok`: `642.4 tok/s`) |
+| Serial `B=1` decode (`--no-spec`, persistent `SLM256` `half2`) | `13.28 tok/s` | **`23.5–24.5 tok/s`** | **`1.85x`** (`dec_lm_head` `500–522 GB/s`, `dec_gu_swiglu` `475 GB/s`) |
+| DFlash-2 `B=16` prose (`solar eclipse`, `avg_acc=3.12`) | `13.28 tok/s` | **`42.66 tok/s`** | **`3.21x`** (bit-for-bit greedy parity with `--no-spec`) |
+| DFlash-2 `B=16` code (`Rust binary search 160T`, `avg_acc=3.88`) | `13.28 tok/s` | **`48.62 tok/s`** | **`3.66x`** (`~80 ms/step`) |
+| DFlash-2 `B=16` structured (`primes 2..200 128T`, `avg_acc=14.11`) | `13.28 tok/s` | **`183.05 tok/s`** | **`13.8x`** (`181.6 tok/s` ReBAR, `183.1 tok/s` non-ReBAR) |
+| DFlash-2 `B=16` extractive summary (`48T`, `avg_acc=15.67`) | `13.28 tok/s` | **`202.20 tok/s`** | **`15.2x`** |
 
 ## Measured FLUX.2-klein-4B + AlphaVAE Timings (`1x Intel Arc Pro B70 32 GB`)
 

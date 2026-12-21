@@ -1,13 +1,14 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) FP32 RMSNorm kernel (`H = 6656`).
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) FP32 RMSNorm + optional Split-K Reduce (`H = 6656`).
  *
- * Computes `out[r, i] = x[r, i] * rsqrt(mean(x[r, :]^2) + eps) * w[i]`.
+ * Computes `out[r, i] = sum_s(x[s, r, i]) * rsqrt(mean(sum_s^2) + eps) * w[i]`.
  * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
  *
  * Descriptor (`__global const ulong *desc`, 5 x u64):
  *   desc[0]: out_f32_ptr (float [B, H])
- *   desc[1]: x_f32_ptr   (float [B, H])
+ *   desc[1]: x_f32_ptr   (float [split_k, B, H])
  *   desc[2]: w_f32_ptr   (float [H])
  *   desc[3]: (ulong)hidden_size | ((ulong)as_uint(eps) << 32)
+ *   desc[4]: (ulong)split_k | ((ulong)split_stride_f32 << 32)  (split_k <= 1 means unsplit)
  */
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -20,6 +21,8 @@ __kernel void gl_rms_norm(
     __global const float *w_f32  = (__global const float *)desc[2];
     uint hidden_size             = (uint)(desc[3] & 0xFFFFFFFFul);
     float eps                    = as_float((uint)(desc[3] >> 32));
+    uint split_k                 = (uint)(desc[4] & 0xFFFFFFFFul);
+    uint split_stride            = (uint)(desc[4] >> 32);
 
     uint r    = get_group_id(0);
     uint sg   = get_sub_group_id();
@@ -30,12 +33,22 @@ __kernel void gl_rms_norm(
     __global float *yr       = out_f32 + (ulong)r * (ulong)hidden_size;
 
     __local float s_sg[16];
+    uint n4 = hidden_size >> 2; // 1664 -> max 7 float4s per thread
+    uint sk = (split_k > 1u) ? split_k : 1u;
+
+    float4 buf[7];
     float sum_sq = 0.0f;
-    uint n4 = hidden_size >> 2;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 v = vload4(i, xr);
-        sum_sq += dot(v, v);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        uint i = tid + j * 256u;
+        if (i < n4) {
+            float4 v = vload4(i, xr);
+            for (uint s = 1u; s < sk; ++s) {
+                v += vload4(i, xr + (ulong)s * (ulong)split_stride);
+            }
+            buf[j] = v;
+            sum_sq += dot(v, v);
+        }
     }
 
     float sg_s = sub_group_reduce_add(sum_sq);
@@ -48,10 +61,12 @@ __kernel void gl_rms_norm(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float inv = s_sg[0];
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 v = vload4(i, xr);
-        float4 w = vload4(i, w_f32);
-        vstore4(v * (inv * w), i, yr);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        uint i = tid + j * 256u;
+        if (i < n4) {
+            float4 w = vload4(i, w_f32);
+            vstore4(buf[j] * (inv * w), i, yr);
+        }
     }
 }

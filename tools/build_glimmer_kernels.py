@@ -22,6 +22,7 @@ BASE_OPTS = (
     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt "
     "-cl-intel-greater-than-4GB-buffer-required"
 )
+LARGE_GRF_OPTS = BASE_OPTS + " -cl-intel-256-GRF-per-thread -ze-opt-large-register-file"
 
 # (name, ocloc_opts, expected_grf, expect_dpas)
 KERNELS: list[tuple[str, str, int, bool]] = [
@@ -29,7 +30,9 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_rms_norm", BASE_OPTS, 128, False),
     ("gl_post_add_pre_norm", BASE_OPTS, 128, False),
     ("gl_nvfp4_matvec", BASE_OPTS, 128, False),
-    ("gl_nvfp4_gemm_prefill", BASE_OPTS, 128, True),
+    ("gl_nvfp4_gate_up_swiglu", BASE_OPTS, 128, False),
+    ("gl_nvfp4_gemm_prefill", LARGE_GRF_OPTS, 256, True),
+    ("gl_nvfp4_gemm_prefill_256", LARGE_GRF_OPTS, 256, True),
     ("gl_swiglu", BASE_OPTS, 128, False),
     ("gl_qk_norm_rope_kv", BASE_OPTS, 128, False),
     ("gl_gqa_splitk_part", BASE_OPTS, 128, False),
@@ -37,6 +40,20 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_gqa_prefill", BASE_OPTS, 128, False),
     ("gl_lm_head_part", BASE_OPTS, 128, False),
     ("gl_lm_head_reduce", BASE_OPTS, 128, False),
+    ("gl_nvfp4_gemm_m16", BASE_OPTS, 128, True),
+    ("gl_df_tap_copy", BASE_OPTS, 128, False),
+    ("gl_df_conv2_proj_pre", BASE_OPTS, 128, True),
+    ("gl_df_conv2_apply", BASE_OPTS, 128, False),
+    ("gl_df_conv2_post_add_norm", BASE_OPTS, 128, False),
+    ("gl_df_qk_rope_ring", BASE_OPTS, 128, False),
+    ("gl_df_window_gqa", BASE_OPTS, 128, False),
+    ("gl_lm_head_m16_part", BASE_OPTS, 128, True),
+    ("gl_lm_head_m16_reduce", BASE_OPTS, 128, False),
+    ("gl_df_hidden_proj", BASE_OPTS, 128, False),
+    ("gl_df_pair_scores", BASE_OPTS, 128, False),
+    ("gl_df_select_walk", BASE_OPTS, 128, False),
+    ("gl_f32_to_f16", BASE_OPTS, 128, False),
+    ("gl_nvfp4_m16_gate_up_swiglu", BASE_OPTS, 128, True),
 ]
 
 
@@ -224,6 +241,8 @@ def main() -> int:
             errs.append("missing DPAS instructions")
         if info["slm_size"] > 32768:
             errs.append(f"slm={info['slm_size']} > 32768 (Xe2 occupancy cliff)")
+        if info["isa_bytes"] > 65536:
+            errs.append(f"isa={info['isa_bytes']} > 65536 (CcsRuntime 64 KiB slot stride)")
         if errs:
             print(f"  FAIL {name}: {'; '.join(errs)}", file=sys.stderr)
             failed = True

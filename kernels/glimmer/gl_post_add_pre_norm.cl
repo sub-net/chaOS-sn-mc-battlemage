@@ -1,21 +1,24 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Fused Post-Norm + Residual Add + Pre-Norm.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
  *
  * Matches Muse-Glimmer 1.5 (`eps_post = 1e-8`, `eps_pre = 1e-5`, centered weights pre-folded +1.0):
- *   1. `inv_post = rsqrt(mean(delta^2) + eps_post)`
- *   2. `res[i]  += delta[i] * inv_post * w_post[i]`
- *   3. If `write_pre != 0`:
+ *   1. Reduces `split_k` (`1..=3`) partial `delta` tensors on the fly (zero extra kernel launch!)
+ *      and caches `d_reg[7]` in registers (`7 x float4` = 28 floats covering `H = 6656` = 1664 float4s!)
+ *   2. `inv_post = rsqrt(mean(delta^2) + eps_post)`
+ *   3. `res[i]  += delta[i] * inv_post * w_post[i]` (caches `nr` in `d_reg[7]`, zero re-read of `res`!)
+ *   4. If `write_pre != 0`:
  *        `inv_pre  = rsqrt(mean(res^2) + eps_pre)`
  *        `h_out[i] = res[i] * inv_pre * w_pre[i]`
  *
  * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 7 x u64):
+ * Descriptor (`__global const ulong *desc`, 8 x u64):
  *   desc[0]: res_inout_ptr (float [B, H])
  *   desc[1]: h_out_ptr     (float [B, H])
- *   desc[2]: delta_in_ptr  (float [B, H])
+ *   desc[2]: delta_in_ptr  (float [split_k, B, H])
  *   desc[3]: w_post_ptr    (float [H])
  *   desc[4]: w_pre_ptr     (float [H])
  *   desc[5]: (ulong)hidden_size | ((ulong)write_pre << 32)
  *   desc[6]: (ulong)as_uint(eps_post) | ((ulong)as_uint(eps_pre) << 32)
+ *   desc[7]: (ulong)split_k | ((ulong)split_stride_f32 << 32)  (split_stride_f32 = B * H)
  */
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -32,6 +35,8 @@ __kernel void gl_post_add_pre_norm(
     uint write_pre                  = (uint)(desc[5] >> 32);
     float eps_post                  = as_float((uint)(desc[6] & 0xFFFFFFFFul));
     float eps_pre                   = as_float((uint)(desc[6] >> 32));
+    uint split_k                    = (uint)(desc[7] & 0xFFFFFFFFul);
+    uint split_stride               = (uint)(desc[7] >> 32);
 
     uint r    = get_group_id(0);
     uint sg   = get_sub_group_id();
@@ -43,14 +48,26 @@ __kernel void gl_post_add_pre_norm(
     __global float *ho        = h_out + (ulong)r * (ulong)hidden_size;
 
     __local float s_sg[16];
-    uint n4 = hidden_size >> 2;
+    uint n4 = hidden_size >> 2; // 1664 -> max 7 iterations per thread (256 * 7 = 1792)
 
+    float4 buf[7];
     float sum_d = 0.0f;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 d = vload4(i, del);
-        sum_d += dot(d, d);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        uint i = tid + j * 256u;
+        if (i < n4) {
+            float4 d = vload4(i, del);
+            if (split_k > 1u) {
+                d += vload4(i, del + (ulong)split_stride);
+                if (split_k > 2u) {
+                    d += vload4(i, del + (ulong)split_stride * 2ul);
+                }
+            }
+            buf[j] = d;
+            sum_d += dot(d, d);
+        }
     }
+
     float sg_d = sub_group_reduce_add(sum_d);
     if (lane == 0u) s_sg[sg] = sg_d;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -62,14 +79,17 @@ __kernel void gl_post_add_pre_norm(
     float inv_post = s_sg[0];
 
     float sum_r = 0.0f;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 rv = vload4(i, res);
-        float4 dv = vload4(i, del);
-        float4 wp = vload4(i, w_post);
-        float4 nr = fma(dv * inv_post, wp, rv);
-        vstore4(nr, i, res);
-        sum_r += dot(nr, nr);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        uint i = tid + j * 256u;
+        if (i < n4) {
+            float4 rv = vload4(i, res);
+            float4 wp = vload4(i, w_post);
+            float4 nr = fma(buf[j] * inv_post, wp, rv);
+            vstore4(nr, i, res);
+            buf[j] = nr;
+            sum_r += dot(nr, nr);
+        }
     }
 
     if (write_pre == 0u) return;
@@ -84,10 +104,12 @@ __kernel void gl_post_add_pre_norm(
     barrier(CLK_LOCAL_MEM_FENCE);
     float inv_pre = s_sg[0];
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 nr = vload4(i, res);
-        float4 wp = vload4(i, w_pre);
-        vstore4(nr * (inv_pre * wp), i, ho);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        uint i = tid + j * 256u;
+        if (i < n4) {
+            float4 wp = vload4(i, w_pre);
+            vstore4(buf[j] * (inv_pre * wp), i, ho);
+        }
     }
 }
