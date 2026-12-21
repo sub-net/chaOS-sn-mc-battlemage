@@ -50,15 +50,22 @@ const KERNEL_W8A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w8a16_gemv.bin";
 const KERNEL_FLASH_ATTN_ESP: &str = "\\EFI\\INTEL\\flash_attn_decode.bin";
 const KERNEL_VOXEL_LOS_ESP: &str = "\\EFI\\INTEL\\voxel_los.bin";
 const KERNEL_COMBAT_NET_ESP: &str = "\\EFI\\INTEL\\combat_net.bin";
+/// Optional UEFI ESP override file containing an ASCII MiB cap (e.g. `256`) to force small-BAR mode.
+#[cfg(feature = "uefi")]
+const BAR2_CAP_ESP: &str = "\\EFI\\INTEL\\bar2_cap.txt";
 
 /// Static BSS staging state for v2 multi-frame jumbo batches (single-threaded Ring-0 loop).
 static mut BATCH_STATE: B70BatchState = B70BatchState::new();
 /// Static BSS reply staging slots for up to 6 jumbo `0x88B5` replies per poll cycle.
 static mut V2_REPLY_BUFS: [[u8; 8_448]; 6] = [[0u8; 8_448]; 6];
+/// Static 64 KiB BSS staging buffer for VRAM uploads (works identically with or without ReBAR).
+static mut XMX_IO_BUF: [u8; 65_536] = [0u8; 65_536];
 
 /// BAR2 VRAM base and PPGTT GPU VA for the boot XMX DPAS FP16 GEMM benchmark (2 MiB aligned; 32 MiB for 2048^3).
 const VRAM_XMX_GEMM_BASE: u64 = 0x0200_0000;
 const GPU_VA_XMX_GEMM_BASE: u64 = 0x0000_0004_0200_0000;
+/// High-VRAM offset (`260 MiB`, strictly above 256 MiB non-ReBAR BAR2) used to prove BCS0 GPU DMA.
+const VRAM_BCS_DMA_SELFTEST_OFF: u64 = 0x1040_0000;
 
 struct BattlemageModule;
 
@@ -132,6 +139,29 @@ fn load_staged_kernel(ctx: &BootContext, esp_path: &str, tar_name: &str) -> Opti
     None
 }
 
+fn parse_bar2_cap_mib(ctx: &BootContext) -> Option<u64> {
+    #[cfg(feature = "uefi")]
+    if let Some(raw) = ctx.staged_file(BAR2_CAP_ESP) {
+        if let Ok(s) = core::str::from_utf8(raw) {
+            if let Ok(mib) = s.trim().parse::<u64>() {
+                return Some(mib);
+            }
+        }
+    }
+    #[cfg(feature = "pvh")]
+    if let Some(cmd) = ctx.cmdline {
+        for tok in cmd.split_ascii_whitespace() {
+            if let Some(val) = tok.strip_prefix("bmg_bar2_mib=") {
+                if let Ok(mib) = val.parse::<u64>() {
+                    return Some(mib);
+                }
+            }
+        }
+    }
+    let _ = ctx;
+    None
+}
+
 impl Module for BattlemageModule {
     const NAME: &'static str = "chaOS-sn-mc-battlemage";
     const VERSION: &'static str = "0.6.0-xe2-llm";
@@ -168,6 +198,7 @@ impl Module for BattlemageModule {
 
         let mut uc_state = GspState::Skipped;
         let mut gpu_vram_bytes = 0u64;
+        let mut effective_bar2_size = 0u64;
         let mut guc_status = 0u32;
         let mut hwconfig_bytes = 0u32;
         let mut hw_exec_flags =
@@ -224,11 +255,32 @@ impl Module for BattlemageModule {
                         diag.wopcm_offset_reg
                     );
 
-                    gpu_vram_bytes = gpu::infer_vram_bytes(g.pci.device_id, g.bar2);
+                    gpu_vram_bytes = g.vram.total_bytes;
+                    let mut cpu_bar2_size = g.vram.cpu_visible_bytes;
+                    if let Some(cap_mib) = parse_bar2_cap_mib(ctx) {
+                        let cap_bytes = cap_mib.saturating_mul(1024 * 1024);
+                        if cap_bytes >= 64 * 1024 * 1024 && cap_bytes < cpu_bar2_size {
+                            cpu_bar2_size = cap_bytes;
+                            kprintln!(
+                                "[gpu]  BAR2 CPU aperture capped to {} MiB (forced non-ReBAR test; hw BAR2={} MiB)",
+                                cap_mib,
+                                g.bar2.map_or(0, |b| b.size / (1024 * 1024))
+                            );
+                        }
+                    }
+                    effective_bar2_size = cpu_bar2_size;
+                    kprintln!(
+                        "[vram] total={} MiB usable={} MiB bar2_cpu={} MiB gsm_base={:#x} rebar={}",
+                        g.vram.total_bytes / (1024 * 1024),
+                        g.vram.usable_bytes / (1024 * 1024),
+                        cpu_bar2_size / (1024 * 1024),
+                        g.vram.gsm_base,
+                        cpu_bar2_size >= g.vram.usable_bytes
+                    );
 
                     if let Some(bar2) = g.bar2 {
                         match unsafe {
-                            guc::vram_selftest(bar2.addr, bar2.size, VRAM_SELFTEST_OFF, 512)
+                            guc::vram_selftest(bar2.addr, cpu_bar2_size, VRAM_SELFTEST_OFF, 512)
                         } {
                             Ok(sum) => {
                                 vram_ok = true;
@@ -250,9 +302,10 @@ impl Module for BattlemageModule {
                             ctx,
                             bar0,
                             g.bar2.map_or(0, |b| b.addr),
-                            g.bar2.map_or(0, |b| b.size),
+                            cpu_bar2_size,
                             g.pci.device_id,
                             gpu_vram_bytes,
+                            g.vram.usable_bytes,
                         );
                         uc_state = st;
                         guc_status = raw_st;
@@ -306,7 +359,7 @@ impl Module for BattlemageModule {
             hw_exec_flags,
             vram_mib: (gpu_vram_bytes / (1024 * 1024)) as u32,
             bar2_addr: probed_gpu.and_then(|g| g.bar2).map_or(0, |b| b.addr),
-            bar2_size: probed_gpu.and_then(|g| g.bar2).map_or(0, |b| b.size),
+            bar2_size: effective_bar2_size,
             jobs_served: 0,
             eco_tiles_in_vram: 0,
             last_job_us: last_gpu_us,
@@ -327,7 +380,7 @@ impl Module for BattlemageModule {
                     g.media_gmd.map_or(0, |m| m.raw),
                     g.bar0.addr,
                     g.bar2.map_or(0, |b| b.addr),
-                    g.bar2.map_or(0, |b| b.size),
+                    effective_bar2_size,
                 );
             }
             shm.set_guest_state(GuestState::Ready);
@@ -350,6 +403,7 @@ fn try_boot_and_prove_gpu(
     bar2_size: u64,
     device_id: u16,
     vram_bytes: u64,
+    usable_vram_bytes: u64,
 ) -> (GspState, u32, u32, u32, Option<CcsRuntime>) {
     let Some(guc_raw) = load_guc_firmware(ctx) else {
         kprintln!("[guc]  skipping GuC DMA boot (provide bmg_guc_70.bin via ESP or -initrd)");
@@ -583,18 +637,20 @@ fn try_boot_and_prove_gpu(
         );
     }
 
-    // Gate M5: Construct reusable multi-kernel CCS0 runtime and prove ECO_STEP, AI_FLOW,
-    // 4 KiB ring-buffer wraparound, and Xe2 XMX DPAS FP16 GEMM on live B70 silicon!
+    // Gate M5: Construct reusable multi-kernel CCS0 runtime (with BCS0 non-ReBAR DMA mover)
+    // and prove high-VRAM DMA, ECO_STEP, AI_FLOW, ring-buffer wraparound, and Xe2 XMX GEMM!
     let mut runtime = if let Some(lrc) = ccs_lrc {
         match unsafe {
             CcsRuntime::new(
                 bar0,
                 bar2_addr,
                 bar2_size,
+                usable_vram_bytes,
                 &mut ctx.dma,
                 ctb,
                 ppgtt,
                 lrc,
+                Some(bcs_lrc),
                 2_000_000,
             )
         } {
@@ -609,6 +665,22 @@ fn try_boot_and_prove_gpu(
     };
 
     if let Some(rt) = runtime.as_mut() {
+        match rt.selftest_bcs_high_vram_dma(VRAM_BCS_DMA_SELFTEST_OFF) {
+            Ok(hash) => {
+                kprintln!(
+                    "[bmg]  bcs_high_vram_dma=OK off={:#x} fnv64={:#018x} dma_ops={} dma_bytes={} rebar={} pt_pages={}",
+                    VRAM_BCS_DMA_SELFTEST_OFF,
+                    hash,
+                    rt.bcs_dma_ops(),
+                    rt.bcs_dma_bytes(),
+                    rt.has_rebar(),
+                    rt.pt_pages_used()
+                );
+            }
+            Err(err) => {
+                kprintln!("[bmg]  bcs_high_vram_dma=FAIL off={:#x} {:?}", VRAM_BCS_DMA_SELFTEST_OFF, err);
+            }
+        }
         let mut eco_v2_gpu_ok = false;
         let mut ai_v2_gpu_ok = false;
         if let Some(eco_bin) = load_staged_kernel(ctx, KERNEL_ECO_STEP_ESP, "eco_step.bin") {
@@ -1327,45 +1399,66 @@ fn run_single_xmx_gemm_case(
         (last, last),
     ];
 
-    // Populate A[M, K] and B[K, N] in BAR2 GDDR6 VRAM using 64-bit quad writes (4 FP16/write).
-    let bar2 = rt.bar2_addr();
-    unsafe {
-        let a_ptr = (bar2 + a_vram) as usize as *mut u64;
+    // Populate A[M, K], B[K, N], and C sentinels via `write_vram_bytes` (direct BAR2 or BCS0 DMA).
+    let io_buf = unsafe { &mut *(&raw mut XMX_IO_BUF) };
+    {
+        let mut cursor = 0usize;
+        let mut dst_off = a_vram;
         for m in 0..m_dim {
-            let row_base = m * (k_dim / 4);
-            for k4 in 0..(k_dim / 4) {
-                let k = k4 * 4;
-                let w0 = exact_quarter_f16(gemm_a_q(m, k)) as u64;
-                let w1 = exact_quarter_f16(gemm_a_q(m, k + 1)) as u64;
-                let w2 = exact_quarter_f16(gemm_a_q(m, k + 2)) as u64;
-                let w3 = exact_quarter_f16(gemm_a_q(m, k + 3)) as u64;
-                core::ptr::write_volatile(
-                    a_ptr.add(row_base + k4),
-                    w0 | (w1 << 16) | (w2 << 32) | (w3 << 48),
-                );
+            for k in 0..k_dim {
+                let b = exact_quarter_f16(gemm_a_q(m, k)).to_le_bytes();
+                io_buf[cursor] = b[0];
+                io_buf[cursor + 1] = b[1];
+                cursor += 2;
+                if cursor == io_buf.len() {
+                    if let Err(err) = rt.write_vram_bytes(dst_off, io_buf) {
+                        kprintln!("[bmg]  ccs_xmx_gemm=FAIL write A {:?}", err);
+                        return false;
+                    }
+                    dst_off += cursor as u64;
+                    cursor = 0;
+                }
             }
         }
-        let b_ptr = (bar2 + b_vram) as usize as *mut u64;
+        if cursor > 0 {
+            if let Err(err) = rt.write_vram_bytes(dst_off, &io_buf[..cursor]) {
+                kprintln!("[bmg]  ccs_xmx_gemm=FAIL write A tail {:?}", err);
+                return false;
+            }
+        }
+    }
+    {
+        let mut cursor = 0usize;
+        let mut dst_off = b_vram;
         for k in 0..k_dim {
-            let row_base = k * (n_dim / 4);
-            for n4 in 0..(n_dim / 4) {
-                let n = n4 * 4;
-                let w0 = exact_quarter_f16(gemm_b_q(k, n)) as u64;
-                let w1 = exact_quarter_f16(gemm_b_q(k, n + 1)) as u64;
-                let w2 = exact_quarter_f16(gemm_b_q(k, n + 2)) as u64;
-                let w3 = exact_quarter_f16(gemm_b_q(k, n + 3)) as u64;
-                core::ptr::write_volatile(
-                    b_ptr.add(row_base + n4),
-                    w0 | (w1 << 16) | (w2 << 32) | (w3 << 48),
-                );
+            for n in 0..n_dim {
+                let b = exact_quarter_f16(gemm_b_q(k, n)).to_le_bytes();
+                io_buf[cursor] = b[0];
+                io_buf[cursor + 1] = b[1];
+                cursor += 2;
+                if cursor == io_buf.len() {
+                    if let Err(err) = rt.write_vram_bytes(dst_off, io_buf) {
+                        kprintln!("[bmg]  ccs_xmx_gemm=FAIL write B {:?}", err);
+                        return false;
+                    }
+                    dst_off += cursor as u64;
+                    cursor = 0;
+                }
             }
         }
-        let c_ptr = (bar2 + c_vram) as usize as *mut u32;
-        for &(m, n) in &samples {
-            core::ptr::write_volatile(c_ptr.add(m * n_dim + n), 0xDEAD_BEEF);
+        if cursor > 0 {
+            if let Err(err) = rt.write_vram_bytes(dst_off, &io_buf[..cursor]) {
+                kprintln!("[bmg]  ccs_xmx_gemm=FAIL write B tail {:?}", err);
+                return false;
+            }
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let _ = core::ptr::read_volatile(c_ptr);
+    }
+    for &(m, n) in &samples {
+        let elem_off = c_vram + ((m * n_dim + n) * 4) as u64;
+        if let Err(err) = rt.write_vram_u32(elem_off, &[0xDEAD_BEEF]) {
+            kprintln!("[bmg]  ccs_xmx_gemm=FAIL write C sentinel {:?}", err);
+            return false;
+        }
     }
 
     let dims_packed: u32 =
@@ -1411,15 +1504,18 @@ fn run_single_xmx_gemm_case(
     let tele_post = guc::read_gt_freq_telemetry(bar0);
 
     // 3. Verify 32 representative output elements across tile boundaries against exact CPU dot products.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let c_ptr = (bar2 + c_vram) as usize as *const f32;
     let mut max_err: f32 = 0.0;
     for &(m, n) in &samples {
         let mut expected: f32 = 0.0;
         for k in 0..k_dim {
             expected += exact_quarter_f32(gemm_a_q(m, k)) * exact_quarter_f32(gemm_b_q(k, n));
         }
-        let observed = unsafe { core::ptr::read_volatile(c_ptr.add(m * n_dim + n)) };
+        let mut word = [0u32; 1];
+        if let Err(err) = rt.read_vram_u32(c_vram + ((m * n_dim + n) * 4) as u64, &mut word) {
+            kprintln!("[bmg]  ccs_xmx_gemm=FAIL read C {:?}", err);
+            return false;
+        }
+        let observed = f32::from_bits(word[0]);
         let err = if observed >= expected {
             observed - expected
         } else {

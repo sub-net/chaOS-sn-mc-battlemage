@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compile all 11 FLUX.2-klein-4B + Qwen3-4B + AlphaVAE Xe2-HPG (BMG-G31) kernels via `ocloc`
-with the hard ZEBin v1.73 zero-spill, exact GRF, <=32 B inline payload, single-.text gate.
+"""Compile all 14 FLUX.2-klein-4B + Qwen3-4B + AlphaVAE Xe2-HPG (`bmg_g31` / `bmg_g21`) kernels
+via `ocloc` with the hard ZEBin v1.73 zero-spill, exact GRF, <=32 B inline payload, single-.text gate.
 
 Usage:
     ./tools/build_flux2_kernels.py --ssh <build-host> --out-dir /tmp/b70-flux2-fw
+    ./tools/build_flux2_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-flux2-fw
 """
 
 from __future__ import annotations
@@ -140,14 +141,16 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     }
 
 
-def compile_one(cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None) -> None:
+def compile_one(
+    cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None, device: str
+) -> None:
     if ssh_host:
         stem = cl_path.stem
         remote_cl = f"/tmp/b70_f2_{stem}.cl"
         remote_out = f"/tmp/b70_f2_{stem}"
         subprocess.run(["scp", "-q", str(cl_path), f"{ssh_host}:{remote_cl}"], check=True)
         cmd = (
-            f"ocloc compile -file {remote_cl} -device bmg_g31 "
+            f"ocloc compile -file {remote_cl} -device {device} "
             f"-options '{opts}' -output {remote_out} -output_no_suffix && "
             f"rm -f {remote_cl} {remote_out}.gen {remote_out}.spv {remote_out}.dbg"
         )
@@ -164,7 +167,7 @@ def compile_one(cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None) -
                     "-file",
                     str(cl_path),
                     "-device",
-                    "bmg_g31",
+                    device,
                     "-options",
                     opts,
                     "-output",
@@ -179,6 +182,11 @@ def compile_one(cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None) -
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ssh", default=None, help="Compile remotely via SSH host with ocloc")
+    ap.add_argument(
+        "--device",
+        default="bmg_g31",
+        help="ocloc target device (default: bmg_g31; use bmg_g21 for Arc Pro B60/B50/B580)",
+    )
     ap.add_argument("--out-dir", required=True, help="Output directory for verified ZEBin .bin files")
     args = ap.parse_args()
 
@@ -192,7 +200,7 @@ def main() -> int:
     for stem, opts, exp_grf, exp_dpas in FLUX2_KERNELS:
         cl_path = kdir / f"{stem}.cl"
         out_bin = out_dir / f"{stem}.bin"
-        compile_one(cl_path, opts, out_bin, args.ssh)
+        compile_one(cl_path, opts, out_bin, args.ssh, args.device)
         info = parse_zebin_info(out_bin.read_bytes())
         print(
             f"{stem:24s} {info['isa_bytes']:7d} {info['grf_count']:4d} {info['simd_size']:4d} "

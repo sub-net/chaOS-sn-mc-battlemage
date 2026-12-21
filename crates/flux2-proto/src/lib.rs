@@ -11,22 +11,34 @@ pub const MAX_TENSORS: usize = 1024;
 /// Maximum bulk transfer size inside a 64 MiB `ivshmem` window (`BULK_OFFSET = 1 MiB`).
 pub const ICON_BULK_MAX: usize = 32 * 1024 * 1024;
 
-/// Fixed VRAM & GPU VA layout on the 32 GiB Intel Arc Pro B70 (`8086:e223`).
+/// Fixed VRAM & GPU VA layout fitting both 24 GiB Arc Pro B60 (`8086:e211`) and 32 GiB Arc Pro B70
+/// (`8086:e223`), with or without Resizable BAR (256 MiB BAR2 aperture):
 /// - `0x0000_0000..0x0200_0000` (32 MiB): PPGTT, CCS ISA slots (32 x 64 KiB), driver scratch.
-/// - `0x0200_0000..0x0003_8000_0000` (~14 GiB): Packed `CHFLX2B7` weights (~12.2 GiB resident).
-/// - `0x0004_0000_0000..0x0005_0000_0000` (4 GiB): Activation / latent / VAE / descriptor arena.
-pub const VRAM_WEIGHTS_BASE: u64 = 0x0200_0000;
+/// - `0x0200_0000..0x0300_0000` (16 MiB): `DESC_RING` inside 256 MiB BAR2 for zero-DMA `push_op`.
+/// - `0x0400_0000..0x0003_4000_0000` (12.94 GiB): Packed `CHFLX2B7` weights (~12.2 GiB resident).
+/// - `0x0003_4000_0000..0x0003_C000_0000` (2.0 GiB): Activation / latent / VAE scratch arena.
+/// - `0x0003_C000_0000..0x0005_A000_0000` (7.5 GiB): Pre-merged INT8 W8A8 base + `extract_4b` arena.
+/// Total ceiling = 22.5 GiB (leaves >1.3 GiB below Flat CCS + GSM on 24 GiB B60).
+pub const VRAM_DESC_RING_BASE: u64 = 0x0200_0000;
+pub const GPU_VA_DESC_RING_BASE: u64 = 0x0000_001F_0000_0000;
+pub const DESC_RING_BYTES: usize = 16 * 1024 * 1024;
+
+pub const VRAM_WEIGHTS_BASE: u64 = 0x0400_0000;
 pub const GPU_VA_WEIGHTS_BASE: u64 = 0x0000_0010_0000_0000;
+pub const WEIGHTS_ARENA_MAX_BYTES: u64 = VRAM_ACT_BASE - VRAM_WEIGHTS_BASE;
 
-pub const VRAM_ACT_BASE: u64 = 0x0000_0004_0000_0000; // 16 GiB offset
+pub const VRAM_ACT_BASE: u64 = 0x0003_4000_0000; // 13 GiB offset
 pub const GPU_VA_ACT_BASE: u64 = 0x0000_0020_0000_0000;
-pub const ACT_ARENA_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB activation + VAE + desc arena
+pub const ACT_ARENA_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB activation + VAE scratch arena
 
-/// Dedicated 7.5 GiB VRAM arena for pre-merged `extract_4b` LoRA weights (`W_base + A @ B`),
-/// computed once on GPU at `ModelFinalize` (~15 ms) so `extract_4b` runs with zero runtime LoRA overhead.
-pub const VRAM_MERGED_BASE: u64 = 0x0000_0004_8000_0000; // 18 GiB offset
+/// Dedicated 7.5 GiB VRAM arena for pre-merged `extract_4b` LoRA / INT8 W8A8 weights,
+/// computed once on GPU at `ModelFinalize` (~737 ms) so `extract_4b` runs with zero LoRA overhead.
+pub const VRAM_MERGED_BASE: u64 = 0x0003_C000_0000; // 15 GiB offset
 pub const GPU_VA_MERGED_BASE: u64 = 0x0000_0030_0000_0000;
-pub const MERGED_ARENA_BYTES: usize = 7_680 * 1024 * 1024; // 7.5 GiB (2 MiB aligned)
+pub const MERGED_ARENA_BYTES: usize = 7_680 * 1024 * 1024; // 7.5 GiB (ends at 22.5 GiB)
+
+/// Minimum usable GPU VRAM required for the full FLUX.2-klein-4B + AlphaVAE layout (22.5 GiB).
+pub const MIN_USABLE_VRAM_BYTES: u64 = VRAM_MERGED_BASE + MERGED_ARENA_BYTES as u64;
 
 /// Kernel slot indices inside `CcsRuntime` (`0..14`).
 pub mod kslot {
@@ -258,3 +270,28 @@ pub const MAX_CONCEPT_TOKENS: usize = 64;
 pub const MAX_REFS: usize = 3;
 /// Text sequence length fixed by `Flux2KleinPipeline` (`max_length = 512`).
 pub const TXT_SEQ_LEN: usize = 512;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_layout_fits_24gib_b60_without_rebar() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        const HUGE_2M: u64 = 2 * MIB;
+
+        // DESC_RING must stay inside the 256 MiB non-ReBAR BAR2 CPU aperture.
+        assert!(VRAM_DESC_RING_BASE + DESC_RING_BYTES as u64 <= 256 * MIB);
+        assert!(VRAM_DESC_RING_BASE + DESC_RING_BYTES as u64 <= VRAM_WEIGHTS_BASE);
+        // Regions must be 2 MiB aligned and strictly non-overlapping.
+        assert_eq!(VRAM_DESC_RING_BASE % HUGE_2M, 0);
+        assert_eq!(VRAM_WEIGHTS_BASE % HUGE_2M, 0);
+        assert_eq!(VRAM_ACT_BASE % HUGE_2M, 0);
+        assert_eq!(VRAM_MERGED_BASE % HUGE_2M, 0);
+        assert!(WEIGHTS_ARENA_MAX_BYTES >= 12 * GIB + 512 * MIB);
+        assert!(VRAM_ACT_BASE + ACT_ARENA_BYTES as u64 <= VRAM_MERGED_BASE);
+        // Must leave >= 1 GiB headroom below 24 GiB for Xe2 Flat CCS + GSM + DSM.
+        assert!(MIN_USABLE_VRAM_BYTES <= 23 * GIB);
+    }
+}

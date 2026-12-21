@@ -1,15 +1,18 @@
-//! Typed Xe2 (`bmg_g31`) GPU kernel dispatch helpers and VRAM activation arena map.
+//! Typed Xe2 (`bmg_g21` / `bmg_g31`) GPU kernel dispatch helpers and VRAM activation arena map.
 
 use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep, DispatchParams};
 use chaos::time;
-use flux2_proto::{GPU_VA_ACT_BASE, VRAM_ACT_BASE, kslot};
+use flux2_proto::{
+    DESC_RING_BYTES, GPU_VA_ACT_BASE, GPU_VA_DESC_RING_BASE, VRAM_ACT_BASE, VRAM_DESC_RING_BASE,
+    kslot,
+};
 
 pub const MAX_POLLS: u32 = 500_000_000;
 
 /// Offsets inside the 2 GiB VRAM activation arena (`VRAM_ACT_BASE` / `GPU_VA_ACT_BASE`).
+/// Note: `DESC_RING` moved to `VRAM_DESC_RING_BASE` (`0x0200_0000`, inside 256 MiB BAR2).
 pub mod act {
     // Persistent per-request buffers
-    pub const DESC_RING: u64 = 0x0000_0000; // 16 MiB (131,072 x 128 B descriptors)
     pub const POS_EMBEDS: u64 = 0x0100_0000; // 16 MiB ([512, 7680] BF16)
     pub const NEG_EMBEDS: u64 = 0x0200_0000; // 16 MiB ([512, 7680] BF16)
     pub const REF_LATENTS: u64 = 0x0300_0000; // 16 MiB (3 x 4 MiB slots)
@@ -111,11 +114,11 @@ pub fn inline_ptr(va: u64) -> [u32; 8] {
     [va as u32, (va >> 32) as u32, 0, 0, 0, 0, 0, 0]
 }
 
-/// Command batch builder over the VRAM descriptor ring (`act::DESC_RING`).
+/// Command batch builder over the BAR2-visible VRAM descriptor ring (`VRAM_DESC_RING_BASE`).
 /// Queues up to `MAX_CHAIN` walkers and flushes them in a single hardware CCS0 batch + fence.
 pub const MAX_CHAIN: usize = 64;
 const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
-const DESC_RING_MASK: u64 = (16 * 1024 * 1024 / DESC_STRIDE) - 1;
+const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
 
 pub struct GpuExec<'a> {
     pub rt: &'a mut CcsRuntime,
@@ -162,18 +165,19 @@ impl<'a> GpuExec<'a> {
         }
         let idx = self.desc_cursor & DESC_RING_MASK;
         self.desc_cursor = self.desc_cursor.wrapping_add(1);
-        let off = act::DESC_RING + idx * DESC_STRIDE;
+        let off = idx * DESC_STRIDE;
 
         let mut raw = [0u8; 128];
         for (i, &w) in desc.iter().take(16).enumerate() {
             raw[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
-        self.rt.write_vram_bytes(act_vram(off), &raw[..desc.len() * 8])?;
+        self.rt
+            .write_vram_bytes(VRAM_DESC_RING_BASE + off, &raw[..desc.len() * 8])?;
 
         self.steps[self.step_count] = ChainStep {
             slot,
             num_groups,
-            inline_data: inline_ptr(act_va(off)),
+            inline_data: inline_ptr(GPU_VA_DESC_RING_BASE + off),
             indirect_data: &[],
         };
         self.step_count += 1;
@@ -191,17 +195,18 @@ impl<'a> GpuExec<'a> {
         self.flush()?;
         let idx = self.desc_cursor & DESC_RING_MASK;
         self.desc_cursor = self.desc_cursor.wrapping_add(1);
-        let off = act::DESC_RING + idx * DESC_STRIDE;
+        let off = idx * DESC_STRIDE;
         let mut raw = [0u8; 128];
         for (i, &w) in desc.iter().take(16).enumerate() {
             raw[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
-        self.rt.write_vram_bytes(act_vram(off), &raw[..desc.len() * 8])?;
+        self.rt
+            .write_vram_bytes(VRAM_DESC_RING_BASE + off, &raw[..desc.len() * 8])?;
         self.rt.dispatch(
             slot,
             &DispatchParams {
                 num_groups,
-                inline_data: inline_ptr(act_va(off)),
+                inline_data: inline_ptr(GPU_VA_DESC_RING_BASE + off),
                 indirect_data: &[],
                 max_polls: MAX_POLLS,
             },

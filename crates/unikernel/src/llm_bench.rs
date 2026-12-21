@@ -17,8 +17,58 @@ use crate::b70_proto::{SLOT_FLASH_ATTN, SLOT_RMSNORM_ROPE, SLOT_W8A16_GEMV};
 /// VRAM and GPU VA bases (2 MiB aligned, clear of `0x0200_0000..0x0A00_0000` XMX GEMM arena).
 const VRAM_LLM_ARENA_BASE: u64 = 0x0C00_0000; // 192 MiB offset into 32 GiB VRAM
 const GPU_VA_LLM_ARENA_BASE: u64 = 0x0000_0006_0000_0000;
-const VRAM_KV_POOL_BASE: u64 = 0x1000_0000; // 256 MiB offset into 32 GiB VRAM
+const VRAM_KV_POOL_BASE: u64 = 0x1000_0000; // 256 MiB offset (above non-ReBAR BAR2; uses BCS0 DMA!)
 const GPU_VA_KV_POOL_BASE: u64 = 0x0000_0008_0000_0000;
+
+/// Static 64 KiB BSS staging buffer for VRAM uploads/readbacks (ReBAR and non-ReBAR safe).
+static mut LLM_IO_BUF: [u8; 65_536] = [0u8; 65_536];
+
+fn write_vram_u16_gen(
+    rt: &mut CcsRuntime,
+    vram_off: u64,
+    count: usize,
+    mut f: impl FnMut(usize) -> u16,
+) -> bool {
+    let buf = unsafe { &mut *(&raw mut LLM_IO_BUF) };
+    let max_elems = buf.len() / 2;
+    let mut idx = 0usize;
+    while idx < count {
+        let chunk = (count - idx).min(max_elems);
+        for i in 0..chunk {
+            let b = f(idx + i).to_le_bytes();
+            buf[i * 2] = b[0];
+            buf[i * 2 + 1] = b[1];
+        }
+        if rt
+            .write_vram_bytes(vram_off + (idx * 2) as u64, &buf[..chunk * 2])
+            .is_err()
+        {
+            return false;
+        }
+        idx += chunk;
+    }
+    true
+}
+
+fn read_vram_u16_row(rt: &mut CcsRuntime, vram_off: u64, out: &mut [u16]) -> bool {
+    let buf = unsafe { &mut *(&raw mut LLM_IO_BUF) };
+    let max_elems = buf.len() / 2;
+    let mut idx = 0usize;
+    while idx < out.len() {
+        let chunk = (out.len() - idx).min(max_elems);
+        if rt
+            .read_vram_bytes(vram_off + (idx * 2) as u64, &mut buf[..chunk * 2])
+            .is_err()
+        {
+            return false;
+        }
+        for i in 0..chunk {
+            out[idx + i] = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+        }
+        idx += chunk;
+    }
+    true
+}
 
 /// IEEE-754 binary16 -> binary32 conversion (`no_std`).
 #[inline]
@@ -180,30 +230,18 @@ pub fn run_boot_rmsnorm_rope_parity(rt: &mut CcsRuntime, bin: &[u8]) -> bool {
     let w_va = x_va + X_BYTES as u64;
     let y_va = w_va + W_BYTES as u64;
 
-    let bar2 = rt.bar2_addr();
     let x_val = |row: usize, col: usize| -> f32 {
         let idx = ((row * 37 + col * 13) & 7) as i32 - 4;
         (idx as f32) * 0.25 + 0.125
     };
     let w_val = |col: usize| -> f32 { 0.75 + (((col * 5) & 3) as f32) * 0.125 };
 
-    unsafe {
-        let xp = (bar2 + x_vram) as usize as *mut u16;
-        for r in 0..M {
-            for c in 0..H {
-                core::ptr::write_volatile(xp.add(r * H + c), f32_to_f16(x_val(r, c)));
-            }
-        }
-        let wp = (bar2 + w_vram) as usize as *mut u16;
-        for c in 0..H {
-            core::ptr::write_volatile(wp.add(c), f32_to_f16(w_val(c)));
-        }
-        let yp = (bar2 + y_vram) as usize as *mut u16;
-        for i in 0..(Y_BYTES / 2) {
-            core::ptr::write_volatile(yp.add(i), 0x7E00); // FP16 NaN sentinel
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let _ = core::ptr::read_volatile(yp);
+    if !write_vram_u16_gen(rt, x_vram, M * H, |i| f32_to_f16(x_val(i / H, i % H)))
+        || !write_vram_u16_gen(rt, w_vram, H, |c| f32_to_f16(w_val(c)))
+        || !write_vram_u16_gen(rt, y_vram, Y_BYTES / 2, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_rmsnorm_rope=FAIL vram write");
+        return false;
     }
 
     let dims = pack_rmsnorm_rope_dims(H as u32, HEAD_DIM as u32);
@@ -244,10 +282,13 @@ pub fn run_boot_rmsnorm_rope_parity(rt: &mut CcsRuntime, bin: &[u8]) -> bool {
     }
 
     // Verify exact CPU reference on rows 0, 17, 63 across heads 0, 15, 31.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let yp = (bar2 + y_vram) as usize as *const u16;
+    let mut row_buf = [0u16; H];
     let mut max_err: f32 = 0.0;
     for &row in &[0usize, 17, 63] {
+        if !read_vram_u16_row(rt, y_vram + (row * H * 2) as u64, &mut row_buf) {
+            kprintln!("[bmg]  ccs_rmsnorm_rope=FAIL vram read row={}", row);
+            return false;
+        }
         let mut sum_sq = 0.0f32;
         for c in 0..H {
             let v = f16_to_f32(f32_to_f16(x_val(row, c)));
@@ -269,8 +310,8 @@ pub fn run_boot_rmsnorm_rope_parity(rt: &mut CcsRuntime, bin: &[u8]) -> bool {
                 let (s, c) = f32_sincos(pos * freq);
                 let exp_i = a * c - b * s;
                 let exp_j = a * s + b * c;
-                let obs_i = f16_to_f32(unsafe { core::ptr::read_volatile(yp.add(row * H + h_off + i)) });
-                let obs_j = f16_to_f32(unsafe { core::ptr::read_volatile(yp.add(row * H + h_off + j)) });
+                let obs_i = f16_to_f32(row_buf[h_off + i]);
+                let obs_j = f16_to_f32(row_buf[h_off + j]);
                 let ei = f32_abs(obs_i - exp_i);
                 let ej = f32_abs(obs_j - exp_j);
                 if ei > max_err {
@@ -374,24 +415,28 @@ pub fn run_boot_w8a16_gemv_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, bin: &[
         if (n & 1) == 0 { 0.015_625 } else { 0.031_25 } // 1/64 or 1/32 (exact powers of two)
     };
 
-    let bar2 = rt.bar2_addr();
     let kb_tot = K / 32;
     let n_blks = N / 16;
-    unsafe {
-        let xp = (bar2 + x_vram) as usize as *mut u16;
-        for m in 0..MAX_M {
-            for k in 0..K {
-                let v = (x_q(m, k) as f32) * 0.25;
-                core::ptr::write_volatile(xp.add(m * K + k), f32_to_f16(v));
-            }
-        }
-        // Write N FP32 weight scales at [0..N), followed by VNNI tiles [N/16, K/32, 128] u32.
-        let wp_f32 = (bar2 + w_vram) as usize as *mut f32;
+    if !write_vram_u16_gen(rt, x_vram, MAX_M * K, |i| {
+        f32_to_f16((x_q(i / K, i % K) as f32) * 0.25)
+    }) {
+        kprintln!("[bmg]  ccs_w8a16_gemv=FAIL write X");
+        return false;
+    }
+    // Write N FP32 weight scales at [0..N), followed by VNNI tiles [N/16, K/32, 128] u32.
+    {
+        let buf = unsafe { &mut *(&raw mut LLM_IO_BUF) };
         for n in 0..N {
-            core::ptr::write_volatile(wp_f32.add(n), scale_for_col(n));
+            let b = scale_for_col(n).to_le_bytes();
+            buf[n * 4..n * 4 + 4].copy_from_slice(&b);
         }
-        let wp_u32 = (bar2 + w_vram + (N * 4) as u64) as usize as *mut u32;
+        if rt.write_vram_bytes(w_vram, &buf[..N * 4]).is_err() {
+            kprintln!("[bmg]  ccs_w8a16_gemv=FAIL write scales");
+            return false;
+        }
+        let vnni_base = w_vram + (N * 4) as u64;
         for nb in 0..n_blks {
+            let nb_word_base = w8a16_vnni_word_offset(nb, 0, kb_tot, 0, 0);
             for kb in 0..kb_tot {
                 let k0 = kb * 32;
                 for q in 0..8usize {
@@ -404,20 +449,25 @@ pub fn run_boot_w8a16_gemv_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, bin: &[
                             w_i8(col, kq + 2),
                             w_i8(col, kq + 3),
                         );
-                        let off = w8a16_vnni_word_offset(nb, kb, kb_tot, q, lane);
-                        core::ptr::write_volatile(wp_u32.add(off), word);
+                        let rel = w8a16_vnni_word_offset(nb, kb, kb_tot, q, lane) - nb_word_base;
+                        buf[rel * 4..rel * 4 + 4].copy_from_slice(&word.to_le_bytes());
                     }
                 }
             }
+            if rt
+                .write_vram_bytes(vnni_base + (nb_word_base * 4) as u64, &buf[..kb_tot * 128 * 4])
+                .is_err()
+            {
+                kprintln!("[bmg]  ccs_w8a16_gemv=FAIL write VNNI nb={}", nb);
+                return false;
+            }
         }
-        let y1p = (bar2 + y1_vram) as usize as *mut u16;
-        let y8p = (bar2 + y8_vram) as usize as *mut u16;
-        for i in 0..(Y_BYTES / 2) {
-            core::ptr::write_volatile(y1p.add(i), 0x7E00);
-            core::ptr::write_volatile(y8p.add(i), 0x7E00);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let _ = core::ptr::read_volatile(y1p);
+    }
+    if !write_vram_u16_gen(rt, y1_vram, Y_BYTES / 2, |_| 0x7E00)
+        || !write_vram_u16_gen(rt, y8_vram, Y_BYTES / 2, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_w8a16_gemv=FAIL write Y sentinels");
+        return false;
     }
 
     let make_params = |m: usize, y_va_dst: u64| DispatchParams {
@@ -478,14 +528,15 @@ pub fn run_boot_w8a16_gemv_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, bin: &[
     let tele = guc::read_gt_freq_telemetry(bar0);
 
     // 1. Strict M=1 vs M=8 row-0 bit-exact invariance across ALL 4096 output columns!
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let y1p = (bar2 + y1_vram) as usize as *const u16;
-    let y8p = (bar2 + y8_vram) as usize as *const u16;
+    let mut y1_row0 = [0u16; N];
+    let mut y8_row = [0u16; N];
+    if !read_vram_u16_row(rt, y1_vram, &mut y1_row0) || !read_vram_u16_row(rt, y8_vram, &mut y8_row) {
+        kprintln!("[bmg]  ccs_w8a16_gemv=FAIL vram read Y");
+        return false;
+    }
     let mut m1_vs_m8_diffs: u32 = 0;
     for col in 0..N {
-        let b1 = unsafe { core::ptr::read_volatile(y1p.add(col)) };
-        let b8 = unsafe { core::ptr::read_volatile(y8p.add(col)) };
-        if b1 != b8 {
+        if y1_row0[col] != y8_row[col] {
             m1_vs_m8_diffs += 1;
         }
     }
@@ -500,13 +551,17 @@ pub fn run_boot_w8a16_gemv_bench(rt: &mut CcsRuntime, bar0: &MmioRegion, bin: &[
     // 2. Exact CPU dot-product parity across rows 0..8 and sample columns.
     let mut max_err: f32 = 0.0;
     for m in 0..MAX_M {
+        if !read_vram_u16_row(rt, y8_vram + (m * N * 2) as u64, &mut y8_row) {
+            kprintln!("[bmg]  ccs_w8a16_gemv=FAIL vram read Y8 m={}", m);
+            return false;
+        }
         for &col in &[0usize, 1, 15, 16, 63, 255, 1024, 2049, 4095] {
             let mut dot: i32 = 0;
             for k in 0..K {
                 dot += (x_q(m, k) as i32) * (w_i8(col, k) as i32);
             }
             let expected = (dot as f32) * 0.25 * scale_for_col(col);
-            let observed = f16_to_f32(unsafe { core::ptr::read_volatile(y8p.add(m * N + col)) });
+            let observed = f16_to_f32(y8_row[col]);
             let err = f32_abs(observed - expected);
             if err > max_err {
                 max_err = err;
@@ -635,31 +690,24 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
         }
     };
 
-    let bar2 = rt.bar2_addr();
-    unsafe {
-        let qp = (bar2 + q_vram) as usize as *mut u16;
-        for hq in 0..HQ {
-            for d in 0..D {
-                core::ptr::write_volatile(qp.add(hq * D + d), f32_to_f16(q_fn(hq, d)));
-            }
-        }
-        let kp = (bar2 + kv_vram) as usize as *mut u16;
-        let vp = (bar2 + kv_vram + (KV_TOTAL_BYTES / 2) as u64) as usize as *mut u16;
-        for t in 0..T {
-            for hkv in 0..HKV {
-                let base = (t * HKV + hkv) * D;
-                for d in 0..D {
-                    core::ptr::write_volatile(kp.add(base + d), f32_to_f16(k_fn(t, hkv, d)));
-                    core::ptr::write_volatile(vp.add(base + d), f32_to_f16(v_fn(t, hkv, d)));
-                }
-            }
-        }
-        let op = (bar2 + o_vram) as usize as *mut u16;
-        for i in 0..(HQ * D) {
-            core::ptr::write_volatile(op.add(i), 0x7E00);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let _ = core::ptr::read_volatile(op);
+    // Populate Q (low VRAM), K & V (at 256+ MiB KV pool -> exercises BCS0 DMA without ReBAR!), and O sentinel.
+    let kv_elems = T * HKV * D;
+    let v_vram = kv_vram + (KV_TOTAL_BYTES / 2) as u64;
+    if !write_vram_u16_gen(rt, q_vram, HQ * D, |i| f32_to_f16(q_fn(i / D, i % D)))
+        || !write_vram_u16_gen(rt, kv_vram, kv_elems, |i| {
+            let t = i / (HKV * D);
+            let rem = i % (HKV * D);
+            f32_to_f16(k_fn(t, rem / D, rem % D))
+        })
+        || !write_vram_u16_gen(rt, v_vram, kv_elems, |i| {
+            let t = i / (HKV * D);
+            let rem = i % (HKV * D);
+            f32_to_f16(v_fn(t, rem / D, rem % D))
+        })
+        || !write_vram_u16_gen(rt, o_vram, HQ * D, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_flash_attn=FAIL vram write");
+        return false;
     }
 
     let params = DispatchParams {
@@ -698,8 +746,11 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
     }
 
     // Verify exact CPU FP32 online-softmax attention parity across 5 heads spanning all 4 KV groups.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let op = (bar2 + o_vram) as usize as *const u16;
+    let mut o_all = [0u16; HQ * D];
+    if !read_vram_u16_row(rt, o_vram, &mut o_all) {
+        kprintln!("[bmg]  ccs_flash_attn=FAIL vram read O");
+        return false;
+    }
     const SCALE_LOG2E: f32 = 0.088_388_35 * 1.442_695;
     let mut max_err: f32 = 0.0;
     for &hq in &[0usize, 7, 15, 24, 31] {
@@ -736,7 +787,7 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
         let inv_l = 1.0 / l_sum;
         for d in 0..D {
             let exp = ov[d] * inv_l;
-            let obs = f16_to_f32(unsafe { core::ptr::read_volatile(op.add(hq * D + d)) });
+            let obs = f16_to_f32(o_all[hq * D + d]);
             let err = f32_abs(obs - exp);
             if err > max_err {
                 max_err = err;
@@ -758,7 +809,7 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
     }
 
     kprintln!(
-        "[bmg]  ccs_flash_attn=OK T={} Hq={} Hkv={} D={} isa={}B grf={} spill={} best_dt={}us kv_pages=2x2MiB(reclaimed) max_err_milli={}",
+        "[bmg]  ccs_flash_attn=OK T={} Hq={} Hkv={} D={} isa={}B grf={} spill={} best_dt={}us kv_pages=2x2MiB(reclaimed) max_err_milli={} dma_ops={} dma_bytes={}",
         T,
         HQ,
         HKV,
@@ -767,7 +818,9 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
         ze.grf_count,
         ze.spill_mem_size,
         best_ns / 1_000,
-        (max_err * 1000.0) as u32
+        (max_err * 1000.0) as u32,
+        rt.bcs_dma_ops(),
+        rt.bcs_dma_bytes()
     );
     true
 }

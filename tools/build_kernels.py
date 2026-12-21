@@ -173,7 +173,11 @@ def compile_remote(host: str, src: Path, dst_bin: Path, opts: str, device: str) 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", required=True, help="Output directory for compiled *.bin ZEBins")
-    ap.add_argument("--device", default="bmg_g31", help="ocloc target device (default: bmg_g31)")
+    ap.add_argument(
+        "--device",
+        default="bmg_g31",
+        help="ocloc target device (default: bmg_g31; use bmg_g21 for Arc Pro B60/B50/B580)",
+    )
     ap.add_argument("--ssh", default="", help="Optional remote host with ocloc (e.g. gpu04)")
     args = ap.parse_args()
 

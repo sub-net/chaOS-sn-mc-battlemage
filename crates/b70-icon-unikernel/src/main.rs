@@ -2,8 +2,8 @@
 #![no_main]
 
 //! `b70-icon-unikernel`: chaOS Ring-0 PVH unikernel serving FLUX.2-klein-base-4B + AlphaVAE
-//! (4-channel native RGBA) on Intel Arc Pro B70 (32 GiB VRAM, `BMG-G31`)
-//! over lock-free `ivshmem-plain` IPC.
+//! (4-channel native RGBA) on Intel Arc Pro B60 (24 GiB, `BMG-G21`, with or without ReBAR) and
+//! Intel Arc Pro B70 (32 GiB, `BMG-G31`) over lock-free `ivshmem-plain` IPC.
 
 mod dit;
 mod gpu_ops;
@@ -24,11 +24,12 @@ use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use flux2_proto::{
     ACT_ARENA_BYTES, CMD_CONCEPT_PROBE, CMD_DENOISE_AND_DECODE, CMD_ENCODE_TEXT, CMD_HEALTH,
-    CMD_VAE_ENCODE_REF, FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK, FLAG_DO_CFG, FLAG_HICACHE,
-    FLAG_LIMITED_CFG, FLAG_USE_EXTRACT_LORA, FLAG_USE_INT8, Flux2Header, GPU_VA_ACT_BASE,
-    GPU_VA_MERGED_BASE, GPU_VA_WEIGHTS_BASE, HEADER_BYTES, ICON_BULK_MAX, MAX_CONCEPT_TOKENS,
-    MAX_REFS, MERGED_ARENA_BYTES, TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_MERGED_BASE, VRAM_WEIGHTS_BASE,
-    kslot,
+    CMD_VAE_ENCODE_REF, DESC_RING_BYTES, FLAG_APG, FLAG_CFG_ZERO_STAR, FLAG_CONCEPT_MASK,
+    FLAG_DO_CFG, FLAG_HICACHE, FLAG_LIMITED_CFG, FLAG_USE_EXTRACT_LORA, FLAG_USE_INT8, Flux2Header,
+    GPU_VA_ACT_BASE, GPU_VA_DESC_RING_BASE, GPU_VA_MERGED_BASE, GPU_VA_WEIGHTS_BASE, HEADER_BYTES,
+    ICON_BULK_MAX, MAX_CONCEPT_TOKENS, MAX_REFS, MERGED_ARENA_BYTES, MIN_USABLE_VRAM_BYTES,
+    TXT_SEQ_LEN, VRAM_ACT_BASE, VRAM_DESC_RING_BASE, VRAM_MERGED_BASE, VRAM_WEIGHTS_BASE,
+    WEIGHTS_ARENA_MAX_BYTES, kslot,
 };
 
 use crate::dit::{DenoiseConfig, Int8WeightsTable};
@@ -388,16 +389,53 @@ impl Module for B70IconModule {
         };
 
         let bar2 = match probed.bar2 {
-            Some(b) if b.size >= 24 * 1024 * 1024 * 1024 => b,
+            Some(b) if b.addr != 0 && b.size >= 64 * 1024 * 1024 => b,
             _ => {
-                kprintln!("[gpu]  FATAL: BAR2 ReBAR < 24 GiB");
+                kprintln!("[gpu]  FATAL: BAR2 LMEMBAR missing or < 64 MiB");
                 loop {
                     core::hint::spin_loop();
                 }
             }
         };
-        let vram_bytes = gpu::infer_vram_bytes(probed.pci.device_id, probed.bar2);
-        let vram_total_mib = (vram_bytes / (1024 * 1024)) as u32;
+        let vram = probed.vram;
+        let vram_bytes = vram.total_bytes;
+        let vram_total_mib = (vram.total_bytes / (1024 * 1024)) as u32;
+        let mut cpu_bar2_size = vram.cpu_visible_bytes;
+        if let Some(cmd) = ctx.cmdline {
+            for tok in cmd.split_ascii_whitespace() {
+                if let Some(val) = tok.strip_prefix("bmg_bar2_mib=") {
+                    if let Ok(mib) = val.parse::<u64>() {
+                        let cap = mib.saturating_mul(1024 * 1024);
+                        if cap >= 64 * 1024 * 1024 && cap < cpu_bar2_size {
+                            cpu_bar2_size = cap;
+                            kprintln!(
+                                "[gpu]  BAR2 CPU aperture capped to {} MiB (forced non-ReBAR test; hw BAR2={} MiB)",
+                                mib,
+                                bar2.size / (1024 * 1024)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        kprintln!(
+            "[vram] total={} MiB usable={} MiB bar2_cpu={} MiB gsm_base={:#x} rebar={}",
+            vram.total_bytes / (1024 * 1024),
+            vram.usable_bytes / (1024 * 1024),
+            cpu_bar2_size / (1024 * 1024),
+            vram.gsm_base,
+            cpu_bar2_size >= vram.usable_bytes
+        );
+        if vram.usable_bytes < MIN_USABLE_VRAM_BYTES {
+            kprintln!(
+                "[vram] FATAL: usable VRAM {} MiB < required {} MiB",
+                vram.usable_bytes / (1024 * 1024),
+                MIN_USABLE_VRAM_BYTES / (1024 * 1024)
+            );
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         let bar0 = unsafe { MmioRegion::new(probed.bar0.addr as usize, probed.bar0.size as usize) };
 
         // Boot GuC, enable all 4 BMG compute slices -> CCS0, boost GT to fused RP0 (~2800 MHz)
@@ -462,7 +500,7 @@ impl Module for B70IconModule {
             pre_f.rp0_mhz
         );
 
-        let ppgtt = match unsafe { Ppgtt::new_in_vram(bar2.addr, bar2.size, VRAM_PPGTT_BASE) } {
+        let ppgtt = match unsafe { Ppgtt::new_in_vram(bar2.addr, cpu_bar2_size, VRAM_PPGTT_BASE) } {
             Ok(p) => p,
             Err(e) => {
                 kprintln!("[mmu]  FATAL Ppgtt::new_in_vram: {:?}", e);
@@ -503,11 +541,13 @@ impl Module for B70IconModule {
             CcsRuntime::new(
                 bar0,
                 bar2.addr,
-                bar2.size,
+                cpu_bar2_size,
+                vram.usable_bytes,
                 &mut ctx.dma,
                 ctb,
                 ppgtt,
                 ccs_lrc,
+                Some(bcs_lrc),
                 500_000,
             )
         } {
@@ -527,7 +567,13 @@ impl Module for B70IconModule {
             }
         }
 
-        // Map 2 GiB activation arena + 7.5 GiB pre-merged LoRA weight arena upfront (2 MiB PPGTT huge pages).
+        // Map 16 MiB BAR2-visible descriptor ring + 2 GiB activation + 7.5 GiB pre-merged LoRA arenas.
+        if let Err(e) = rt.map_vram_region(GPU_VA_DESC_RING_BASE, VRAM_DESC_RING_BASE, DESC_RING_BYTES, true) {
+            kprintln!("[mmu]  FATAL mapping descriptor ring: {:?}", e);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         if let Err(e) = rt.map_vram_region(GPU_VA_ACT_BASE, VRAM_ACT_BASE, ACT_ARENA_BYTES, true) {
             kprintln!("[mmu]  FATAL mapping activation arena: {:?}", e);
             loop {
@@ -541,8 +587,9 @@ impl Module for B70IconModule {
             }
         }
         kprintln!(
-            "[mmu]  mapped 2 GiB act + 7.5 GiB merged-LoRA arenas (PT pages={})",
-            rt.pt_pages_used()
+            "[mmu]  mapped 16 MiB desc + 2 GiB act + 7.5 GiB merged-LoRA arenas (PT pages={}, bcs_dma={})",
+            rt.pt_pages_used(),
+            rt.has_bcs_dma()
         );
 
         let shm: &'static ShmLayout = match ctx.ivshmem {
@@ -567,7 +614,7 @@ impl Module for B70IconModule {
             probed.media_gmd.map_or(0, |m| m.raw),
             probed.bar0.addr,
             bar2.addr,
-            bar2.size,
+            cpu_bar2_size,
         );
         shm.set_guest_state(GuestState::Ready);
         kprintln!("[ipc]  ivshmem READY (vram={} MiB); entering service loop", vram_total_mib);
@@ -606,19 +653,28 @@ impl Module for B70IconModule {
                     let total_bytes = rd_u64(&msg.payload, 0);
                     let aligned = (total_bytes as usize).div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024);
                     kprintln!("[mdl]  ModelInit {} MiB (aligned {} MiB)", total_bytes / (1024 * 1024), aligned / (1024 * 1024));
-                    match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
-                        Ok(()) => {
-                            weights_mapped_bytes = aligned as u64;
-                            merged_bytes = 0;
-                            unsafe {
-                                *(&raw mut MODEL_HDR) = None;
-                                *(&raw mut INT8_TBL) = None;
+                    if (aligned as u64) > WEIGHTS_ARENA_MAX_BYTES {
+                        kprintln!(
+                            "[mdl]  ERROR: model {} MiB exceeds weights arena {} MiB",
+                            aligned / (1024 * 1024),
+                            WEIGHTS_ARENA_MAX_BYTES / (1024 * 1024)
+                        );
+                        Message::new(MsgType::ErrorResponse, msg.seq, &[1])
+                    } else {
+                        match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
+                            Ok(()) => {
+                                weights_mapped_bytes = aligned as u64;
+                                merged_bytes = 0;
+                                unsafe {
+                                    *(&raw mut MODEL_HDR) = None;
+                                    *(&raw mut INT8_TBL) = None;
+                                }
+                                Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
-                            Message::new(MsgType::ModelAck, msg.seq, &[])
-                        }
-                        Err(e) => {
-                            kprintln!("[mdl]  map_vram_region failed: {:?}", e);
-                            Message::new(MsgType::ErrorResponse, msg.seq, &[1])
+                            Err(e) => {
+                                kprintln!("[mdl]  map_vram_region failed: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[1])
+                            }
                         }
                     }
                 }
