@@ -1,6 +1,7 @@
 # chaOS-sn-mc-battlemage
 
-Bare-metal Ring-0 inference and compute module built on [chaOS](https://git.exil.es/chaos/chaOS) for Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPUs — specifically **Intel Arc Pro B70 32 GB** (`8086:e223`, 32 Xe2-cores / 256 XMX engines, `183.5 TFLOPS` FP16 XMX peak, `608 GB/s` GDDR6) — on Proxmox VE.
+Bare-metal Ring-0 inference and compute module on [chaOS](https://git.exil.es/chaos/chaOS) for Intel Arc Battlemage GPUs on Proxmox VE.
+Supports **Intel Arc Pro B70 32 GB** (`BMG-G31`, `8086:e223`, `183.5 TFLOPS` FP16 XMX, `608 GB/s`) and **Intel Arc Pro B60 24 GB** (`BMG-G21`, `8086:e211`, with or without ReBAR).
 
 ## Live Measured Silicon Benchmarks (`v0.6.0`, `1x Intel Arc Pro B70 32 GB`)
 
@@ -33,8 +34,8 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/unikernel/` — `chaos-sn-mc-battlemage` `chaOS` module (`BOOTX64.EFI` / PVH ELF): BAR0 + BAR2 probe, GuC v70.72.1 boot, 4-cslice CCS0 routing, 5-level 2 MiB PPGTT, boot parity/benchmark suite (`llm_bench.rs`), and L2 `0x88B5` + `ivshmem` service loop.
 - `crates/inference/` — `#![no_std]` Ring-0 2 MiB Unified Paged KV Pool (`PagedKvPool`), INT8 VNNI weight packers, and inline-data ABI encoders.
 - `crates/host-proxy/` — Linux host tool (`status`, `ping`, `shutdown`) sharing `chaos-ipc` over `/dev/shm`.
-- `crates/flux2-proto/` — `#![no_std]` packed weight format (`CHFLX2B7` v1), 32 GiB VRAM layout constants, and `ivshmem` RPC payloads for FLUX.2-klein-base-4B + AlphaVAE.
-- `crates/b70-icon-unikernel/` — Ring-0 PVH ELF unikernel that runs Qwen3-4B (27-layer text encoder), FLUX.2-klein-base-4B (5 double + 20 single MMDiT blocks with true CFG and `extract_4b` LoRA), and 4-channel AlphaVAE (`512x512` native 32-bit RGBA) directly on `BMG-G31` (`15.0 GiB / 32 GiB` VRAM resident).
+- `crates/flux2-proto/` — `#![no_std]` `CHFLX2B7` weight format, 22.5 GiB VRAM map (24 GiB B60 and 32 GiB B70), and `ivshmem` RPC types.
+- `crates/b70-icon-unikernel/` — Ring-0 PVH unikernel for Qwen3-4B, FLUX.2-klein-base-4B, and AlphaVAE on B60 (`BMG-G21`) and B70 (`BMG-G31`), with or without ReBAR.
 - `crates/b70-icon-proxy/` — Linux IPv6 HTTP/PNG host proxy (`GET /healthz`, `POST /v1/icon/generate`, `POST /v1/icon/mask`) over lock-free `ivshmem-plain`.
 - `kernels/` — 7 clean-room MIT Xe2-HPG (`bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `flash_attn_decode`, `eco_step`, `ai_flow`, `vecadd`).
 - `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
@@ -55,15 +56,26 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 | 16-step `CFG=4.0` RGB part mask (`mode=edit`, `INT8 W8A8`, default) | **`8.05–9.01 s`** | **`5.90x` faster than v1 (`47.5 s`)** (`use_int8=false` BF16: `10.0–10.8 s`) |
 | `ConceptAttention` RGB part mask (`mode=concept`) | **`1.37 s`** | **`34.7x` faster than v1** (`321 ms` GPU probe + bilateral upsample) |
 
+## Intel Arc Pro B60 Without ReBAR (`256 MiB` BAR2)
+
+Both unikernels run on the 24 GiB Intel Arc Pro B60 (`BMG-G21`, `8086:e211`) without ReBAR.
+
+- **VRAM bounds:** `chaos-drv-bmg` reads `GSMBASE` (`0x108100`) to cap usable VRAM below Flat CCS and stolen memory.
+- **High-VRAM DMA:** `CcsRuntime` routes transfers above `256 MiB` over `BCS0` (`XY_FAST_COPY_BLT`) through a 2 MiB staging buffer.
+- **24 GiB FLUX.2 layout:** `DESC_RING` (`16 MiB`) sits at `0x0200_0000` inside BAR2, and all arenas fit under `22.5 GiB`.
+- **Small-BAR test:** Pass `bmg_bar2_mib=256` on PVH cmdline, or stage `/EFI/INTEL/bar2_cap.txt` (`256`) on UEFI ESP.
+
 ## Build Kernels and Proxmox ESP Image
 
 ```bash
-# Compile and verify all 7 zero-spill bmg_g31 kernels (locally or via --ssh)
+# Compile and verify all zero-spill kernels (default: bmg_g31; pass --device bmg_g21 for Arc Pro B60)
 ./tools/build_kernels.py --ssh <build-host> --out-dir /tmp/b70-fw
 ./tools/build_flux2_kernels.py --ssh <build-host> --out-dir /tmp/b70-flux2-fw
-cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for BMG-G31
+./tools/build_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-fw
+./tools/build_flux2_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-flux2-fw
+cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for BMG-G21 / BMG-G31
 
-# Package UEFI GPT ESP image with GuC firmware and all 7 kernels
+# Package UEFI GPT ESP image with GuC firmware and all 9 kernels
 ./scripts/make-esp-image.sh --out /tmp/chaos-battlemage-esp.img --fw-dir /tmp/b70-fw
 ```
 
