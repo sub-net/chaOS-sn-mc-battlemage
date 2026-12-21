@@ -271,6 +271,49 @@ pub const MAX_REFS: usize = 3;
 /// Text sequence length fixed by `Flux2KleinPipeline` (`max_length = 512`).
 pub const TXT_SEQ_LEN: usize = 512;
 
+/// Core-aware `256x256` vs `128x128` Xe2 GEMM tile selector (`arxiv:2605.29752`).
+///
+/// On 20-core `BMG-G21` (Arc Pro B60), fixed `256x256` tiles hit wave-quantization valleys
+/// whenever `(M/256) * (N/256)` drops below 3 full waves (`60` WGs) or leaves most cores idle
+/// on the final wave (e.g. `512x3072` = `24` WGs = `1.2` waves -> `60%` fill vs `96%` for
+/// `128x128`). Returns `true` when `256x256` beats `128x128` for `xe_cores`.
+#[inline]
+pub const fn select_gemm_256_tile(m: u32, n: u32, xe_cores: u32) -> bool {
+    if m < 256 || (m & 255) != 0 || n < 256 || (n & 255) != 0 {
+        return false;
+    }
+    let cores = if xe_cores == 0 { 20 } else { xe_cores };
+    let wgs_256 = (m >> 8) * (n >> 8);
+    // Saturated regime (>= 3 full waves): 256x256 maximizes L1 A/B sharing (8x / 4x).
+    if wgs_256 >= cores * 3 {
+        return true;
+    }
+    // Under 1 wave: 256x256 leaves physical Xe2-cores completely idle.
+    if wgs_256 < cores {
+        return false;
+    }
+    let wgs_128 = (m >> 7) * (n >> 7);
+    let waves_256 = wgs_256.div_ceil(cores);
+    let waves_128 = wgs_128.div_ceil(cores);
+    let eff_256 = (wgs_256 * 1000) / (waves_256 * cores);
+    let eff_128 = (wgs_128 * 1000) / (waves_128 * cores);
+    eff_256 >= 800 || eff_256 + 100 >= eff_128
+}
+
+/// Choose the L2 workgroup swizzle panel width (`2` or `4` macro-tiles of 256) so the active
+/// panel footprint stays inside the GPU's L2 cache (`18 MiB` on `BMG-G21` B60, `24 MiB` on
+/// `BMG-G31` B70).
+#[inline]
+pub const fn select_l2_panel(k: u32, xe_cores: u32, elem_bytes: u32) -> u32 {
+    let l2_budget_bytes: u64 = if xe_cores <= 20 {
+        12 * 1024 * 1024 // keep panel working set <= 12 MiB inside B60's 18 MiB L2
+    } else {
+        18 * 1024 * 1024 // keep panel working set <= 18 MiB inside B70's 24 MiB L2
+    };
+    let panel4_bytes = 4u64 * 256u64 * (k as u64) * (elem_bytes as u64);
+    if panel4_bytes > l2_budget_bytes { 2 } else { 4 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +336,28 @@ mod tests {
         assert!(VRAM_ACT_BASE + ACT_ARENA_BYTES as u64 <= VRAM_MERGED_BASE);
         // Must leave >= 1 GiB headroom below 24 GiB for Xe2 Flat CCS + GSM + DSM.
         assert!(MIN_USABLE_VRAM_BYTES <= 23 * GIB);
+    }
+
+    #[test]
+    fn gemm_tile_and_l2_panel_tuning_for_b60_and_b70() {
+        // Qwen3 512x3072: 24 WGs of 256x256 = 60% fill on 20-core B60 -> 128x128 wins.
+        assert!(!select_gemm_256_tile(512, 3072, 20));
+        assert!(!select_gemm_256_tile(512, 3072, 32));
+        // Qwen3 512x2560: 20 WGs = exact 100% fill on 20-core B60, but < 32 on B70.
+        assert!(select_gemm_256_tile(512, 2560, 20));
+        assert!(!select_gemm_256_tile(512, 2560, 32));
+        // Large FLUX.2 DiT shapes saturate both B60 and B70 -> 256x256 wins.
+        assert!(select_gemm_256_tile(5120, 3072, 20));
+        assert!(select_gemm_256_tile(5120, 12288, 20));
+        assert!(select_gemm_256_tile(5120, 12288, 32));
+
+        // B60 18 MiB L2 narrows panel to 2 on tall K=12288 BF16 (24 MiB @ panel=4) and K=27648 INT8.
+        assert_eq!(select_l2_panel(3072, 20, 2), 4);
+        assert_eq!(select_l2_panel(12288, 20, 2), 2);
+        assert_eq!(select_l2_panel(12288, 20, 1), 4);
+        assert_eq!(select_l2_panel(27648, 20, 1), 2);
+        // B70 24 MiB L2 keeps panel=4 up to 18 MiB working set.
+        assert_eq!(select_l2_panel(12288, 32, 1), 4);
+        assert_eq!(select_l2_panel(27648, 32, 1), 2);
     }
 }

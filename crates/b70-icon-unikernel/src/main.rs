@@ -496,6 +496,7 @@ impl Module for B70IconModule {
                 None
             }
         };
+        let hw_xe_cores = guc::compute_xe_core_count(hwcfg_info.as_ref(), probed.gmd);
         let hw_max_threads = guc::compute_max_hw_threads(hwcfg_info.as_ref(), probed.gmd);
 
         let ctb = match GucCtb::init(&bar0, &mut ctx.dma, &mut ggtt, 500_000) {
@@ -579,7 +580,7 @@ impl Module for B70IconModule {
             }
         };
 
-        rt.set_hw_max_threads(hw_max_threads);
+        rt.set_hw_geometry(hw_xe_cores, hw_max_threads);
         match rt.selftest_bcs_high_vram_dma(VRAM_ACT_BASE) {
             Ok(hash) => {
                 kprintln!(

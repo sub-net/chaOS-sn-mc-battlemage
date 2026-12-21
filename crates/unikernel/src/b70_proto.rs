@@ -56,6 +56,10 @@ pub const SLOT_W8A16_GEMV: usize = 4;
 pub const SLOT_FLASH_ATTN: usize = 5;
 pub const SLOT_VOXEL_LOS: usize = 6;
 pub const SLOT_COMBAT_NET: usize = 7;
+pub const SLOT_W8A16_GATE_UP: usize = 8;
+pub const SLOT_W4A16_GEMV: usize = 9;
+pub const SLOT_FLASH_ATTN_SPLITK_PART: usize = 10;
+pub const SLOT_FLASH_ATTN_SPLITK_REDUCE: usize = 11;
 
 /// Sub-allocations inside `CcsRuntime`'s reusable 256 KiB BAR2 VRAM RPC arena (`0x00000..0x40000`).
 pub const ARENA_ECO_IN_OFF: u64 = 0x0000_0000;

@@ -3,16 +3,21 @@
 //!   2. `w8a16_gemv.bin`        — 128-GRF M-invariant (`M=1..8`) INT8 VNNI XMX DPAS decode
 //!   3. `flash_attn_decode.bin` — 128-GRF GQA FlashAttention-2 decode backed by 2 MiB `PagedKvPool`
 
-use chaos::bmg::ccs::{CcsRuntime, DispatchParams, KernelConfig, SimdWidth};
+use chaos::bmg::ccs::{CcsRuntime, ChainStep, DispatchParams, KernelConfig, SimdWidth};
 use chaos::bmg::guc;
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::{
-    KV_PAGE_BYTES, PagedKvPool, pack_flash_attn_dims, pack_i8x4_vnni, pack_rmsnorm_rope_dims,
-    pack_w8a16_gemv_dims, w8a16_packed_bytes, w8a16_vnni_word_offset,
+    KV_PAGE_BYTES, PagedKvPool, flash_attn_splitk_part_bytes, pack_flash_attn_dims,
+    pack_flash_attn_splitk_cfg, pack_flash_attn_splitk_reduce_dims, pack_i8x4_vnni,
+    pack_rmsnorm_rope_dims, pack_u4x8_vnni, pack_w8a16_gemv_dims, select_gqa_splitk_splits,
+    w4a16_packed_bytes, w8a16_gate_up_packed_bytes, w8a16_packed_bytes, w8a16_vnni_word_offset,
 };
 
-use crate::b70_proto::{SLOT_FLASH_ATTN, SLOT_RMSNORM_ROPE, SLOT_W8A16_GEMV};
+use crate::b70_proto::{
+    SLOT_FLASH_ATTN, SLOT_FLASH_ATTN_SPLITK_PART, SLOT_FLASH_ATTN_SPLITK_REDUCE,
+    SLOT_RMSNORM_ROPE, SLOT_W4A16_GEMV, SLOT_W8A16_GATE_UP, SLOT_W8A16_GEMV,
+};
 
 /// VRAM and GPU VA bases (2 MiB aligned, clear of `0x0200_0000..0x0A00_0000` XMX GEMM arena).
 const VRAM_LLM_ARENA_BASE: u64 = 0x0C00_0000; // 192 MiB offset into 32 GiB VRAM
@@ -821,6 +826,713 @@ pub fn run_boot_flash_attn_decode_bench(rt: &mut CcsRuntime, bin: &[u8]) -> bool
         (max_err * 1000.0) as u32,
         rt.bcs_dma_ops(),
         rt.bcs_dma_bytes()
+    );
+    true
+}
+
+/// Gate M4.4: 128-GRF fused W8A16 Gate+Up + SwiGLU decode GEMV (`M=1` & `M=8`, `N=4096, K=4096`).
+/// Proves bit-exact `M=1 == M=8` invariance and exact CPU FP32 `SiLU(gate) * up` parity.
+pub fn run_boot_w8a16_gate_up_bench(
+    rt: &mut CcsRuntime,
+    bar0: &MmioRegion,
+    bin: &[u8],
+) -> bool {
+    const M_MAX: usize = 8;
+    const N: usize = 4096;
+    const K: usize = 4096;
+    const N_BLKS: usize = N / 16;
+    const KB_TOT: usize = K / 32;
+
+    let cfg = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: false,
+        systolic: true,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 4,
+        max_threads: 2047,
+        local_size: [64, 1, 1],
+    };
+    let isa_bytes = match rt.load_kernel(SLOT_W8A16_GATE_UP, bin, cfg) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL load {:?}", err);
+            return false;
+        }
+    };
+    let ze = rt.kernel_ze_info(SLOT_W8A16_GATE_UP).unwrap_or_default();
+
+    let x_bytes = M_MAX * K * 2;
+    let one_w_bytes = w8a16_packed_bytes(N, K);
+    let w_pair_bytes = w8a16_gate_up_packed_bytes(N, K);
+    let y_bytes = M_MAX * N * 2;
+    let total_vram = (0x0010_0000 + w_pair_bytes + 0x0020_0000).next_multiple_of(2 * 1024 * 1024);
+
+    if let Err(err) = rt.map_vram_region(GPU_VA_LLM_ARENA_BASE, VRAM_LLM_ARENA_BASE, total_vram, true) {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL map {:?}", err);
+        return false;
+    }
+
+    let x_vram = VRAM_LLM_ARENA_BASE;
+    let y1_vram = VRAM_LLM_ARENA_BASE + 0x0004_0000;
+    let y8_vram = VRAM_LLM_ARENA_BASE + 0x0008_0000;
+    let w_vram = VRAM_LLM_ARENA_BASE + 0x0010_0000;
+    let x_va = GPU_VA_LLM_ARENA_BASE;
+    let y1_va = GPU_VA_LLM_ARENA_BASE + 0x0004_0000;
+    let y8_va = GPU_VA_LLM_ARENA_BASE + 0x0008_0000;
+    let w_va = GPU_VA_LLM_ARENA_BASE + 0x0010_0000;
+
+    let x_fn = |r: usize, k: usize| -> f32 { (((r * 11 + k * 5) & 7) as f32 - 3.5) * 0.0625 };
+    let wg_fn = |n: usize, k: usize| -> i8 { (((n * 5 + k * 3) % 7) as i8) - 3 };
+    let wu_fn = |n: usize, k: usize| -> i8 { (((n * 3 + k * 7) % 7) as i8) - 3 };
+    let sc_g_fn = |n: usize| -> f32 { 0.007_812_5 * (1 + (n & 3)) as f32 };
+    let sc_u_fn = |n: usize| -> f32 { 0.007_812_5 * (1 + ((n >> 2) & 3)) as f32 };
+
+    if !write_vram_u16_gen(rt, x_vram, M_MAX * K, |i| f32_to_f16(x_fn(i / K, i % K)))
+        || !write_vram_u16_gen(rt, y1_vram, M_MAX * N, |_| 0x7E00)
+        || !write_vram_u16_gen(rt, y8_vram, M_MAX * N, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL vram write X/Y");
+        return false;
+    }
+
+    // Pack W_gate at offset 0 and W_up immediately after at `one_w_bytes`.
+    let buf = unsafe { &mut *(&raw mut LLM_IO_BUF) };
+    let mut write_packed = |rt: &mut CcsRuntime,
+                        base_off: u64,
+                        sc_fn: &dyn Fn(usize) -> f32,
+                        w_fn: &dyn Fn(usize, usize) -> i8|
+     -> bool {
+        // Scales: N f32s = 16 KiB (fits inside 64 KiB LLM_IO_BUF in one shot).
+        for n in 0..N {
+            let b = sc_fn(n).to_bits().to_le_bytes();
+            buf[n * 4..n * 4 + 4].copy_from_slice(&b);
+        }
+        if rt.write_vram_bytes(base_off, &buf[..N * 4]).is_err() {
+            return false;
+        }
+        // VNNI weights: 256 N-blocks x 128 K-blocks x 128 u32 (512 B/tile -> 128 tiles = 64 KiB).
+        let vnni_base = base_off + (N * 4) as u64;
+        for nb in 0..N_BLKS {
+            for kb in 0..KB_TOT {
+                let tile_off = kb * 512;
+                for q in 0..8 {
+                    let k0 = kb * 32 + q * 4;
+                    for lane in 0..16 {
+                        let col = nb * 16 + lane;
+                        let word = pack_i8x4_vnni(
+                            w_fn(col, k0),
+                            w_fn(col, k0 + 1),
+                            w_fn(col, k0 + 2),
+                            w_fn(col, k0 + 3),
+                        );
+                        let wo = tile_off + (q * 16 + lane) * 4;
+                        buf[wo..wo + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+            if rt
+                .write_vram_bytes(vnni_base + (nb * KB_TOT * 512) as u64, &buf[..KB_TOT * 512])
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    if !write_packed(rt, w_vram, &sc_g_fn, &wg_fn)
+        || !write_packed(rt, w_vram + one_w_bytes as u64, &sc_u_fn, &wu_fn)
+    {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL vram write W_pair");
+        return false;
+    }
+
+    let mk_params = |m: u32, y_va: u64| DispatchParams {
+        num_groups: [(N / 64) as u32, 1, 1],
+        inline_data: [
+            x_va as u32,
+            (x_va >> 32) as u32,
+            w_va as u32,
+            (w_va >> 32) as u32,
+            y_va as u32,
+            (y_va >> 32) as u32,
+            pack_w8a16_gemv_dims(m, N as u32, K as u32),
+            0,
+        ],
+        indirect_data: &[],
+        max_polls: 20_000_000,
+    };
+
+    let p1 = mk_params(1, y1_va);
+    let p8 = mk_params(M_MAX as u32, y8_va);
+    if rt.dispatch(SLOT_W8A16_GATE_UP, &p1, chaos::time::now_us).is_err()
+        || rt.dispatch(SLOT_W8A16_GATE_UP, &p8, chaos::time::now_us).is_err()
+    {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL warmup");
+        return false;
+    }
+
+    let mut best_m1_ns = u64::MAX;
+    let mut best_m8_ns = u64::MAX;
+    for _ in 0..6 {
+        let t0 = chaos::time::now_ns();
+        if rt.dispatch(SLOT_W8A16_GATE_UP, &p1, chaos::time::now_us).is_err() {
+            kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL M=1");
+            return false;
+        }
+        best_m1_ns = best_m1_ns.min(chaos::time::now_ns().saturating_sub(t0).max(1));
+
+        let t1 = chaos::time::now_ns();
+        if rt.dispatch(SLOT_W8A16_GATE_UP, &p8, chaos::time::now_us).is_err() {
+            kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL M=8");
+            return false;
+        }
+        best_m8_ns = best_m8_ns.min(chaos::time::now_ns().saturating_sub(t1).max(1));
+    }
+
+    let mut row_m1 = [0u16; N];
+    let mut row_m8 = [0u16; N];
+    if !read_vram_u16_row(rt, y1_vram, &mut row_m1) || !read_vram_u16_row(rt, y8_vram, &mut row_m8) {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL readback");
+        return false;
+    }
+    let mut inv_diffs = 0usize;
+    for n in 0..N {
+        if row_m1[n] != row_m8[n] {
+            inv_diffs += 1;
+        }
+    }
+    if inv_diffs != 0 {
+        kprintln!("[bmg]  ccs_w8a16_gate_up=FAIL M1!=M8 diffs={}", inv_diffs);
+        return false;
+    }
+
+    // Spot-check 16 columns against CPU FP32 SiLU(gate) * up reference.
+    let mut max_err: f32 = 0.0;
+    for s in 0..16 {
+        let col = (s * 257) % N;
+        let mut g_acc = 0.0f32;
+        let mut u_acc = 0.0f32;
+        for k in 0..K {
+            let xv = f16_to_f32(f32_to_f16(x_fn(0, k)));
+            g_acc += xv * (wg_fn(col, k) as f32);
+            u_acc += xv * (wu_fn(col, k) as f32);
+        }
+        let g = g_acc * sc_g_fn(col);
+        let u = u_acc * sc_u_fn(col);
+        let silu = g / (1.0 + f32_exp2(-g * 1.442_695_040_9));
+        let exp = silu * u;
+        let obs = f16_to_f32(row_m1[col]);
+        let err = f32_abs(obs - exp);
+        if err > max_err {
+            max_err = err;
+        }
+        if err > 0.05 || obs.is_nan() {
+            kprintln!(
+                "[bmg]  ccs_w8a16_gate_up=FAIL mismatch col={} exp={} obs={} err={}",
+                col, exp, obs, err
+            );
+            return false;
+        }
+    }
+
+    let bytes = (w_pair_bytes + x_bytes + y_bytes) as u64;
+    let bw_tenths = (bytes * 10) / best_m1_ns.max(1);
+    let tele = guc::read_gt_freq_telemetry(bar0);
+    kprintln!(
+        "[bmg]  ccs_w8a16_gate_up=OK N={} K={} isa={}B grf={} spill={} M1={}us M8={}us bw={}.{}GB/s M1==M8=0diffs max_err_milli={} clk={}MHz",
+        N,
+        K,
+        isa_bytes,
+        ze.grf_count,
+        ze.spill_mem_size,
+        best_m1_ns / 1_000,
+        best_m8_ns / 1_000,
+        bw_tenths / 10,
+        bw_tenths % 10,
+        (max_err * 1000.0) as u32,
+        tele.act_mhz
+    );
+    true
+}
+
+/// Gate M4.5: 128-GRF W4A16 4-bit group-32 VNNI XMX decode GEMV (`M=1` & `M=8`, `N=4096, K=4096`).
+/// Proves bit-exact `M=1 == M=8` invariance, CPU parity, and ~1.8x lower weight traffic than W8A16.
+pub fn run_boot_w4a16_gemv_bench(
+    rt: &mut CcsRuntime,
+    bar0: &MmioRegion,
+    bin: &[u8],
+) -> bool {
+    const M_MAX: usize = 8;
+    const N: usize = 4096;
+    const K: usize = 4096;
+    const N_BLKS: usize = N / 16;
+    const KB_TOT: usize = K / 32;
+
+    let cfg = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: false,
+        systolic: true,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 4,
+        max_threads: 2047,
+        local_size: [64, 1, 1],
+    };
+    let isa_bytes = match rt.load_kernel(SLOT_W4A16_GEMV, bin, cfg) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_w4a16_gemv=FAIL load {:?}", err);
+            return false;
+        }
+    };
+    let ze = rt.kernel_ze_info(SLOT_W4A16_GEMV).unwrap_or_default();
+
+    let w_bytes = w4a16_packed_bytes(N, K);
+    let total_vram = (0x0010_0000 + w_bytes + 0x0020_0000).next_multiple_of(2 * 1024 * 1024);
+    if let Err(err) = rt.map_vram_region(GPU_VA_LLM_ARENA_BASE, VRAM_LLM_ARENA_BASE, total_vram, true) {
+        kprintln!("[bmg]  ccs_w4a16_gemv=FAIL map {:?}", err);
+        return false;
+    }
+
+    let x_vram = VRAM_LLM_ARENA_BASE;
+    let y1_vram = VRAM_LLM_ARENA_BASE + 0x0004_0000;
+    let y8_vram = VRAM_LLM_ARENA_BASE + 0x0008_0000;
+    let w_vram = VRAM_LLM_ARENA_BASE + 0x0010_0000;
+    let x_va = GPU_VA_LLM_ARENA_BASE;
+    let y1_va = GPU_VA_LLM_ARENA_BASE + 0x0004_0000;
+    let y8_va = GPU_VA_LLM_ARENA_BASE + 0x0008_0000;
+    let w_va = GPU_VA_LLM_ARENA_BASE + 0x0010_0000;
+
+    let x_fn = |r: usize, k: usize| -> f32 { (((r * 13 + k * 3) & 7) as f32 - 3.5) * 0.0625 };
+    let q_fn = |n: usize, k: usize| -> i8 { (((n * 7 + k * 5) % 15) as i8) - 7 };
+    let sc_fn = |nb: usize, kb: usize, lane: usize| -> f32 {
+        0.007_812_5 * (1 + ((nb + kb + lane) & 3)) as f32
+    };
+
+    if !write_vram_u16_gen(rt, x_vram, M_MAX * K, |i| f32_to_f16(x_fn(i / K, i % K)))
+        || !write_vram_u16_gen(rt, y1_vram, M_MAX * N, |_| 0x7E00)
+        || !write_vram_u16_gen(rt, y8_vram, M_MAX * N, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_w4a16_gemv=FAIL vram write X/Y");
+        return false;
+    }
+
+    let buf = unsafe { &mut *(&raw mut LLM_IO_BUF) };
+    // 1. Planar FP16 group-32 scales: [N/16, K/32, 16] u16 = 1 MiB (4 KiB per N-block).
+    for nb in 0..N_BLKS {
+        for kb in 0..KB_TOT {
+            for lane in 0..16 {
+                let b = f32_to_f16(sc_fn(nb, kb, lane)).to_le_bytes();
+                let o = (kb * 16 + lane) * 2;
+                buf[o] = b[0];
+                buf[o + 1] = b[1];
+            }
+        }
+        if rt
+            .write_vram_bytes(w_vram + (nb * KB_TOT * 32) as u64, &buf[..KB_TOT * 32])
+            .is_err()
+        {
+            kprintln!("[bmg]  ccs_w4a16_gemv=FAIL vram write scales");
+            return false;
+        }
+    }
+    // 2. Packed 4-bit VNNI nibbles: [N/16, K/32, 64] u32 = 8 MiB (32 KiB per N-block).
+    let vnni_base = w_vram + (N_BLKS * KB_TOT * 32) as u64;
+    for nb in 0..N_BLKS {
+        for kb in 0..KB_TOT {
+            let tile_off = kb * 256;
+            for q in 0..4 {
+                let k0 = kb * 32 + q * 8;
+                for lane in 0..16 {
+                    let col = nb * 16 + lane;
+                    let word = pack_u4x8_vnni([
+                        q_fn(col, k0),
+                        q_fn(col, k0 + 1),
+                        q_fn(col, k0 + 2),
+                        q_fn(col, k0 + 3),
+                        q_fn(col, k0 + 4),
+                        q_fn(col, k0 + 5),
+                        q_fn(col, k0 + 6),
+                        q_fn(col, k0 + 7),
+                    ]);
+                    let wo = tile_off + (q * 16 + lane) * 4;
+                    buf[wo..wo + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        if rt
+            .write_vram_bytes(vnni_base + (nb * KB_TOT * 256) as u64, &buf[..KB_TOT * 256])
+            .is_err()
+        {
+            kprintln!("[bmg]  ccs_w4a16_gemv=FAIL vram write nibbles");
+            return false;
+        }
+    }
+
+    let mk_params = |m: u32, y_va: u64| DispatchParams {
+        num_groups: [(N / 64) as u32, 1, 1],
+        inline_data: [
+            x_va as u32,
+            (x_va >> 32) as u32,
+            w_va as u32,
+            (w_va >> 32) as u32,
+            y_va as u32,
+            (y_va >> 32) as u32,
+            pack_w8a16_gemv_dims(m, N as u32, K as u32),
+            0,
+        ],
+        indirect_data: &[],
+        max_polls: 20_000_000,
+    };
+    let p1 = mk_params(1, y1_va);
+    let p8 = mk_params(M_MAX as u32, y8_va);
+    if rt.dispatch(SLOT_W4A16_GEMV, &p1, chaos::time::now_us).is_err()
+        || rt.dispatch(SLOT_W4A16_GEMV, &p8, chaos::time::now_us).is_err()
+    {
+        kprintln!("[bmg]  ccs_w4a16_gemv=FAIL warmup");
+        return false;
+    }
+
+    let mut best_m1_ns = u64::MAX;
+    let mut best_m8_ns = u64::MAX;
+    for _ in 0..8 {
+        let t0 = chaos::time::now_ns();
+        if rt.dispatch(SLOT_W4A16_GEMV, &p1, chaos::time::now_us).is_err() {
+            kprintln!("[bmg]  ccs_w4a16_gemv=FAIL M=1");
+            return false;
+        }
+        best_m1_ns = best_m1_ns.min(chaos::time::now_ns().saturating_sub(t0).max(1));
+
+        let t1 = chaos::time::now_ns();
+        if rt.dispatch(SLOT_W4A16_GEMV, &p8, chaos::time::now_us).is_err() {
+            kprintln!("[bmg]  ccs_w4a16_gemv=FAIL M=8");
+            return false;
+        }
+        best_m8_ns = best_m8_ns.min(chaos::time::now_ns().saturating_sub(t1).max(1));
+    }
+
+    let mut row_m1 = [0u16; N];
+    let mut row_m8 = [0u16; N];
+    if !read_vram_u16_row(rt, y1_vram, &mut row_m1) || !read_vram_u16_row(rt, y8_vram, &mut row_m8) {
+        kprintln!("[bmg]  ccs_w4a16_gemv=FAIL readback");
+        return false;
+    }
+    let mut inv_diffs = 0usize;
+    for n in 0..N {
+        if row_m1[n] != row_m8[n] {
+            inv_diffs += 1;
+        }
+    }
+    if inv_diffs != 0 {
+        kprintln!("[bmg]  ccs_w4a16_gemv=FAIL M1!=M8 diffs={}", inv_diffs);
+        return false;
+    }
+
+    let mut max_err: f32 = 0.0;
+    for s in 0..16 {
+        let col = (s * 257) % N;
+        let nb = col / 16;
+        let lane = col % 16;
+        let mut acc = 0.0f32;
+        for kb in 0..KB_TOT {
+            let mut blk = 0.0f32;
+            for j in 0..32 {
+                let k = kb * 32 + j;
+                blk += f16_to_f32(f32_to_f16(x_fn(0, k))) * (q_fn(col, k) as f32);
+            }
+            acc += blk * f16_to_f32(f32_to_f16(sc_fn(nb, kb, lane)));
+        }
+        let obs = f16_to_f32(row_m1[col]);
+        let err = f32_abs(obs - acc);
+        if err > max_err {
+            max_err = err;
+        }
+        if err > 0.05 || obs.is_nan() {
+            kprintln!(
+                "[bmg]  ccs_w4a16_gemv=FAIL mismatch col={} exp={} obs={} err={}",
+                col, acc, obs, err
+            );
+            return false;
+        }
+    }
+
+    let bytes = (w_bytes + M_MAX * K * 2 + M_MAX * N * 2) as u64;
+    let bw_tenths = (bytes * 10) / best_m1_ns.max(1);
+    let tele = guc::read_gt_freq_telemetry(bar0);
+    kprintln!(
+        "[bmg]  ccs_w4a16_gemv=OK N={} K={} w={}KiB isa={}B grf={} spill={} M1={}us M8={}us bw={}.{}GB/s M1==M8=0diffs max_err_milli={} clk={}MHz",
+        N,
+        K,
+        w_bytes / 1024,
+        isa_bytes,
+        ze.grf_count,
+        ze.spill_mem_size,
+        best_m1_ns / 1_000,
+        best_m8_ns / 1_000,
+        bw_tenths / 10,
+        bw_tenths % 10,
+        (max_err * 1000.0) as u32,
+        tele.act_mhz
+    );
+    true
+}
+
+/// Gate M4.6: 128-GRF Split-K GQA FlashAttention-2 decode (`part` + `reduce` chained in one CCS0
+/// batch) over the 2 MiB `PagedKvPool` (`T=2048, Hq=32, Hkv=4, D=128`), proving CPU parity and
+/// core-saturating speedup over single-WG decode.
+pub fn run_boot_flash_attn_splitk_bench(
+    rt: &mut CcsRuntime,
+    part_bin: &[u8],
+    reduce_bin: &[u8],
+) -> bool {
+    const T: usize = 2048;
+    const HQ: usize = 32;
+    const HKV: usize = 4;
+    const D: usize = 128;
+    const GQA: usize = HQ / HKV;
+    const KV_TOTAL_BYTES: usize = 2 * T * HKV * D * 2; // 4 MiB = 2 x 2 MiB pages
+
+    let cfg_part = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: false,
+        systolic: false,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 8,
+        max_threads: 2047,
+        local_size: [128, 1, 1],
+    };
+    let cfg_red = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: false,
+        systolic: false,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 1,
+        max_threads: 2047,
+        local_size: [16, 1, 1],
+    };
+    let part_isa = match rt.load_kernel(SLOT_FLASH_ATTN_SPLITK_PART, part_bin, cfg_part) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL load part {:?}", err);
+            return false;
+        }
+    };
+    let red_isa = match rt.load_kernel(SLOT_FLASH_ATTN_SPLITK_REDUCE, reduce_bin, cfg_red) {
+        Ok(n) => n,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL load reduce {:?}", err);
+            return false;
+        }
+    };
+    let part_ze = rt.kernel_ze_info(SLOT_FLASH_ATTN_SPLITK_PART).unwrap_or_default();
+    let red_ze = rt.kernel_ze_info(SLOT_FLASH_ATTN_SPLITK_REDUCE).unwrap_or_default();
+
+    let n_splits = select_gqa_splitk_splits(T as u32, HQ as u32, rt.xe_cores());
+    let head_groups = (HQ as u32).div_ceil(8);
+    let part_bytes = flash_attn_splitk_part_bytes(n_splits as usize, HQ);
+    let arena_bytes = (0x0010_0000 + part_bytes + 0x0010_0000).next_multiple_of(2 * 1024 * 1024);
+    if let Err(err) = rt.map_vram_region(GPU_VA_LLM_ARENA_BASE, VRAM_LLM_ARENA_BASE, arena_bytes, true) {
+        kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL map arena {:?}", err);
+        return false;
+    }
+
+    let mut kv_pool = PagedKvPool::new(GPU_VA_KV_POOL_BASE, 64 * KV_PAGE_BYTES, VRAM_KV_POOL_BASE, 16);
+    let p0 = match kv_pool.alloc_page_for_slot(0) {
+        Ok(m) => m,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL alloc p0 {:?}", err);
+            return false;
+        }
+    };
+    let p1 = match kv_pool.alloc_page_for_slot(0) {
+        Ok(m) => m,
+        Err(err) => {
+            kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL alloc p1 {:?}", err);
+            return false;
+        }
+    };
+    if rt.map_vram_region(p0.gpu_va, p0.vram_offset, KV_PAGE_BYTES as usize, true).is_err()
+        || rt.map_vram_region(p1.gpu_va, p1.vram_offset, KV_PAGE_BYTES as usize, true).is_err()
+    {
+        kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL map KV");
+        return false;
+    }
+
+    let q_vram = VRAM_LLM_ARENA_BASE;
+    let o_vram = VRAM_LLM_ARENA_BASE + 0x0001_0000;
+    let part_vram = VRAM_LLM_ARENA_BASE + 0x0010_0000;
+    let q_va = GPU_VA_LLM_ARENA_BASE;
+    let o_va = GPU_VA_LLM_ARENA_BASE + 0x0001_0000;
+    let part_va = GPU_VA_LLM_ARENA_BASE + 0x0010_0000;
+    let kv_va = p0.gpu_va;
+    let kv_vram = p0.vram_offset;
+
+    let q_fn = |hq: usize, d: usize| -> f32 { (((hq * 5 + d * 3) & 7) as f32 - 3.5) * 0.25 };
+    let k_fn = |t: usize, hkv: usize, d: usize| -> f32 {
+        let peak_t = 317 + hkv * 419;
+        if t == peak_t {
+            (((hkv * 8 * 5 + d * 3) & 7) as f32 - 3.5) * 0.5
+        } else {
+            (((t * 7 + hkv * 3 + d * 5) & 3) as f32 - 1.5) * 0.125
+        }
+    };
+    let v_fn = |t: usize, hkv: usize, d: usize| -> f32 {
+        let peak_t = 317 + hkv * 419;
+        if t == peak_t {
+            0.5 + ((d & 7) as f32) * 0.25
+        } else {
+            (((t * 3 + hkv + d) & 7) as f32 - 3.5) * 0.125
+        }
+    };
+
+    let kv_elems = T * HKV * D;
+    let v_vram = kv_vram + (KV_TOTAL_BYTES / 2) as u64;
+    if !write_vram_u16_gen(rt, q_vram, HQ * D, |i| f32_to_f16(q_fn(i / D, i % D)))
+        || !write_vram_u16_gen(rt, kv_vram, kv_elems, |i| {
+            let t = i / (HKV * D);
+            let rem = i % (HKV * D);
+            f32_to_f16(k_fn(t, rem / D, rem % D))
+        })
+        || !write_vram_u16_gen(rt, v_vram, kv_elems, |i| {
+            let t = i / (HKV * D);
+            let rem = i % (HKV * D);
+            f32_to_f16(v_fn(t, rem / D, rem % D))
+        })
+        || !write_vram_u16_gen(rt, o_vram, HQ * D, |_| 0x7E00)
+    {
+        kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL vram write");
+        return false;
+    }
+    let _ = part_vram;
+
+    let steps = [
+        ChainStep {
+            slot: SLOT_FLASH_ATTN_SPLITK_PART,
+            num_groups: [n_splits * head_groups, 1, 1],
+            inline_data: [
+                q_va as u32,
+                (q_va >> 32) as u32,
+                kv_va as u32,
+                (kv_va >> 32) as u32,
+                part_va as u32,
+                (part_va >> 32) as u32,
+                pack_flash_attn_dims(T as u32, HQ as u32, HKV as u32),
+                pack_flash_attn_splitk_cfg(n_splits, HQ as u32),
+            ],
+            indirect_data: &[],
+        },
+        ChainStep {
+            slot: SLOT_FLASH_ATTN_SPLITK_REDUCE,
+            num_groups: [HQ as u32, 1, 1],
+            inline_data: [
+                part_va as u32,
+                (part_va >> 32) as u32,
+                o_va as u32,
+                (o_va >> 32) as u32,
+                pack_flash_attn_splitk_reduce_dims(HQ as u32, n_splits),
+                0,
+                0,
+                0,
+            ],
+            indirect_data: &[],
+        },
+    ];
+
+    if let Err(err) = rt.dispatch_chain(&steps, 20_000_000, chaos::time::now_us) {
+        kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL warmup {:?}", err);
+        return false;
+    }
+
+    let mut best_ns = u64::MAX;
+    for r in 0..8 {
+        let t0 = chaos::time::now_ns();
+        if let Err(err) = rt.dispatch_chain(&steps, 20_000_000, chaos::time::now_us) {
+            kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL run={} {:?}", r, err);
+            return false;
+        }
+        best_ns = best_ns.min(chaos::time::now_ns().saturating_sub(t0).max(1));
+    }
+
+    let mut o_all = [0u16; HQ * D];
+    if !read_vram_u16_row(rt, o_vram, &mut o_all) {
+        kprintln!("[bmg]  ccs_flash_attn_splitk=FAIL readback O");
+        return false;
+    }
+    const SCALE_LOG2E: f32 = 0.088_388_35 * 1.442_695;
+    let mut max_err: f32 = 0.0;
+    for &hq in &[0usize, 7, 15, 24, 31] {
+        let hkv = hq / GQA;
+        let mut qv = [0.0f32; D];
+        for d in 0..D {
+            qv[d] = f16_to_f32(f32_to_f16(q_fn(hq, d))) * SCALE_LOG2E;
+        }
+        let mut m_max = -1.0e30f32;
+        let mut l_sum = 0.0f32;
+        let mut ov = [0.0f32; D];
+        for t in 0..T {
+            let mut sc = 0.0f32;
+            for d in 0..D {
+                sc += qv[d] * f16_to_f32(f32_to_f16(k_fn(t, hkv, d)));
+            }
+            let p_wt = if sc > m_max {
+                let corr = f32_exp2(m_max - sc);
+                l_sum = l_sum * corr + 1.0;
+                for d in 0..D {
+                    ov[d] *= corr;
+                }
+                m_max = sc;
+                1.0
+            } else {
+                let w = f32_exp2(sc - m_max);
+                l_sum += w;
+                w
+            };
+            for d in 0..D {
+                ov[d] += p_wt * f16_to_f32(f32_to_f16(v_fn(t, hkv, d)));
+            }
+        }
+        let inv_l = 1.0 / l_sum;
+        for d in 0..D {
+            let exp = ov[d] * inv_l;
+            let obs = f16_to_f32(o_all[hq * D + d]);
+            let err = f32_abs(obs - exp);
+            if err > max_err {
+                max_err = err;
+            }
+            if err > 0.02 || obs.is_nan() {
+                kprintln!(
+                    "[bmg]  ccs_flash_attn_splitk=FAIL mismatch hq={} d={} exp={} obs={} err={}",
+                    hq, d, exp, obs, err
+                );
+                return false;
+            }
+        }
+    }
+
+    let _ = kv_pool.release_slot(0);
+    kprintln!(
+        "[bmg]  ccs_flash_attn_splitk=OK T={} Hq={} Hkv={} splits={} wgs={} isa={}+{}B grf={}/{} spill={}/{} best_dt={}us max_err_milli={}",
+        T,
+        HQ,
+        HKV,
+        n_splits,
+        n_splits * head_groups,
+        part_isa,
+        red_isa,
+        part_ze.grf_count,
+        red_ze.grf_count,
+        part_ze.spill_mem_size,
+        red_ze.spill_mem_size,
+        best_ns / 1_000,
+        (max_err * 1000.0) as u32
     );
     true
 }

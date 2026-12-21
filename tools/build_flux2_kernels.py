@@ -141,6 +141,13 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     }
 
 
+def _assert_no_ocloc_spill_log(name: str, out: str, err: str) -> None:
+    combined = f"{out}\n{err}"
+    m = re.search(r"(Spill memory used\s*=\s*[1-9]\d*|spilled around)", combined, re.IGNORECASE)
+    if m:
+        raise RuntimeError(f"{name}: ocloc reported hidden register spill ({m.group(0)})")
+
+
 def compile_one(
     cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None, device: str
 ) -> None:
@@ -154,13 +161,14 @@ def compile_one(
             f"-options '{opts}' -output {remote_out} -output_no_suffix && "
             f"rm -f {remote_cl} {remote_out}.gen {remote_out}.spv {remote_out}.dbg"
         )
-        subprocess.run(["ssh", ssh_host, cmd], check=True)
+        r = subprocess.run(["ssh", ssh_host, cmd], check=True, capture_output=True, text=True)
+        _assert_no_ocloc_spill_log(cl_path.name, r.stdout, r.stderr)
         subprocess.run(["scp", "-q", f"{ssh_host}:{remote_out}.bin", str(out_bin)], check=True)
         subprocess.run(["ssh", ssh_host, f"rm -f {remote_out}.bin"], check=True)
     else:
         with tempfile.TemporaryDirectory() as td:
             out_stem = Path(td) / cl_path.stem
-            subprocess.run(
+            r = subprocess.run(
                 [
                     "ocloc",
                     "compile",
@@ -175,7 +183,10 @@ def compile_one(
                     "-output_no_suffix",
                 ],
                 check=True,
+                capture_output=True,
+                text=True,
             )
+            _assert_no_ocloc_spill_log(cl_path.name, r.stdout, r.stderr)
             shutil.copy2(f"{out_stem}.bin", out_bin)
 
 

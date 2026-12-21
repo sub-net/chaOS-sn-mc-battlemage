@@ -37,7 +37,7 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/flux2-proto/` — `#![no_std]` `CHFLX2B7` weight format, 22.5 GiB VRAM map (24 GiB B60 and 32 GiB B70), and `ivshmem` RPC types.
 - `crates/b70-icon-unikernel/` — Ring-0 PVH unikernel for Qwen3-4B, FLUX.2-klein-base-4B, and AlphaVAE on B60 (`BMG-G21`) and B70 (`BMG-G31`), with or without ReBAR.
 - `crates/b70-icon-proxy/` — Linux IPv6 HTTP/PNG host proxy (`GET /healthz`, `POST /v1/icon/generate`, `POST /v1/icon/mask`) over lock-free `ivshmem-plain`.
-- `kernels/` — 7 clean-room MIT Xe2-HPG (`bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `flash_attn_decode`, `eco_step`, `ai_flow`, `vecadd`).
+- `kernels/` — 13 clean-room MIT Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `w8a16_gate_up`, `w4a16_gemv`, `flash_attn_decode`, `flash_attn_splitk_part`, `flash_attn_splitk_reduce`, `eco_step`, `ai_flow`, `voxel_los`, `combat_net`, `vecadd`).
 - `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
 - `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
 - `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
@@ -61,7 +61,8 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 Both unikernels run on the 24 GiB Intel Arc Pro B60 (`BMG-G21`, `8086:e211`) without ReBAR.
 
 - **VRAM bounds:** `chaos-drv-bmg` reads `GSMBASE` (`0x108100`) to cap usable VRAM below Flat CCS and stolen memory.
-- **High-VRAM DMA:** `CcsRuntime` routes transfers above `256 MiB` over `BCS0` (`XY_FAST_COPY_BLT`) through a 2 MiB staging buffer.
+- **High-VRAM DMA:** `CcsRuntime` routes transfers above `256 MiB` over `BCS0` (`XY_FAST_COPY_BLT`, `16 KiB` row pitch) using a double-buffered `8 MiB` (`2 x 4 MiB`) pipelined staging ring.
+- **20-core B60 tuning:** Core-aware `128x128` vs `256x256` GEMM tile selection (`select_gemm_256_tile`), `18 MiB` L2 panel swizzle (`select_l2_panel`), split-K GQA FlashAttention-2 decode (`flash_attn_splitk_part`/`reduce`), fused `w8a16_gate_up` SwiGLU GEMV, and 4-bit `w4a16_gemv` (`0.5625 B/weight`).
 - **24 GiB FLUX.2 layout:** `DESC_RING` (`16 MiB`) sits at `0x0200_0000` inside BAR2, and all arenas fit under `22.5 GiB`.
 - **Small-BAR test:** Pass `bmg_bar2_mib=256` on PVH cmdline, or stage `/EFI/INTEL/bar2_cap.txt` (`256`) on UEFI ESP.
 

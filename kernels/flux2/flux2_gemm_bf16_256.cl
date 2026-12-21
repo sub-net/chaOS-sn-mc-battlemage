@@ -42,22 +42,32 @@ __kernel void flux2_gemm_bf16_256(
     int M                    = (int)(desc[3] & 0xFFFFFFFFul);
     int N                    = (int)(desc[3] >> 32);
     int K                    = (int)(desc[4] & 0xFFFFFFFFul);
+    int panel_in             = (int)(desc[4] >> 32);
+    int panel                = (panel_in > 0 && panel_in <= 8) ? panel_in : 4;
 
-    // Panel-N L2 workgroup swizzle (zero implicit num_groups payload args).
+    // Dual-axis L2 workgroup swizzle (tunable panel width: 2 on 18 MiB B60 L2 for tall K, 4 default).
     int gx_tot = N >> 8;
     int gy_tot = M >> 8;
     int wg_x = (int)get_group_id(0);
     int wg_y = (int)get_group_id(1);
-    if (gx_tot > 1) {
-        const int panel_n = 4;
+    if (gx_tot >= gy_tot && gx_tot > 1) {
         int lin_wg = wg_y * gx_tot + wg_x;
-        int wg_per_panel = panel_n * gy_tot;
+        int wg_per_panel = panel * gy_tot;
         int panel_id = lin_wg / wg_per_panel;
         int rem      = lin_wg - panel_id * wg_per_panel;
-        int first_nx = panel_id * panel_n;
-        int pn_w     = min(panel_n, gx_tot - first_nx);
+        int first_nx = panel_id * panel;
+        int pn_w     = min(panel, gx_tot - first_nx);
         wg_y = rem / pn_w;
         wg_x = first_nx + (rem - wg_y * pn_w);
+    } else if (gy_tot > gx_tot && gy_tot > 1) {
+        int lin_wg = wg_y * gx_tot + wg_x;
+        int wg_per_panel = panel * gx_tot;
+        int panel_id = lin_wg / wg_per_panel;
+        int rem      = lin_wg - panel_id * wg_per_panel;
+        int first_my = panel_id * panel;
+        int pm_h     = min(panel, gy_tot - first_my);
+        wg_x = rem / pm_h;
+        wg_y = first_my + (rem - wg_x * pm_h);
     }
 
     // 32 subgroups = 4 M-SGs (64 rows each = 256M) x 8 N-SGs (32 cols each = 256N).

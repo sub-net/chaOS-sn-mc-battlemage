@@ -234,10 +234,8 @@ impl<'a> GpuExec<'a> {
         c_col_off: u32,
         a_col_off: u32,
     ) -> Result<(), CcsError> {
-        let can_256 = m >= 256
-            && (m & 255) == 0
-            && n >= 256
-            && (n & 255) == 0
+        let xe_cores = self.rt.xe_cores();
+        let can_256 = flux2_proto::select_gemm_256_tile(m, n, xe_cores)
             && k >= 32
             && (k & 31) == 0
             && flags == 0
@@ -247,7 +245,8 @@ impl<'a> GpuExec<'a> {
             && (ldb == 0 || ldb == n)
             && (ldc == 0 || ldc == n);
         if can_256 {
-            let desc = [a_va, b_va, c_va, pack_u32x2(m, n), k as u64];
+            let panel = flux2_proto::select_l2_panel(k, xe_cores, 2);
+            let desc = [a_va, b_va, c_va, pack_u32x2(m, n), pack_u32x2(k, panel)];
             return self.push_op(kslot::GEMM_BF16_256, [n / 256, m / 256, 1], &desc);
         }
         let desc = [
@@ -323,6 +322,7 @@ impl<'a> GpuExec<'a> {
         n: u32,
         k: u32,
     ) -> Result<(), CcsError> {
+        let panel = flux2_proto::select_l2_panel(k, self.rt.xe_cores(), 1);
         let desc = [
             a_i8_va,
             b_i8_va,
@@ -330,7 +330,7 @@ impl<'a> GpuExec<'a> {
             a_sc_va,
             w_sc_va,
             pack_u32x2(m, n),
-            k as u64,
+            pack_u32x2(k, panel),
         ];
         self.push_op(kslot::GEMM_W8A8_256, [n / 256, m / 256, 1], &desc)
     }

@@ -36,7 +36,11 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ),
     ("rmsnorm_rope", BASE_OPTS, 128, False),
     ("w8a16_gemv", BASE_OPTS, 128, True),
+    ("w8a16_gate_up", BASE_OPTS, 128, True),
+    ("w4a16_gemv", BASE_OPTS, 128, True),
     ("flash_attn_decode", BASE_OPTS, 128, False),
+    ("flash_attn_splitk_part", BASE_OPTS, 128, False),
+    ("flash_attn_splitk_reduce", BASE_OPTS, 128, False),
     ("voxel_los", BASE_OPTS, 128, False),
     ("combat_net", BASE_OPTS, 128, False),
 ]
@@ -128,6 +132,14 @@ def parse_zebin_info(blob: bytes) -> dict[str, object]:
     }
 
 
+def _assert_no_ocloc_spill_log(name: str, out: str, err: str) -> None:
+    """Reject hidden IGC/ESIMD spills reported only in ocloc stdout/stderr (`XE2_BMG_HARDWARE_LAWS`)."""
+    combined = f"{out}\n{err}"
+    m = re.search(r"(Spill memory used\s*=\s*[1-9]\d*|spilled around)", combined, re.IGNORECASE)
+    if m:
+        raise RuntimeError(f"{name}: ocloc reported hidden register spill ({m.group(0)})")
+
+
 def compile_local(src: Path, dst_bin: Path, opts: str, device: str) -> None:
     out_prefix = str(dst_bin.with_suffix(""))
     cmd = [
@@ -143,7 +155,8 @@ def compile_local(src: Path, dst_bin: Path, opts: str, device: str) -> None:
         out_prefix,
         "-output_no_suffix",
     ]
-    subprocess.run(cmd, check=True)
+    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    _assert_no_ocloc_spill_log(src.name, r.stdout, r.stderr)
     # `ocloc -output_no_suffix` appends `.bin` when given a prefix without `.bin`.
     if not dst_bin.exists():
         raise FileNotFoundError(f"expected compiled ZEBin at {dst_bin}")
@@ -157,14 +170,17 @@ def compile_remote(host: str, src: Path, dst_bin: Path, opts: str, device: str) 
     subprocess.run(["ssh", host, f"mkdir -p {remote_dir}"], check=True)
     try:
         subprocess.run(["scp", "-q", str(src), f"{host}:{remote_cl}"], check=True)
-        subprocess.run(
+        r = subprocess.run(
             [
                 "ssh",
                 host,
                 f"ocloc compile -file {remote_cl} -device {device} -options '{opts}' -output {remote_out} -output_no_suffix",
             ],
             check=True,
+            capture_output=True,
+            text=True,
         )
+        _assert_no_ocloc_spill_log(src.name, r.stdout, r.stderr)
         subprocess.run(["scp", "-q", f"{host}:{remote_bin}", str(dst_bin)], check=True)
     finally:
         subprocess.run(["ssh", host, f"rm -rf {remote_dir}"], check=False)

@@ -44,30 +44,30 @@ __kernel void flux2_gemm_w8a8_256(
     int M                   = (int)(desc[5] & 0xFFFFFFFFul);
     int N                   = (int)(desc[5] >> 32);
     int K                   = (int)(desc[6] & 0xFFFFFFFFul);
+    int panel_in            = (int)(desc[6] >> 32);
+    int panel               = (panel_in > 0 && panel_in <= 8) ? panel_in : 4;
 
-    // Dual-axis L2 workgroup swizzle: Panel-N when N >= M, Panel-M when M > N.
+    // Dual-axis L2 workgroup swizzle: Panel-N when N >= M (keeps B hot), Panel-M when M > N (keeps A hot).
     int gx_tot = N >> 8;
     int gy_tot = M >> 8;
     int wg_x = (int)get_group_id(0);
     int wg_y = (int)get_group_id(1);
     if (gx_tot >= gy_tot && gx_tot > 1) {
-        const int panel_n = 4;
         int lin_wg = wg_y * gx_tot + wg_x;
-        int wg_per_panel = panel_n * gy_tot;
+        int wg_per_panel = panel * gy_tot;
         int panel_id = lin_wg / wg_per_panel;
         int rem      = lin_wg - panel_id * wg_per_panel;
-        int first_nx = panel_id * panel_n;
-        int pn_w     = min(panel_n, gx_tot - first_nx);
+        int first_nx = panel_id * panel;
+        int pn_w     = min(panel, gx_tot - first_nx);
         wg_y = rem / pn_w;
         wg_x = first_nx + (rem - wg_y * pn_w);
     } else if (gy_tot > gx_tot && gy_tot > 1) {
-        const int panel_m = 4;
         int lin_wg = wg_y * gx_tot + wg_x;
-        int wg_per_panel = panel_m * gx_tot;
+        int wg_per_panel = panel * gx_tot;
         int panel_id = lin_wg / wg_per_panel;
         int rem      = lin_wg - panel_id * wg_per_panel;
-        int first_my = panel_id * panel_m;
-        int pm_h     = min(panel_m, gy_tot - first_my);
+        int first_my = panel_id * panel;
+        int pm_h     = min(panel, gy_tot - first_my);
         wg_x = rem / pm_h;
         wg_y = first_my + (rem - wg_x * pm_h);
     }

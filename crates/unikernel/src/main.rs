@@ -47,7 +47,11 @@ const KERNEL_AI_FLOW_ESP: &str = "\\EFI\\INTEL\\ai_flow.bin";
 const KERNEL_XMX_GEMM_ESP: &str = "\\EFI\\INTEL\\xmx_gemm.bin";
 const KERNEL_RMSNORM_ROPE_ESP: &str = "\\EFI\\INTEL\\rmsnorm_rope.bin";
 const KERNEL_W8A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w8a16_gemv.bin";
+const KERNEL_W8A16_GATE_UP_ESP: &str = "\\EFI\\INTEL\\w8a16_gate_up.bin";
+const KERNEL_W4A16_GEMV_ESP: &str = "\\EFI\\INTEL\\w4a16_gemv.bin";
 const KERNEL_FLASH_ATTN_ESP: &str = "\\EFI\\INTEL\\flash_attn_decode.bin";
+const KERNEL_FLASH_ATTN_SPLITK_PART_ESP: &str = "\\EFI\\INTEL\\flash_attn_splitk_part.bin";
+const KERNEL_FLASH_ATTN_SPLITK_REDUCE_ESP: &str = "\\EFI\\INTEL\\flash_attn_splitk_reduce.bin";
 const KERNEL_VOXEL_LOS_ESP: &str = "\\EFI\\INTEL\\voxel_los.bin";
 const KERNEL_COMBAT_NET_ESP: &str = "\\EFI\\INTEL\\combat_net.bin";
 /// Optional UEFI ESP override file containing an ASCII MiB cap (e.g. `256`) to force small-BAR mode.
@@ -176,7 +180,11 @@ impl Module for BattlemageModule {
         KERNEL_XMX_GEMM_ESP,
         KERNEL_RMSNORM_ROPE_ESP,
         KERNEL_W8A16_GEMV_ESP,
+        KERNEL_W8A16_GATE_UP_ESP,
+        KERNEL_W4A16_GEMV_ESP,
         KERNEL_FLASH_ATTN_ESP,
+        KERNEL_FLASH_ATTN_SPLITK_PART_ESP,
+        KERNEL_FLASH_ATTN_SPLITK_REDUCE_ESP,
         BAR2_CAP_ESP,
     ];
 
@@ -483,6 +491,7 @@ fn try_boot_and_prove_gpu(
             0
         }
     };
+    let hw_xe_cores = guc::compute_xe_core_count(hwcfg_info.as_ref(), gmd);
     let hw_max_threads = guc::compute_max_hw_threads(hwcfg_info.as_ref(), gmd);
 
     // Gate M4A.2: Register coherent H2G/G2H CTB channel and verify live CTB round-trip.
@@ -673,16 +682,17 @@ fn try_boot_and_prove_gpu(
     };
 
     if let Some(rt) = runtime.as_mut() {
-        rt.set_hw_max_threads(hw_max_threads);
+        rt.set_hw_geometry(hw_xe_cores, hw_max_threads);
         match rt.selftest_bcs_high_vram_dma(VRAM_BCS_DMA_SELFTEST_OFF) {
             Ok(hash) => {
                 kprintln!(
-                    "[bmg]  bcs_high_vram_dma=OK off={:#x} fnv64={:#018x} dma_ops={} dma_bytes={} rebar={} max_threads={} pt_pages={}",
+                    "[bmg]  bcs_high_vram_dma=OK off={:#x} fnv64={:#018x} dma_ops={} dma_bytes={} rebar={} xe_cores={} max_threads={} pt_pages={}",
                     VRAM_BCS_DMA_SELFTEST_OFF,
                     hash,
                     rt.bcs_dma_ops(),
                     rt.bcs_dma_bytes(),
                     rt.has_rebar(),
+                    rt.xe_cores(),
                     rt.hw_max_threads(),
                     rt.pt_pages_used()
                 );
@@ -783,6 +793,18 @@ fn try_boot_and_prove_gpu(
                 false
             }
         };
+        if let Some(bin) = load_staged_kernel(ctx, KERNEL_W8A16_GATE_UP_ESP, "w8a16_gate_up.bin") {
+            let _ = llm_bench::run_boot_w8a16_gate_up_bench(rt, &bar0, bin);
+        }
+        if let Some(bin) = load_staged_kernel(ctx, KERNEL_W4A16_GEMV_ESP, "w4a16_gemv.bin") {
+            let _ = llm_bench::run_boot_w4a16_gemv_bench(rt, &bar0, bin);
+        }
+        if let (Some(part_bin), Some(red_bin)) = (
+            load_staged_kernel(ctx, KERNEL_FLASH_ATTN_SPLITK_PART_ESP, "flash_attn_splitk_part.bin"),
+            load_staged_kernel(ctx, KERNEL_FLASH_ATTN_SPLITK_REDUCE_ESP, "flash_attn_splitk_reduce.bin"),
+        ) {
+            let _ = llm_bench::run_boot_flash_attn_splitk_bench(rt, part_bin, red_bin);
+        }
         if rms_ok && gemv_ok && attn_ok {
             flags |= HW_FLAG_LLM_DECODE_OK;
         }
