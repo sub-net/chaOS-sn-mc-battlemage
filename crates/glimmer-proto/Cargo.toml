@@ -1,0 +1,6 @@
+[package]
+name = "glimmer-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std CHGL4NV4 v1 model format, 24 GiB B60 / 32 GiB B70 VRAM layout, and ivshmem IPC protocol for Meta Muse Glimmer 1.5 30B"

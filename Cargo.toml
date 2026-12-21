@@ -7,13 +7,18 @@ members = [
     "crates/flux2-proto",
     "crates/b70-icon-unikernel",
     "crates/b70-icon-proxy",
+    "crates/glimmer-proto",
+    "crates/b70-glimmer-unikernel",
+    "crates/b70-glimmer-proxy",
 ]
-# `unikernel` targets `x86_64-unknown-uefi` and `b70-icon-unikernel` targets `x86_64-unknown-none`.
+# `unikernel` targets `x86_64-unknown-uefi`; `b70-icon-unikernel` and `b70-glimmer-unikernel` target `x86_64-unknown-none`.
 default-members = [
     "crates/inference",
     "crates/host-proxy",
     "crates/flux2-proto",
     "crates/b70-icon-proxy",
+    "crates/glimmer-proto",
+    "crates/b70-glimmer-proxy",
 ]
 
 [workspace.package]

@@ -1,0 +1,92 @@
+//! Command batch builder over the BAR2-visible VRAM descriptor ring (`VRAM_DESC_RING_BASE`).
+//! Chains up to `MAX_CHAIN` Xe2 compute walkers into a single CCS0 submission + hardware fence.
+
+use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep};
+use chaos::time;
+use glimmer_proto::{DESC_RING_BYTES, GPU_VA_DESC_RING_BASE, VRAM_DESC_RING_BASE};
+
+/// Maximum chained walkers per CCS0 batch (~100 fits cleanly in 32 KiB CCS_BATCH_BYTES).
+pub const MAX_CHAIN: usize = 96;
+const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
+const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
+const MAX_POLLS: u32 = 80_000_000;
+
+#[inline]
+pub const fn ceil_div(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+#[inline]
+pub const fn pack_u32x2(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+#[inline]
+pub fn inline_ptr(va: u64) -> [u32; 8] {
+    [va as u32, (va >> 32) as u32, 0, 0, 0, 0, 0, 0]
+}
+
+pub struct GpuExec<'a> {
+    pub rt: &'a mut CcsRuntime,
+    desc_cursor: u64,
+    steps: [ChainStep<'static>; MAX_CHAIN],
+    step_count: usize,
+}
+
+impl<'a> GpuExec<'a> {
+    pub fn new(rt: &'a mut CcsRuntime) -> Self {
+        let empty = ChainStep {
+            slot: 0,
+            num_groups: [1, 1, 1],
+            inline_data: [0; 8],
+            indirect_data: &[],
+        };
+        Self {
+            rt,
+            desc_cursor: 0,
+            steps: [empty; MAX_CHAIN],
+            step_count: 0,
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<(), CcsError> {
+        if self.step_count == 0 {
+            return Ok(());
+        }
+        let n = self.step_count;
+        self.step_count = 0;
+        self.rt
+            .dispatch_chain(&self.steps[..n], MAX_POLLS, time::now_us)?;
+        Ok(())
+    }
+
+    pub fn push_op(
+        &mut self,
+        slot: usize,
+        num_groups: [u32; 3],
+        desc: &[u64],
+    ) -> Result<(), CcsError> {
+        if self.step_count >= MAX_CHAIN {
+            self.flush()?;
+        }
+        let idx = self.desc_cursor & DESC_RING_MASK;
+        self.desc_cursor = self.desc_cursor.wrapping_add(1);
+        let off = idx * DESC_STRIDE;
+
+        let mut raw = [0u8; 128];
+        for (i, &w) in desc.iter().take(16).enumerate() {
+            raw[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        self.rt
+            .write_vram_bytes(VRAM_DESC_RING_BASE + off, &raw[..desc.len() * 8])?;
+
+        self.steps[self.step_count] = ChainStep {
+            slot,
+            num_groups,
+            inline_data: inline_ptr(GPU_VA_DESC_RING_BASE + off),
+            indirect_data: &[],
+        };
+        self.step_count += 1;
+        Ok(())
+    }
+}

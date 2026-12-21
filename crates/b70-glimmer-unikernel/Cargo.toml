@@ -1,0 +1,20 @@
+[package]
+name = "b70-glimmer-unikernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS Ring-0 PVH unikernel for Meta Muse Glimmer 1.5 30B NVFP4 on Intel Arc Pro B60 (24 GiB, with or without ReBAR) and B70 (32 GiB)"
+
+[[bin]]
+name = "B70GLIMMER"
+path = "src/main.rs"
+
+[features]
+default = ["pvh"]
+pvh = ["chaos/pvh"]
+
+[dependencies]
+chaos = { git = "https://git.exil.es/chaos/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-bmg"] }
+chaos-ipc = { git = "https://git.exil.es/chaos/chaOS" }
+glimmer-proto = { path = "../glimmer-proto" }
+inference = { path = "../inference" }

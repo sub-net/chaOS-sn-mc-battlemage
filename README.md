@@ -37,7 +37,11 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/flux2-proto/` — `#![no_std]` `CHFLX2B7` weight format, 22.5 GiB VRAM map (24 GiB B60 and 32 GiB B70), and `ivshmem` RPC types.
 - `crates/b70-icon-unikernel/` — Ring-0 PVH unikernel for Qwen3-4B, FLUX.2-klein-base-4B, and AlphaVAE on B60 (`BMG-G21`) and B70 (`BMG-G31`), with or without ReBAR.
 - `crates/b70-icon-proxy/` — Linux IPv6 HTTP/PNG host proxy (`GET /healthz`, `POST /v1/icon/generate`, `POST /v1/icon/mask`) over lock-free `ivshmem-plain`.
+- `crates/glimmer-proto/` — `#![no_std]` `CHGL4NV4` v1 binary header (`Meta Muse Glimmer 1.5 30B NVFP4`), 24 GiB B60 / 32 GiB B70 lossless BF16 KV layout (`128K` ctx), and `ivshmem` RPC types.
+- `crates/b70-glimmer-unikernel/` — Ring-0 PVH unikernel serving 52-layer `Meta Muse Glimmer 1.5 30B NVFP4` (`CHGL4NV4` v1) on B60 (with or without ReBAR) and B70.
+- `crates/b70-glimmer-proxy/` — Linux IPv6 OpenAI HTTP/SSE host proxy (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) + CLI client with `GlimmerTokenizer` (`o200k` BPE).
 - `kernels/` — 13 clean-room MIT Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `w8a16_gate_up`, `w4a16_gemv`, `flash_attn_decode`, `flash_attn_splitk_part`, `flash_attn_splitk_reduce`, `eco_step`, `ai_flow`, `voxel_los`, `combat_net`, `vecadd`).
+- `kernels/glimmer/` — 12 zero-spill `128-GRF` Xe2 OpenCL C kernels for `Meta Muse Glimmer 1.5 30B NVFP4` (W4A16 NVFP4 decode matvec, XMX DPAS prefill GEMM, SWA-2048 + Global-NoPE Split-K GQA, fused post/pre RMSNorm, full-vocab NVFP4 LM head).
 - `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
 - `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
 - `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
@@ -74,6 +78,9 @@ Both unikernels run on the 24 GiB Intel Arc Pro B60 (`BMG-G21`, `8086:e211`) wit
 ./tools/build_flux2_kernels.py --ssh <build-host> --out-dir /tmp/b70-flux2-fw
 ./tools/build_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-fw
 ./tools/build_flux2_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-flux2-fw
+./tools/build_glimmer_kernels.py --ssh <build-host> --device bmg_g21 --out-dir /tmp/b60-glimmer-fw
+./tools/build_glimmer_kernels.py --ssh <build-host> --device bmg_g31 --out-dir /tmp/b70-glimmer-fw
+python3 ./tools/pack_glimmer_nvfp4.py --model-dir /path/to/muse-glimmer-1.5-30b-nvfp4 --out /tmp/muse-glimmer.chaosbin
 cp /lib/firmware/xe/bmg_guc_70.bin /tmp/b70-fw/   # requires GuC v70.72.1+ for BMG-G21 / BMG-G31
 
 # Package UEFI GPT ESP image with GuC firmware and all 9 kernels
