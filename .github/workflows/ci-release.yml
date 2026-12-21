@@ -33,6 +33,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools fdisk musl-tools
 
+      - name: Use GitHub mirror for chaOS fetch on GitHub-hosted runners
+        if: github.server_url == 'https://github.com'
+        run: git config --global url."https://github.com/sub-net/chaOS".insteadOf "https://git.exil.es/chaos/chaOS"
+
       - name: Run host crate tests
         run: cargo test --locked
 
