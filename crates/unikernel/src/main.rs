@@ -171,10 +171,13 @@ impl Module for BattlemageModule {
         KERNEL_VECADD_ESP,
         KERNEL_ECO_STEP_ESP,
         KERNEL_AI_FLOW_ESP,
+        KERNEL_VOXEL_LOS_ESP,
+        KERNEL_COMBAT_NET_ESP,
         KERNEL_XMX_GEMM_ESP,
         KERNEL_RMSNORM_ROPE_ESP,
         KERNEL_W8A16_GEMV_ESP,
         KERNEL_FLASH_ATTN_ESP,
+        BAR2_CAP_ESP,
     ];
 
     fn run(ctx: &mut BootContext) -> ! {
