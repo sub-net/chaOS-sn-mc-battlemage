@@ -17,6 +17,8 @@ concurrency:
 jobs:
   build-test-package:
     runs-on: ubuntu-latest
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
