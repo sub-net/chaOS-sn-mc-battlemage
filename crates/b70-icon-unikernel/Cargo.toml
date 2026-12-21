@@ -14,6 +14,6 @@ default = ["pvh"]
 pvh = ["chaos/pvh"]
 
 [dependencies]
-chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-bmg"] }
-chaos-ipc = { git = "https://github.com/sub-net/chaOS" }
+chaos = { git = "https://git.exil.es/chaos/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-bmg"] }
+chaos-ipc = { git = "https://git.exil.es/chaos/chaOS" }
 flux2-proto = { path = "../flux2-proto" }
