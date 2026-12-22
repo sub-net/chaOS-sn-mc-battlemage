@@ -1,13 +1,10 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Block-Load Zero-Barrier M=1..16 NVFP4 XMX DPAS.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 2x-MLP Ping-Pong M=1..16 NVFP4 XMX DPAS.
  *
- * Reads Xe2-native `Tile16x32` weights (`[N/16, K/32, 4, 16]` `uint`) and scales (`[N/16, K/64, 16]` `uint`):
+ * 100%-occupancy `128N` linear kernel for `w_qkvg` (`68` WGs), `df_qkv`, `df_kv`, `fc`:
  *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% Xe2 occupancy = 64 SGs/core!**)
- *   - **ONE `intel_sub_group_block_read8` = 512 B contiguous GDDR6 burst (`K=64` x 16 cols!)**
- *   - **ONE `intel_sub_group_block_read` = 64 B contiguous scale burst!**
- *   - **2-stage software pipelining + ZERO `s_w` SLM + ZERO barriers inside K-loop (`1 KiB` SLM total)!**
- *   - Hardware 2D block reads stream `X_f16` straight from Xe2's 256 KiB L1 cache.
+ *   - 2x-MLP ping-pong (`K_STEP = 128`, 2x `block_read8` = `1 KiB` in flight/SG!)
+ *   - ZERO `s_w` SLM + ZERO barriers inside K-loop (`1 KiB` SLM total, `128-GRF`, `0` spill)
  *
- * Constraints: `N % 16 == 0`, `K / split_k` multiple of 64, `x_f16` 64-byte aligned.
  * Launch grid: groups_x = ceil(N / 128), groups_y = split_k, groups_z = 1, local = (128, 1, 1).
  */
 
@@ -68,10 +65,10 @@ __kernel void gl_nvfp4_gemm_m16(
     uint nt_raw  = wg_n * 8u + sg;
     if (nt_raw >= n_tiles) return;
 
-    uint k64_tot    = K >> 6;
-    uint k64_per_sk = k64_tot / split_k;
-    uint k64_start  = sk * k64_per_sk;
-    uint k64_end    = k64_start + k64_per_sk;
+    uint k128_tot    = K >> 7;
+    uint k128_per_sk = k128_tot / split_k;
+    uint k128_start  = sk * k128_per_sk;
+    uint k128_end    = k128_start + k128_per_sk;
 
     int xb  = (int)(K * 2u);
     int m_i = (int)M;
@@ -79,51 +76,53 @@ __kernel void gl_nvfp4_gemm_m16(
     __global const uint *wt = w_data   + (ulong)nt_raw * (ulong)(K * 2u);
     __global const uint *st = w_scales + (ulong)nt_raw * (ulong)(K >> 2);
 
-    // Prologue: 1 contiguous 512-byte hardware block load + 1 contiguous 64-byte scale load!
-    uint8 pw  = intel_sub_group_block_read8(wt + (ulong)(k64_start * 128u));
-    uint  psc = intel_sub_group_block_read(st + (ulong)(k64_start * 16u));
+    uint8 pw0 = intel_sub_group_block_read8(wt + (ulong)(k128_start * 256u));
+    uint  ps0 = intel_sub_group_block_read(st + (ulong)(k128_start * 32u));
 
     float8 c0 = (float8)(0.0f);
     float8 c1 = (float8)(0.0f);
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint k64 = k64_start; k64 < k64_end; ++k64) {
-        uint8 cur = pw;
-        uint  csc = psc;
+    #define DPAS_K64(KX, W, SC) do { \
+        ushort _ab0[16], _ab1[16]; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)((KX), 0), _ab0); \
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)((KX), 8), _ab1); \
+        half _s0 = (half)ue4m3_to_f32((SC) & 0xFFu); \
+        half _s1 = (half)ue4m3_to_f32(((SC) >> 8) & 0xFFu); \
+        int8 _b0 = unpack_u32x2_to_dpas_b((W).s0, (W).s1, (half2)(_s0, _s0), s_e2m1); \
+        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab0[0])), _b0, c0); \
+        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab1[0])), _b0, c1); \
+        int8 _b1 = unpack_u32x2_to_dpas_b((W).s2, (W).s3, (half2)(_s1, _s1), s_e2m1); \
+        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab0[8])), _b1, c0); \
+        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab1[8])), _b1, c1); \
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)((KX) + 32, 0), _ab0); \
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)((KX) + 32, 8), _ab1); \
+        half _s2 = (half)ue4m3_to_f32(((SC) >> 16) & 0xFFu); \
+        half _s3 = (half)ue4m3_to_f32(((SC) >> 24) & 0xFFu); \
+        int8 _b2 = unpack_u32x2_to_dpas_b((W).s4, (W).s5, (half2)(_s2, _s2), s_e2m1); \
+        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab0[0])), _b2, c0); \
+        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab1[0])), _b2, c1); \
+        int8 _b3 = unpack_u32x2_to_dpas_b((W).s6, (W).s7, (half2)(_s3, _s3), s_e2m1); \
+        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab0[8])), _b3, c0); \
+        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab1[8])), _b3, c1); \
+    } while (0)
 
-        if (k64 + 1u < k64_end) {
-            uint nk = k64 + 1u;
-            pw  = intel_sub_group_block_read8(wt + (ulong)(nk * 128u));
-            psc = intel_sub_group_block_read(st + (ulong)(nk * 16u));
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint k128 = k128_start; k128 < k128_end; ++k128) {
+        uint8 pw1 = intel_sub_group_block_read8(wt + (ulong)(k128 * 256u + 128u));
+        uint  ps1 = intel_sub_group_block_read(st + (ulong)(k128 * 32u + 16u));
+
+        int kx0 = (int)(k128 << 7);
+        DPAS_K64(kx0, pw0, ps0);
+
+        if (k128 + 1u < k128_end) {
+            uint nk = k128 + 1u;
+            pw0 = intel_sub_group_block_read8(wt + (ulong)(nk * 256u));
+            ps0 = intel_sub_group_block_read(st + (ulong)(nk * 32u));
         }
 
-        int kx0 = (int)(k64 << 6);
-        ushort ab0[16], ab1[16];
-        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx0, 0), ab0);
-        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx0, 8), ab1);
-
-        half s0 = (half)ue4m3_to_f32(csc & 0xFFu);
-        half s1 = (half)ue4m3_to_f32((csc >> 8) & 0xFFu);
-        int8 b0 = unpack_u32x2_to_dpas_b(cur.s0, cur.s1, (half2)(s0, s0), s_e2m1);
-        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), b0, c0);
-        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), b0, c1);
-        int8 b1 = unpack_u32x2_to_dpas_b(cur.s2, cur.s3, (half2)(s1, s1), s_e2m1);
-        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), b1, c0);
-        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), b1, c1);
-
-        int kx1 = kx0 + 32;
-        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx1, 0), ab0);
-        intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx1, 8), ab1);
-
-        half s2 = (half)ue4m3_to_f32((csc >> 16) & 0xFFu);
-        half s3 = (half)ue4m3_to_f32((csc >> 24) & 0xFFu);
-        int8 b2 = unpack_u32x2_to_dpas_b(cur.s4, cur.s5, (half2)(s2, s2), s_e2m1);
-        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), b2, c0);
-        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), b2, c1);
-        int8 b3 = unpack_u32x2_to_dpas_b(cur.s6, cur.s7, (half2)(s3, s3), s_e2m1);
-        c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), b3, c0);
-        c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), b3, c1);
+        DPAS_K64(kx0 + 64, pw1, ps1);
     }
+    #undef DPAS_K64
 
     uint gn_out = nt_raw * 16u + lane;
     __global float *out_sk = out_f32 + (ulong)sk * (ulong)M * (ulong)N;

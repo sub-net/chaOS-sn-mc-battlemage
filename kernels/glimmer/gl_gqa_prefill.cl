@@ -1,18 +1,12 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Causal GQA Prefill + Fused Sigmoid Gate Multiply.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Causal GQA Prefill + Fused Gate + FP16 Out.
  *
- * 8 SIMD16 subgroups per WG (`local = (128, 1, 1)`) share the exact same KV head (`kvh = qh >> 4`)
- * for 8x L1/L2 KV reuse across prefill tokens `r = 0..B-1`.
- * Handles both SWA-2048 ring and Global-NoPE lossless BF16 KV (`512` BF16 elems/row).
- *
+ * Software-pipelines `k_next` / `v_next` `intel_sub_group_block_read_us8` behind current-token dot/softmax/FMA,
+ * hiding BF16 KV cache latency across 8 Q-heads sharing 1 KV head!
+ * Bit 1 of `flags` (`desc[4] >> 32`) selects direct FP16 output (`X_F16`).
  * Launch grid: groups_x = 4, groups_y = B, groups_z = 1, local = (128, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 6 x u64):
- *   desc[0]: attn_out_ptr (float [B, 4096])
- *   desc[1]: q_rot_ptr    (float [B, 4096])
- *   desc[2]: kv_layer_ptr (ushort [kv_rows, 512], BF16)
- *   desc[3]: qkvg_in_ptr  (float [B, 8704])
- *   desc[4]: (ulong)base_pos | ((ulong)is_swa << 32)
- *   desc[5]: (ulong)swa_window | ((ulong)as_uint(attn_scale_log2e) << 32)
  */
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 static inline float bf16_to_f32(ushort h) {
     return as_float((uint)h << 16);
@@ -24,13 +18,17 @@ __kernel void gl_gqa_prefill(
     __global const ulong * restrict desc
 ) {
     __global float *attn_out        = (__global float *)desc[0];
+    __global ushort *attn_out_f16   = (__global ushort *)desc[0];
     __global const float *q_rot     = (__global const float *)desc[1];
     __global const ushort *kv_layer = (__global const ushort *)desc[2];
     __global const float *qkvg_in   = (__global const float *)desc[3];
     uint base_pos                   = (uint)(desc[4] & 0xFFFFFFFFul);
-    uint is_swa                     = (uint)(desc[4] >> 32);
+    uint flags                      = (uint)(desc[4] >> 32);
     uint swa_window                 = (uint)(desc[5] & 0xFFFFFFFFul);
     float attn_scale_log2e          = as_float((uint)(desc[5] >> 32));
+
+    uint is_swa     = flags & 1u;
+    uint out_is_f16 = (flags >> 1) & 1u;
 
     uint hg = get_group_id(0); // 0..3
     uint r  = get_group_id(1);
@@ -52,13 +50,24 @@ __kernel void gl_gqa_prefill(
     float l_sum = 0.0f;
     float8 o_reg = (float8)(0.0f);
 
+    uint mask = swa_window - 1u;
+    uint cpos0 = (is_swa != 0u) ? (start_t & mask) : start_t;
+    __global const ushort *kv_k0 = kv_layer + (ulong)cpos0 * 512ul + (ulong)(kvh * 128u);
+    ushort8 kr_next = intel_sub_group_block_read_us8(kv_k0);
+    ushort8 vr_next = intel_sub_group_block_read_us8(kv_k0 + 256ul);
+
     __attribute__((opencl_unroll_hint(1)))
     for (uint t = start_t; t < end_t; ++t) {
-        uint cpos = (is_swa != 0u) ? (t & (swa_window - 1u)) : t;
-        __global const ushort *k_row = kv_layer + (ulong)cpos * 512ul + (ulong)(kvh * 128u);
-        __global const ushort *v_row = k_row + 256ul;
+        ushort8 kr = kr_next;
+        ushort8 vr = vr_next;
+        if (t + 1u < end_t) {
+            uint nt = t + 1u;
+            uint ncpos = (is_swa != 0u) ? (nt & mask) : nt;
+            __global const ushort *nkv = kv_layer + (ulong)ncpos * 512ul + (ulong)(kvh * 128u);
+            kr_next = intel_sub_group_block_read_us8(nkv);
+            vr_next = intel_sub_group_block_read_us8(nkv + 256ul);
+        }
 
-        ushort8 kr = intel_sub_group_block_read_us8(k_row);
         float8 kf = (float8)(
             bf16_to_f32(kr.s0), bf16_to_f32(kr.s1), bf16_to_f32(kr.s2), bf16_to_f32(kr.s3),
             bf16_to_f32(kr.s4), bf16_to_f32(kr.s5), bf16_to_f32(kr.s6), bf16_to_f32(kr.s7)
@@ -80,7 +89,6 @@ __kernel void gl_gqa_prefill(
             l_sum += p_wt;
         }
 
-        ushort8 vr = intel_sub_group_block_read_us8(v_row);
         float8 vf = (float8)(
             bf16_to_f32(vr.s0), bf16_to_f32(vr.s1), bf16_to_f32(vr.s2), bf16_to_f32(vr.s3),
             bf16_to_f32(vr.s4), bf16_to_f32(vr.s5), bf16_to_f32(vr.s6), bf16_to_f32(vr.s7)
@@ -98,8 +106,14 @@ __kernel void gl_gqa_prefill(
     float8 sig = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-g));
     float8 out_v = norm_o * sig;
 
-    intel_sub_group_block_write8(
-        (__global uint *)(attn_out + (ulong)r * 4096ul + (ulong)qh * 128ul),
-        as_uint8(out_v)
-    );
+    ulong out_off = (ulong)r * 4096ul + (ulong)qh * 128ul;
+    if (out_is_f16 != 0u) {
+        ushort8 out_h = as_ushort8(convert_half8(out_v));
+        intel_sub_group_block_write_us8(attn_out_f16 + out_off, out_h);
+    } else {
+        intel_sub_group_block_write8(
+            (__global uint *)(attn_out + out_off),
+            as_uint8(out_v)
+        );
+    }
 }

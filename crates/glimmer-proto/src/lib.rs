@@ -136,7 +136,8 @@ pub mod kslot {
     pub const F32_TO_F16: usize = 26;
     pub const NVFP4_M16_GATE_UP_SWIGLU: usize = 27;
     pub const REPACK_NVFP4_TILE16: usize = 28;
-    pub const COUNT: usize = 29;
+    pub const NVFP4_GEMM_M16_256: usize = 29;
+    pub const COUNT: usize = 30;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).
