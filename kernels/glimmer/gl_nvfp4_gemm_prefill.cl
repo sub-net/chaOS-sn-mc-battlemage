@@ -152,15 +152,16 @@ __kernel void gl_nvfp4_gemm_prefill(
         #undef RUN_K32
     }
 
-    __global float *out_sk = out_f32 + (ulong)sk * (ulong)M * (ulong)N;
+    __global uint *out_sk = (__global uint *)(out_f32 + (ulong)sk * (ulong)M * (ulong)N);
     uint out_m0 = wg_m * 128u + sg_m * 32u;
-    uint out_c0 = nt0_raw * 16u + lane;
-    uint out_c1 = nt1_raw * 16u + lane;
+    ulong out_c0 = (ulong)(nt0_raw * 16u);
+    ulong out_c1 = (ulong)(nt1_raw * 16u);
     #define STORE_R(ROW_OFF, ACC0, ACC1, COMP) do { \
         uint _gm = out_m0 + (ROW_OFF); \
         if (_gm < M) { \
-            out_sk[(ulong)_gm * (ulong)N + (ulong)out_c0] = (ACC0).COMP * w_s2; \
-            if (nt1_ok) out_sk[(ulong)_gm * (ulong)N + (ulong)out_c1] = (ACC1).COMP * w_s2; \
+            ulong _ro = (ulong)_gm * (ulong)N; \
+            intel_sub_group_block_write(out_sk + _ro + out_c0, as_uint((ACC0).COMP * w_s2)); \
+            if (nt1_ok) intel_sub_group_block_write(out_sk + _ro + out_c1, as_uint((ACC1).COMP * w_s2)); \
         } \
     } while (0)
     #define STORE_8(BASE, ACC0, ACC1) do { \

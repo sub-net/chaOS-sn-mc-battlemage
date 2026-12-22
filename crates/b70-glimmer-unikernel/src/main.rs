@@ -581,6 +581,21 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 local_size: [128, 1, 1],
             },
         ),
+        (
+            kslot::NVFP4_PREFILL_GATE_UP_SWIGLU,
+            "gl_nvfp4_prefill_gate_up_swiglu.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 1024,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
     ];
 
     for (slot, name, cfg) in specs {
@@ -593,7 +608,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.15.0-muse-glimmer-prefix-splitk";
+    const VERSION: &'static str = "0.16.0-muse-glimmer-fused-pf";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");

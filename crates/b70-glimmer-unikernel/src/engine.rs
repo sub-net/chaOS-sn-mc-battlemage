@@ -282,7 +282,6 @@ fn push_target_body(
     let inter = INTERMEDIATE_SIZE as u32;
     let q_dim = Q_DIM as u32;
     let qkvg_dim = QKVG_DIM as u32;
-    let gu_dim = GATE_UP_DIM as u32;
     let xe_cores = gpu.rt.xe_cores();
 
     // 1. Embed lookup + scaleless RMSNorm -> `RES`, then layer-0 `in_norm` -> `X_F16` (B>=3) or `NORM_OUT` (B<=2).
@@ -589,31 +588,23 @@ fn push_target_body(
                 down_sk,
             )?;
         } else {
-            push_linear_f16_sk(
-                gpu,
-                scr_va(scratch::GATE_UP),
-                scr_va(scratch::X_F16),
-                l.w_gu_data,
-                l.w_gu_scale,
-                l.w_gu_s2,
-                b,
-                gu_dim,
-                h,
-                1,
-            )?;
+            // Fused 256-GRF prefill Gate+Up+SwiGLU -> FP16 `FFN_ACT` (eliminates 40.9 MB/layer GATE_UP round-trip!).
             gpu.push_op(
-                kslot::SWIGLU,
-                [ceil_div(inter, 256), b, 1],
+                kslot::NVFP4_PREFILL_GATE_UP_SWIGLU,
+                [ceil_div(b, 128), ceil_div(inter, 128), 1],
                 &[
+                    scr_va(scratch::FFN_ACT),
                     scr_va(scratch::X_F16),
-                    scr_va(scratch::GATE_UP),
-                    pack_u32x2(inter, 1),
+                    wt_va(l.w_gu_data),
+                    wt_va(l.w_gu_scale),
+                    pack_u32x2(b, inter),
+                    pack_u32x2(h, l.w_gu_s2.to_bits()),
                 ],
             )?;
             push_linear_f16_sk(
                 gpu,
                 scr_va(scratch::SPLIT_DELTA),
-                scr_va(scratch::X_F16),
+                scr_va(scratch::FFN_ACT),
                 l.w_down_data,
                 l.w_down_scale,
                 l.w_down_s2,
@@ -1452,33 +1443,18 @@ pub fn bench_breakdown(
             ],
         )
     })?;
-    // Direct A/B: 128N (100% occupancy) vs 256N on M=16 projections!
     let lm_m16_grid = ceil_div(hdr.vocab_size, 512);
-    measure(gpu, "m16_qkvg (auto,sk4)", nvfp4_bytes(qkvg_dim, h), 32 * (qkvg_dim as u64) * (h as u64), |g| {
+    measure(gpu, "m16_qkvg (256N,sk4)", nvfp4_bytes(qkvg_dim, h), 32 * (qkvg_dim as u64) * (h as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 16, qkvg_dim, h, 4)
     })?;
-    measure(gpu, "m16_qkvg (256N,sk4)", nvfp4_bytes(qkvg_dim, h), 32 * (qkvg_dim as u64) * (h as u64), |g| {
-        g.push_op(
-            kslot::NVFP4_GEMM_M16_256,
-            [ceil_div(qkvg_dim, 256), 4, 1],
-            &[scr_va(scratch::QKVG), scr_va(scratch::X_F16), wt_va(l.w_qkvg_data), wt_va(l.w_qkvg_scale), pack_u32x2(16, qkvg_dim), pack_u32x2(h, l.w_qkvg_s2.to_bits()), 4],
-        )
-    })?;
-    measure(gpu, "m16_wo   (auto,sk4)", nvfp4_bytes(h, q_dim), 32 * (h as u64) * (q_dim as u64), |g| {
+    measure(gpu, "m16_wo   (128N,sk4)", nvfp4_bytes(h, q_dim), 32 * (h as u64) * (q_dim as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_o_data, l.w_o_scale, l.w_o_s2, 16, h, q_dim, 4)
     })?;
     measure(gpu, "m16_gu_swi (16,39936)", nvfp4_bytes(gu_dim, h), 32 * (gu_dim as u64) * (h as u64), |g| {
         push_m16_gate_up_swiglu_f16(g, scr_va(scratch::FFN_ACT), scr_va(scratch::X_F16), l.w_gu_data, l.w_gu_scale, l.w_gu_s2, 16, inter, h)
     })?;
-    measure(gpu, "m16_down (auto,sk6)", nvfp4_bytes(h, inter), 32 * (h as u64) * (inter as u64), |g| {
-        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 16, h, inter, 6)
-    })?;
     measure(gpu, "m16_down (256N,sk6)", nvfp4_bytes(h, inter), 32 * (h as u64) * (inter as u64), |g| {
-        g.push_op(
-            kslot::NVFP4_GEMM_M16_256,
-            [ceil_div(h, 256), 6, 1],
-            &[scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), wt_va(l.w_down_data), wt_va(l.w_down_scale), pack_u32x2(16, h), pack_u32x2(inter, l.w_down_s2.to_bits()), 6],
-        )
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 16, h, inter, 6)
     })?;
     measure(gpu, "m16_lm_m0 (5K,395)", nvfp4_bytes(hdr.vocab_size, h), 32 * (hdr.vocab_size as u64) * (h as u64), |g| {
         g.push_op(
@@ -1519,7 +1495,7 @@ pub fn bench_breakdown(
         )
     })?;
     let kv0_va = swa_layer_va(l.kv_layer_idx);
-    measure(gpu, "qk_rope_m16 (34WG)", 16 * 4 * (qkvg_dim as u64) * 4, 1, |g| {
+    measure(gpu, "qk_rope_m16 (sk4)", 16 * 4 * (qkvg_dim as u64) * 4, 1, |g| {
         g.push_op(
             kslot::QK_NORM_ROPE_KV,
             [34, 16, 1],
@@ -1668,14 +1644,22 @@ pub fn bench_breakdown(
     measure(gpu, "pf_gu256 (M,39936)", nvfp4_bytes(gu_dim, h), 2 * (pm as u64) * (gu_dim as u64) * (h as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_gu_data, l.w_gu_scale, l.w_gu_s2, pm, gu_dim, h, 1)
     })?;
-    gpu.push_op(
-        kslot::SWIGLU,
-        [ceil_div(inter, 256), pm, 1],
-        &[scr_va(scratch::X_F16), scr_va(scratch::GATE_UP), pack_u32x2(inter, 1)],
-    )?;
-    gpu.flush()?;
+    measure(gpu, "pf_gu_swi (M,fused)", nvfp4_bytes(gu_dim, h), 2 * (pm as u64) * (gu_dim as u64) * (h as u64), |g| {
+        g.push_op(
+            kslot::NVFP4_PREFILL_GATE_UP_SWIGLU,
+            [ceil_div(pm, 128), ceil_div(inter, 128), 1],
+            &[
+                scr_va(scratch::FFN_ACT),
+                scr_va(scratch::X_F16),
+                wt_va(l.w_gu_data),
+                wt_va(l.w_gu_scale),
+                pack_u32x2(pm, inter),
+                pack_u32x2(h, l.w_gu_s2.to_bits()),
+            ],
+        )
+    })?;
     measure(gpu, "pf_down (sk3,M)", nvfp4_bytes(h, inter), 2 * (pm as u64) * (h as u64) * (inter as u64), |g| {
-        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_down_data, l.w_down_scale, l.w_down_s2, pm, h, inter, 3)
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, pm, h, inter, 3)
     })?;
 
     Ok(())

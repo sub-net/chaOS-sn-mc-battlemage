@@ -57,6 +57,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_repack_nvfp4_tile16", BASE_OPTS, 128, False),
     ("gl_nvfp4_gemm_m16_256", BASE_OPTS, 128, True),
     ("gl_gqa_m16_xmx", BASE_OPTS, 128, True),
+    ("gl_nvfp4_prefill_gate_up_swiglu", LARGE_GRF_OPTS, 256, True),
 ]
 
 

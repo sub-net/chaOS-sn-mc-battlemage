@@ -237,8 +237,11 @@ __kernel void gl_lm_head_m16_part(
         return;
     }
 
-    // mode == 1: DFlash-2 RAW top-16 across 512 cols in 4-row chunks using 4 KiB `s_tile` +
-    // 1-instruction-init unsorted 16-lane register top-16 tracker (ZERO `shuffle_up`!)
+    // mode == 1: DFlash-2 RAW top-16 across 512 cols in 4-row chunks using ALL 16 SGs (4 SGs/row -> 4x parallel!)
+    // Each SG owns a 64-col slice per pass (128 cols total across 2 passes -> only 7 merge iterations!),
+    // then merges 4 SGs' top-16 via `s_tile` (4 KiB = 512 vals + 512 ids) in 3 parallel iterations!
+    uint row_g = sg >> 2; // 0..3 (which of the 4 rows in this chunk)
+    uint sub_g = sg & 3u; // 0..3 (which 64-col slice of the 256-col pass)
     __attribute__((opencl_unroll_hint(1)))
     for (uint chunk = 0u; chunk < 4u; ++chunk) {
         uint r0 = chunk * 4u;
@@ -270,22 +273,24 @@ __kernel void gl_lm_head_m16_part(
             s_tile[3u * 256u + tid] = v4.s3 * w_s2;
             barrier(CLK_LOCAL_MEM_FENCE);
 
-            if (sg < 4u && (r0 + sg) < M) {
-                uint row_off = sg * 256u;
+            if ((r0 + row_g) < M) {
+                uint row_off = row_g * 256u;
                 uint n_valid = min(256u, vocab_size - base_col);
-                uint c_start = 0u;
+                uint s_beg   = sub_g * 64u;
+                uint s_end   = min(s_beg + 64u, n_valid);
+                uint c_start = s_beg;
                 if (pass == 0u) {
-                    // Seed all 16 lanes in 1 step instead of 16 serial insertions!
-                    tv     = (lane < n_valid) ? s_tile[row_off + lane] : -1.0e30f;
-                    ti     = (lane < n_valid) ? (base_col + lane) : 0u;
+                    uint col0_s = s_beg + lane;
+                    tv     = (col0_s < s_end) ? s_tile[row_off + col0_s] : -1.0e30f;
+                    ti     = (col0_s < s_end) ? (base_col + col0_s) : 0u;
                     thresh = sub_group_reduce_min(tv);
                     min_l  = sub_group_reduce_min((tv == thresh) ? lane : 16u);
-                    c_start = 16u;
+                    c_start = s_beg + 16u;
                 }
                 __attribute__((opencl_unroll_hint(1)))
-                for (uint c16 = c_start; c16 < n_valid; c16 += 16u) {
+                for (uint c16 = c_start; c16 < s_end; c16 += 16u) {
                     uint col = c16 + lane;
-                    float v = (col < n_valid) ? s_tile[row_off + col] : -1.0e30f;
+                    float v = (col < s_end) ? s_tile[row_off + col] : -1.0e30f;
                     while (sub_group_any(v > thresh)) {
                         float mx = sub_group_reduce_max(v);
                         uint wlane = sub_group_reduce_min((v == mx) ? lane : 16u);
@@ -302,11 +307,38 @@ __kernel void gl_lm_head_m16_part(
             barrier(CLK_LOCAL_MEM_FENCE);
         }
 
-        if (sg < 4u && (r0 + sg) < M) {
-            uint r = r0 + sg;
+        // Merge the 4 SGs' top-16 per row in `s_tile` (vals[0..256), ids[256..512) — fits easily in 4 KiB!).
+        __local float *s_mv = s_tile;
+        __local uint  *s_mi = (__local uint *)(s_tile + 256u);
+        uint m_off = (row_g * 4u + sub_g) * 16u + lane;
+        s_mv[m_off] = tv;
+        s_mi[m_off] = ti;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sub_g == 0u && (r0 + row_g) < M) {
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint p = 1u; p < 4u; ++p) {
+                uint p_off = (row_g * 4u + p) * 16u + lane;
+                float v = s_mv[p_off];
+                uint  id_p = s_mi[p_off];
+                while (sub_group_any(v > thresh)) {
+                    float mx = sub_group_reduce_max(v);
+                    uint wlane = sub_group_reduce_min((v == mx) ? lane : 16u);
+                    uint win_id = sub_group_broadcast(id_p, wlane);
+                    if (lane == min_l) {
+                        tv = mx;
+                        ti = win_id;
+                    }
+                    thresh = sub_group_reduce_min(tv);
+                    min_l  = sub_group_reduce_min((tv == thresh) ? lane : 16u);
+                    if (lane == wlane) v = -1.0e30f;
+                }
+            }
+            uint r = r0 + row_g;
             ulong oidx = ((ulong)r * (ulong)grid_x + (ulong)wg) * 16ul + (ulong)lane;
             out_vals[oidx] = tv;
             out_ids[oidx]  = ti;
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }

@@ -212,17 +212,17 @@ __kernel void gl_nvfp4_gemm_prefill_256(
     }
     #undef COMPUTE_K32
 
-    __global float *out_sk = out_f32 + (ulong)sk * (ulong)M * (ulong)N;
+    __global uint *out_sk = (__global uint *)(out_f32 + (ulong)sk * (ulong)M * (ulong)N);
     uint out_m0 = wg_m * 128u + sg_m * 32u;
-    uint oc0    = nt0 * 16u + lane;
+    ulong oc0   = (ulong)(nt0 * 16u);
     #define ST(R, A0, A1, A2, A3, C) do { \
         uint _gm = out_m0 + (R); \
         if (_gm < M) { \
-            ulong base = (ulong)_gm * (ulong)N; \
-            out_sk[base + oc0 +  0u] = (A0).C * w_s2; \
-            out_sk[base + oc0 + 16u] = (A1).C * w_s2; \
-            out_sk[base + oc0 + 32u] = (A2).C * w_s2; \
-            out_sk[base + oc0 + 48u] = (A3).C * w_s2; \
+            ulong base = (ulong)_gm * (ulong)N + oc0; \
+            intel_sub_group_block_write(out_sk + base +  0ul, as_uint((A0).C * w_s2)); \
+            intel_sub_group_block_write(out_sk + base + 16ul, as_uint((A1).C * w_s2)); \
+            intel_sub_group_block_write(out_sk + base + 32ul, as_uint((A2).C * w_s2)); \
+            intel_sub_group_block_write(out_sk + base + 48ul, as_uint((A3).C * w_s2)); \
         } \
     } while (0)
     #define ST8(B, A0, A1, A2, A3) \
