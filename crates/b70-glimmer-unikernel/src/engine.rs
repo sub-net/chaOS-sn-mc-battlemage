@@ -146,7 +146,7 @@ fn push_linear_f16_sk(
         } else {
             gpu.push_op(kslot::NVFP4_GEMM_M16, [ceil_div(n, 128), split_k, 1], &desc)
         }
-    } else if split_k == 1 && n >= 8_192 && (n % 256) == 0 {
+    } else if n >= 8_192 && (n % 256) == 0 && (k / split_k) % 64 == 0 {
         let desc = [
             out_va,
             x_f16_va,
@@ -154,10 +154,11 @@ fn push_linear_f16_sk(
             wt_va(w_scale_off),
             pack_u32x2(m, n),
             pack_u32x2(k, w_s2.to_bits()),
+            split_k as u64,
         ];
         gpu.push_op(
             kslot::NVFP4_GEMM_PREFILL_256,
-            [ceil_div(m, 128), ceil_div(n, 256), 1],
+            [ceil_div(m, 128), ceil_div(n, 256), split_k],
             &desc,
         )
     } else {
@@ -204,7 +205,7 @@ fn push_linear_sk(
         gpu.push_op(kslot::NVFP4_MATVEC, [grid_x, m, split_k], &desc)
     } else if m <= 16 {
         push_linear_m16_pre(gpu, out_va, x_va, w_data_off, w_scale_off, w_s2, m, n, k, split_k, 1.0)
-    } else if split_k == 1 && n >= 8_192 && (n % 256) == 0 {
+    } else if n >= 8_192 && (n % 256) == 0 && (k / split_k) % 64 == 0 {
         push_f32_to_f16(gpu, scr_va(scratch::X_F16), x_va, m * k, 1.0)?;
         let desc = [
             out_va,
@@ -213,10 +214,11 @@ fn push_linear_sk(
             wt_va(w_scale_off),
             pack_u32x2(m, n),
             pack_u32x2(k, w_s2.to_bits()),
+            split_k as u64,
         ];
         gpu.push_op(
             kslot::NVFP4_GEMM_PREFILL_256,
-            [ceil_div(m, 128), ceil_div(n, 256), 1],
+            [ceil_div(m, 128), ceil_div(n, 256), split_k],
             &desc,
         )
     } else {
@@ -1388,9 +1390,6 @@ pub fn bench_breakdown(
     })?;
     // Pure FP16-input benchmarks (matching fused target body with ZERO F32_TO_F16 overhead!)
     let lm_m16_grid = ceil_div(hdr.vocab_size, 512);
-    measure(gpu, "m16_qkvg (sk2,256)", nvfp4_bytes(qkvg_dim, h), 32 * (qkvg_dim as u64) * (h as u64), |g| {
-        push_linear_f16_sk(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 16, qkvg_dim, h, 2)
-    })?;
     measure(gpu, "m16_qkvg (sk4,256)", nvfp4_bytes(qkvg_dim, h), 32 * (qkvg_dim as u64) * (h as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 16, qkvg_dim, h, 4)
     })?;

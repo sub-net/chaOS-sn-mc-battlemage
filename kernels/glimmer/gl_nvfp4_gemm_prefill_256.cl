@@ -7,8 +7,8 @@
  *   - Hardware `intel_sub_group_block_read4` (4 x 256 B contiguous) + `intel_sub_group_2d_block_read`
  *     with 2-stage software pipelining directly into 32 XMX DPAS ops/SG/iter!
  *
- * Constraints: `N % 256 == 0`, `K % 64 == 0`, `x_f16` 64-byte aligned.
- * Launch grid: groups_x = ceil(M / 128), groups_y = ceil(N / 256), groups_z = 1, local = (256, 1, 1).
+ * Constraints: `N % 256 == 0`, `(K / split_k) % 64 == 0`, `x_f16` 64-byte aligned.
+ * Launch grid: groups_x = ceil(M / 128), groups_y = ceil(N / 256), groups_z = split_k, local = (256, 1, 1).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -51,9 +51,12 @@ __kernel void gl_nvfp4_gemm_prefill_256(
     uint N                        = (uint)(desc[4] >> 32);
     uint K                        = (uint)(desc[5] & 0xFFFFFFFFul);
     float w_s2                    = as_float((uint)(desc[5] >> 32));
+    uint split_k                  = (uint)(desc[6] & 0xFFFFFFFFul);
+    uint sk_cnt                   = (split_k > 1u) ? split_k : 1u;
 
     uint wg_m = get_group_id(0);
     uint wg_n = get_group_id(1);
+    uint sk   = get_group_id(2);
     uint sg   = get_sub_group_id();       // 0..15
     uint lane = get_sub_group_local_id(); // 0..15
     uint tid  = sg * 16u + lane;
@@ -81,17 +84,22 @@ __kernel void gl_nvfp4_gemm_prefill_256(
     __global const uint *st2 = w_scales + (ulong)(nt0 + 2u) * st_stride;
     __global const uint *st3 = w_scales + (ulong)(nt0 + 3u) * st_stride;
 
-    uint k64_tot = K >> 6;
+    uint k64_tot    = K >> 6;
+    uint k64_per_sk = k64_tot / sk_cnt;
+    uint k64_start  = sk * k64_per_sk;
+    uint k64_end    = k64_start + k64_per_sk;
 
-    // Prologue: prefetch k=0..31 (4 x 256 B contiguous) + k=0..63 scales (4 x 64 B contiguous).
-    uint4 pw0 = intel_sub_group_block_read4(wt0);
-    uint4 pw1 = intel_sub_group_block_read4(wt1);
-    uint4 pw2 = intel_sub_group_block_read4(wt2);
-    uint4 pw3 = intel_sub_group_block_read4(wt3);
-    uint  sc0 = intel_sub_group_block_read(st0);
-    uint  sc1 = intel_sub_group_block_read(st1);
-    uint  sc2 = intel_sub_group_block_read(st2);
-    uint  sc3 = intel_sub_group_block_read(st3);
+    // Prologue: prefetch k=k64_start*64 + 0..31 (4 x 256 B) + k64_start scales (4 x 64 B).
+    ulong p0_off  = (ulong)(k64_start * 128u);
+    ulong p0_soff = (ulong)(k64_start * 16u);
+    uint4 pw0 = intel_sub_group_block_read4(wt0 + p0_off);
+    uint4 pw1 = intel_sub_group_block_read4(wt1 + p0_off);
+    uint4 pw2 = intel_sub_group_block_read4(wt2 + p0_off);
+    uint4 pw3 = intel_sub_group_block_read4(wt3 + p0_off);
+    uint  sc0 = intel_sub_group_block_read(st0 + p0_soff);
+    uint  sc1 = intel_sub_group_block_read(st1 + p0_soff);
+    uint  sc2 = intel_sub_group_block_read(st2 + p0_soff);
+    uint  sc3 = intel_sub_group_block_read(st3 + p0_soff);
 
     float8 c00=(float8)(0.0f), c01=(float8)(0.0f), c02=(float8)(0.0f), c03=(float8)(0.0f);
     float8 c10=(float8)(0.0f), c11=(float8)(0.0f), c12=(float8)(0.0f), c13=(float8)(0.0f);
@@ -163,7 +171,7 @@ __kernel void gl_nvfp4_gemm_prefill_256(
     } while (0)
 
     __attribute__((opencl_unroll_hint(1)))
-    for (uint k64 = 0u; k64 < k64_tot; ++k64) {
+    for (uint k64 = k64_start; k64 < k64_end; ++k64) {
         // Half 0 (k64*64 + 0): prefetch Half 1 weights while computing Half 0 DPAS!
         uint4 w0 = pw0, w1 = pw1, w2 = pw2, w3 = pw3;
         ulong off1 = (ulong)(k64 * 128u + 64u);
@@ -174,15 +182,15 @@ __kernel void gl_nvfp4_gemm_prefill_256(
 
         int kx0 = (int)(k64 << 6);
         COMPUTE_K32(kx0, w0, w1, w2, w3,
-            sc0 & 0xFFu, (sc0 >> 8) & 0xFFu,
-            sc1 & 0xFFu, (sc1 >> 8) & 0xFFu,
-            sc2 & 0xFFu, (sc2 >> 8) & 0xFFu,
-            sc3 & 0xFFu, (sc3 >> 8) & 0xFFu);
+            sc0 & 0x7Fu, (sc0 >> 8) & 0x7Fu,
+            sc1 & 0x7Fu, (sc1 >> 8) & 0x7Fu,
+            sc2 & 0x7Fu, (sc2 >> 8) & 0x7Fu,
+            sc3 & 0x7Fu, (sc3 >> 8) & 0x7Fu);
 
         // Half 1 (k64*64 + 32): prefetch next k64+1 Half 0 weights + scales while computing Half 1 DPAS!
         w0 = pw0; w1 = pw1; w2 = pw2; w3 = pw3;
         uint cur_sc0 = sc0, cur_sc1 = sc1, cur_sc2 = sc2, cur_sc3 = sc3;
-        if (k64 + 1u < k64_tot) {
+        if (k64 + 1u < k64_end) {
             uint nk = k64 + 1u;
             ulong noff = (ulong)(nk * 128u);
             ulong nsoff = (ulong)(nk * 16u);
@@ -197,23 +205,24 @@ __kernel void gl_nvfp4_gemm_prefill_256(
         }
 
         COMPUTE_K32(kx0 + 32, w0, w1, w2, w3,
-            (cur_sc0 >> 16) & 0xFFu, (cur_sc0 >> 24) & 0xFFu,
-            (cur_sc1 >> 16) & 0xFFu, (cur_sc1 >> 24) & 0xFFu,
-            (cur_sc2 >> 16) & 0xFFu, (cur_sc2 >> 24) & 0xFFu,
-            (cur_sc3 >> 16) & 0xFFu, (cur_sc3 >> 24) & 0xFFu);
+            (cur_sc0 >> 16) & 0x7Fu, (cur_sc0 >> 24) & 0x7Fu,
+            (cur_sc1 >> 16) & 0x7Fu, (cur_sc1 >> 24) & 0x7Fu,
+            (cur_sc2 >> 16) & 0x7Fu, (cur_sc2 >> 24) & 0x7Fu,
+            (cur_sc3 >> 16) & 0x7Fu, (cur_sc3 >> 24) & 0x7Fu);
     }
     #undef COMPUTE_K32
 
+    __global float *out_sk = out_f32 + (ulong)sk * (ulong)M * (ulong)N;
     uint out_m0 = wg_m * 128u + sg_m * 32u;
     uint oc0    = nt0 * 16u + lane;
     #define ST(R, A0, A1, A2, A3, C) do { \
         uint _gm = out_m0 + (R); \
         if (_gm < M) { \
             ulong base = (ulong)_gm * (ulong)N; \
-            out_f32[base + oc0 +  0u] = (A0).C * w_s2; \
-            out_f32[base + oc0 + 16u] = (A1).C * w_s2; \
-            out_f32[base + oc0 + 32u] = (A2).C * w_s2; \
-            out_f32[base + oc0 + 48u] = (A3).C * w_s2; \
+            out_sk[base + oc0 +  0u] = (A0).C * w_s2; \
+            out_sk[base + oc0 + 16u] = (A1).C * w_s2; \
+            out_sk[base + oc0 + 32u] = (A2).C * w_s2; \
+            out_sk[base + oc0 + 48u] = (A3).C * w_s2; \
         } \
     } while (0)
     #define ST8(B, A0, A1, A2, A3) \

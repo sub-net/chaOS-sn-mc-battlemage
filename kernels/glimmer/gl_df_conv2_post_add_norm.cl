@@ -1,23 +1,13 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm + Fused Aux Out.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm + Fused Aux Out.
  *
- * Reduces `split_k` partials of `sub_in`, applies side-1 2-tap group-16 post-conv, adds to
- * `res_inout[r, c]`, and applies un-offset RMSNorm (`eps = 1e-5`) into FP32 `h_out[r, c]`.
+ * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]` instead of `buf[7]`), doubling per-core occupancy
+ * on all 10 DFlash-2 drafter norm launches!
  * High 2 bits of `desc[7]` low 32b (`aux_mode = split_k_raw >> 30`):
  *   - `0`: FP32 `h_out` only (`desc[8]` not read)
  *   - `1`: also writes BF16 `aux_out[r, c]` (`desc[8]`) for zero-barrier `gl_df_conv2_proj_pre`
  *   - `2`: also writes FP16 `aux_out[r - 1, c]` (`desc[8]`) for `r >= 1` (feeds `LM_HEAD_M16_PART` directly!)
  *
- * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 8 or 9 x u64):
- *   desc[0]: res_inout_ptr  (float [16, H])
- *   desc[1]: h_out_ptr      (float [16, H])
- *   desc[2]: sub_in_ptr     (float [split_k, 16, H])
- *   desc[3]: coeff_in_ptr   (float [16, 1664])
- *   desc[4]: base_bf16_ptr  (ushort [4, H])
- *   desc[5]: norm_w_ptr     (float [H])
- *   desc[6]: (ulong)hidden_size | ((ulong)as_uint(eps) << 32)
- *   desc[7]: (ulong)(split_k | (aux_mode << 30)) | ((ulong)split_stride_f32 << 32)
- *   desc[8]: aux_out_ptr    (ushort *, only read when aux_mode != 0)
+ * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (512, 1, 1) (128-GRF, 0 B spill).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -32,7 +22,7 @@ static inline ushort f32_to_bf16(float f) {
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
 __kernel void gl_df_conv2_post_add_norm(
     __global const ulong * restrict desc
 ) {
@@ -51,10 +41,10 @@ __kernel void gl_df_conv2_post_add_norm(
     uint split_k  = sk_raw & 0x3FFFFFFFu;
     __global ushort *aux_out = (aux_mode != 0u) ? ((__global ushort *)desc[8]) : (__global ushort *)0;
 
-    uint r    = get_group_id(0); // 0..15
-    uint sg   = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-    uint tid  = sg * 16u + lane;
+    uint r    = get_group_id(0);          // 0..15
+    uint sg   = get_sub_group_id();       // 0..31
+    uint lane = get_sub_group_local_id(); // 0..15
+    uint tid  = sg * 16u + lane;          // 0..511
 
     const uint groups = hidden_size >> 4; // 416
     const uint pdim   = groups * 4u;      // 1664
@@ -62,13 +52,12 @@ __kernel void gl_df_conv2_post_add_norm(
 
     __local float s_c2[416];
     __local float s_c3[416];
-    __local float s_sg[16];
+    __local float s_sg[32];
 
     __global const float *cr = coeff_in + (ulong)r * (ulong)pdim;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < groups; i += 256u) {
-        s_c2[i] = cr[2u * groups + i];
-        s_c3[i] = cr[3u * groups + i];
+    if (tid < groups) {
+        s_c2[tid] = cr[2u * groups + tid];
+        s_c3[tid] = cr[3u * groups + tid];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -79,12 +68,12 @@ __kernel void gl_df_conv2_post_add_norm(
     __global const ushort *b3   = base_bf16 + 3ul * (ulong)hidden_size;
 
     uint n4 = hidden_size >> 2;
-    float4 buf[7];
+    float4 buf[4];
     float sum_sq = 0.0f;
 
     #pragma unroll
-    for (uint j = 0u; j < 7u; ++j) {
-        uint i = tid + j * 256u;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
         if (i < n4) {
             uint c0 = i << 2;
             uint g  = c0 >> 4;
@@ -121,7 +110,7 @@ __kernel void gl_df_conv2_post_add_norm(
     if (lane == 0u) s_sg[sg] = sg_s;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane]);
+        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
         if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -132,8 +121,8 @@ __kernel void gl_df_conv2_post_add_norm(
     __global ushort *ao_f16  = (aux_mode == 2u && r >= 1u) ? (aux_out + (ulong)(r - 1u) * (ulong)hidden_size) : (__global ushort *)0;
 
     #pragma unroll
-    for (uint j = 0u; j < 7u; ++j) {
-        uint i = tid + j * 256u;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
         if (i < n4) {
             float4 nw = vload4(i, norm_w);
             float4 nv = buf[j] * (inv * nw);

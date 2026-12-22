@@ -55,8 +55,10 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
     uint tid  = sg * 16u + lane;          // 0..127
 
     __local half2 s_e2m1[256];
+    __local half  s_ue4m3[128];
     s_e2m1[tid]        = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
     s_e2m1[tid + 128u] = (half2)(e2m1_1x_f16((tid + 128u) & 0xFu), e2m1_1x_f16((tid + 128u) >> 4));
+    s_ue4m3[tid]       = (half)ue4m3_to_f32(tid);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     uint inter_tiles = inter >> 4;
@@ -93,8 +95,8 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
         short8 a1l = as_short8(vload8(0, &ab1[0]));
         short8 a1h = as_short8(vload8(0, &ab1[8]));
 
-        half sg0 = (half)ue4m3_to_f32(pscg & 0xFFu);
-        half sg1 = (half)ue4m3_to_f32((pscg >> 8) & 0xFFu);
+        half sg0 = s_ue4m3[pscg & 0x7Fu];
+        half sg1 = s_ue4m3[(pscg >> 8) & 0x7Fu];
         int8 bg0 = unpack_u32x2_to_dpas_b(pwg.s0, pwg.s1, (half2)(sg0, sg0), s_e2m1);
         g0 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, bg0, g0);
         g1 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, bg0, g1);
@@ -102,8 +104,8 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
         g0 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, bg1, g0);
         g1 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, bg1, g1);
 
-        half su0 = (half)ue4m3_to_f32(pscu & 0xFFu);
-        half su1 = (half)ue4m3_to_f32((pscu >> 8) & 0xFFu);
+        half su0 = s_ue4m3[pscu & 0x7Fu];
+        half su1 = s_ue4m3[(pscu >> 8) & 0x7Fu];
         int8 bu0 = unpack_u32x2_to_dpas_b(pwu.s0, pwu.s1, (half2)(su0, su0), s_e2m1);
         u0 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, bu0, u0);
         u1 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, bu0, u1);
@@ -120,8 +122,8 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
         a1l = as_short8(vload8(0, &ab1[0]));
         a1h = as_short8(vload8(0, &ab1[8]));
 
-        half sg2 = (half)ue4m3_to_f32((pscg >> 16) & 0xFFu);
-        half sg3 = (half)ue4m3_to_f32((pscg >> 24) & 0xFFu);
+        half sg2 = s_ue4m3[(pscg >> 16) & 0x7Fu];
+        half sg3 = s_ue4m3[(pscg >> 24) & 0x7Fu];
         int8 bg2 = unpack_u32x2_to_dpas_b(pwg.s4, pwg.s5, (half2)(sg2, sg2), s_e2m1);
         g0 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, bg2, g0);
         g1 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, bg2, g1);
@@ -135,8 +137,8 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
             pscg = intel_sub_group_block_read(st_g + (ulong)(nk * 16u));
         }
 
-        half su2 = (half)ue4m3_to_f32((pscu >> 16) & 0xFFu);
-        half su3 = (half)ue4m3_to_f32((pscu >> 24) & 0xFFu);
+        half su2 = s_ue4m3[(pscu >> 16) & 0x7Fu];
+        half su3 = s_ue4m3[(pscu >> 24) & 0x7Fu];
         int8 bu2 = unpack_u32x2_to_dpas_b(pwu.s4, pwu.s5, (half2)(su2, su2), s_e2m1);
         u0 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, bu2, u0);
         u1 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, bu2, u1);
@@ -145,18 +147,20 @@ __kernel void gl_nvfp4_m16_gate_up_swiglu(
         u1 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, bu3, u1);
     }
 
-    uint i_out = nt * 16u + lane;
+    ulong c_base = (ulong)(nt * 16u);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         if ((uint)r < M) {
             float gv = g0[r] * w_s2;
             float uv = u0[r] * w_s2;
-            out_f16[(ulong)r * (ulong)inter + (ulong)i_out] = as_ushort((half)((gv / (1.0f + native_exp(-gv))) * uv));
+            ushort hv = as_ushort((half)((gv / (1.0f + native_exp(-gv))) * uv));
+            intel_sub_group_block_write_us(out_f16 + (ulong)r * (ulong)inter + c_base, hv);
         }
         if ((uint)(r + 8) < M) {
             float gv = g1[r] * w_s2;
             float uv = u1[r] * w_s2;
-            out_f16[(ulong)(r + 8) * (ulong)inter + (ulong)i_out] = as_ushort((half)((gv / (1.0f + native_exp(-gv))) * uv));
+            ushort hv = as_ushort((half)((gv / (1.0f + native_exp(-gv))) * uv));
+            intel_sub_group_block_write_us(out_f16 + (ulong)(r + 8) * (ulong)inter + c_base, hv);
         }
     }
 }

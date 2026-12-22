@@ -74,11 +74,13 @@ __kernel void gl_lm_head_m16_part(
     uint lane = get_sub_group_local_id(); // 0..15
     uint tid  = sg * 16u + lane;
 
-    // 5 KiB total SLM (`s_e2m1` = 1 KiB, `s_tile` = 4 KiB) -> 100% Xe2 occupancy (64 SGs/core)!
+    // 5.25 KiB total SLM (`s_e2m1` = 1 KiB, `s_ue4m3` = 256 B, `s_tile` = 4 KiB) -> 100% Xe2 occupancy!
     __local half2 s_e2m1[256];
+    __local half  s_ue4m3[128];
     __local float s_tile[4 * 256];
 
     s_e2m1[tid] = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
+    if (tid < 128u) s_ue4m3[tid] = (half)ue4m3_to_f32(tid);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     uint v_tiles = vocab_size >> 4;
@@ -117,8 +119,8 @@ __kernel void gl_lm_head_m16_part(
         short8 a0l = as_short8(vload8(0, &ab0[0])), a0h = as_short8(vload8(0, &ab0[8]));
         short8 a1l = as_short8(vload8(0, &ab1[0])), a1h = as_short8(vload8(0, &ab1[8]));
 
-        half s0a = (half)ue4m3_to_f32(ps0 & 0xFFu);
-        half s0b = (half)ue4m3_to_f32((ps0 >> 8) & 0xFFu);
+        half s0a = s_ue4m3[ps0 & 0x7Fu];
+        half s0b = s_ue4m3[(ps0 >> 8) & 0x7Fu];
         int8 b0a = unpack_u32x2_to_dpas_b(pw0.s0, pw0.s1, (half2)(s0a, s0a), s_e2m1);
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0a, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0a, c01);
@@ -126,8 +128,8 @@ __kernel void gl_lm_head_m16_part(
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b0b, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b0b, c01);
 
-        half s1a = (half)ue4m3_to_f32(ps1 & 0xFFu);
-        half s1b = (half)ue4m3_to_f32((ps1 >> 8) & 0xFFu);
+        half s1a = s_ue4m3[ps1 & 0x7Fu];
+        half s1b = s_ue4m3[(ps1 >> 8) & 0x7Fu];
         int8 b1a = unpack_u32x2_to_dpas_b(pw1.s0, pw1.s1, (half2)(s1a, s1a), s_e2m1);
         c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1a, c10);
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1a, c11);
@@ -142,8 +144,8 @@ __kernel void gl_lm_head_m16_part(
         a0l = as_short8(vload8(0, &ab0[0])); a0h = as_short8(vload8(0, &ab0[8]));
         a1l = as_short8(vload8(0, &ab1[0])); a1h = as_short8(vload8(0, &ab1[8]));
 
-        half s0c = (half)ue4m3_to_f32((ps0 >> 16) & 0xFFu);
-        half s0d = (half)ue4m3_to_f32((ps0 >> 24) & 0xFFu);
+        half s0c = s_ue4m3[(ps0 >> 16) & 0x7Fu];
+        half s0d = s_ue4m3[(ps0 >> 24) & 0x7Fu];
         int8 b0c = unpack_u32x2_to_dpas_b(pw0.s4, pw0.s5, (half2)(s0c, s0c), s_e2m1);
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0c, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0c, c01);
@@ -157,8 +159,8 @@ __kernel void gl_lm_head_m16_part(
             ps0 = intel_sub_group_block_read(st0 + (ulong)(nk * 16u));
         }
 
-        half s1c = (half)ue4m3_to_f32((ps1 >> 16) & 0xFFu);
-        half s1d = (half)ue4m3_to_f32((ps1 >> 24) & 0xFFu);
+        half s1c = s_ue4m3[(ps1 >> 16) & 0x7Fu];
+        half s1d = s_ue4m3[(ps1 >> 24) & 0x7Fu];
         int8 b1c = unpack_u32x2_to_dpas_b(pw1.s4, pw1.s5, (half2)(s1c, s1c), s_e2m1);
         c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1c, c10);
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1c, c11);

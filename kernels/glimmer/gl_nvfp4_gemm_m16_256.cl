@@ -1,13 +1,11 @@
 /* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 100%-Occupancy 256N 2-Tile-Reuse M=1..16 NVFP4 XMX DPAS.
  *
- * Exact architectural twin of `510.3 GB/s` `m16_gu_swi` for `w_down` (`sk=6` -> `156` WGs = 97.5% wave
- * balance!) and `w_o` (`sk=4` -> `104` WGs!):
- *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% Xe2 occupancy = 64 SGs/core!**)
- *   - **2 N-tiles/SG = 32 cols/SG = 256 cols/WG**: halves `2d_block_read` L1 traffic!
- *   - **2x-MLP `intel_sub_group_block_read8` ping-pong (`1 KiB` in flight/SG!)**
- *   - ZERO `s_w` SLM + ZERO barriers inside K-loop (`1 KiB` SLM total, `128-GRF`, `0` spill)
+ * Contiguous 8-SG bursts (`nt0 = wg_n*16 + sg`, `nt1 = nt0 + 8`), `s_ue4m3[128]` LUT, and `block_write`:
+ *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% occupancy = 64 SGs/core!**)
+ *   - Eliminates tail waves on `w_qkvg` (`sk=4`: 136 WGs), `w_o` (`sk=4`: 104 WGs), `w_down` (`sk=6`: 156 WGs)
+ *   - ZERO `s_w` SLM + ZERO barriers inside K-loop (`1,280 B` SLM total, `128-GRF`, `0` spill, `DPAS=True`)
  *
- * Constraints: `N % 256 == 0`, `K / split_k` multiple of 64, `x_f16` 64-byte aligned.
+ * Constraints: `N % 256 == 0`, `(K / split_k) % 64 == 0`, `x_f16` 64-byte aligned.
  * Launch grid: groups_x = ceil(N / 256), groups_y = split_k, groups_z = 1, local = (128, 1, 1).
  */
 
@@ -58,16 +56,18 @@ __kernel void gl_nvfp4_gemm_m16_256(
     uint tid  = sg * 16u + lane;          // 0..127
 
     __local half2 s_e2m1[256];
+    __local half  s_ue4m3[128];
     s_e2m1[tid]        = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
     s_e2m1[tid + 128u] = (half2)(e2m1_1x_f16((tid + 128u) & 0xFu), e2m1_1x_f16((tid + 128u) >> 4));
+    s_ue4m3[tid]       = (half)ue4m3_to_f32(tid);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     uint wg_n    = get_group_id(0);
     uint sk      = get_group_id(1);
     uint n_tiles = N >> 4;
-    uint nt0_raw = wg_n * 16u + sg * 2u;
+    uint nt0_raw = wg_n * 16u + sg;
     if (nt0_raw >= n_tiles) return;
-    uint nt1_raw = nt0_raw + 1u;
+    uint nt1_raw = nt0_raw + 8u;
 
     uint k64_tot    = K >> 6;
     uint k64_per_sk = k64_tot / split_k;
@@ -101,8 +101,8 @@ __kernel void gl_nvfp4_gemm_m16_256(
         short8 a0l = as_short8(vload8(0, &ab0[0])), a0h = as_short8(vload8(0, &ab0[8]));
         short8 a1l = as_short8(vload8(0, &ab1[0])), a1h = as_short8(vload8(0, &ab1[8]));
 
-        half s0a = (half)ue4m3_to_f32(ps0 & 0xFFu);
-        half s0b = (half)ue4m3_to_f32((ps0 >> 8) & 0xFFu);
+        half s0a = s_ue4m3[ps0 & 0x7Fu];
+        half s0b = s_ue4m3[(ps0 >> 8) & 0x7Fu];
         int8 b0a = unpack_u32x2_to_dpas_b(pw0.s0, pw0.s1, (half2)(s0a, s0a), s_e2m1);
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0a, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0a, c01);
@@ -110,8 +110,8 @@ __kernel void gl_nvfp4_gemm_m16_256(
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b0b, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b0b, c01);
 
-        half s1a = (half)ue4m3_to_f32(ps1 & 0xFFu);
-        half s1b = (half)ue4m3_to_f32((ps1 >> 8) & 0xFFu);
+        half s1a = s_ue4m3[ps1 & 0x7Fu];
+        half s1b = s_ue4m3[(ps1 >> 8) & 0x7Fu];
         int8 b1a = unpack_u32x2_to_dpas_b(pw1.s0, pw1.s1, (half2)(s1a, s1a), s_e2m1);
         c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1a, c10);
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1a, c11);
@@ -126,8 +126,8 @@ __kernel void gl_nvfp4_gemm_m16_256(
         a0l = as_short8(vload8(0, &ab0[0])); a0h = as_short8(vload8(0, &ab0[8]));
         a1l = as_short8(vload8(0, &ab1[0])); a1h = as_short8(vload8(0, &ab1[8]));
 
-        half s0c = (half)ue4m3_to_f32((ps0 >> 16) & 0xFFu);
-        half s0d = (half)ue4m3_to_f32((ps0 >> 24) & 0xFFu);
+        half s0c = s_ue4m3[(ps0 >> 16) & 0x7Fu];
+        half s0d = s_ue4m3[(ps0 >> 24) & 0x7Fu];
         int8 b0c = unpack_u32x2_to_dpas_b(pw0.s4, pw0.s5, (half2)(s0c, s0c), s_e2m1);
         c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0c, c00);
         c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0c, c01);
@@ -141,8 +141,8 @@ __kernel void gl_nvfp4_gemm_m16_256(
             ps0 = intel_sub_group_block_read(st0 + (ulong)(nk * 16u));
         }
 
-        half s1c = (half)ue4m3_to_f32((ps1 >> 16) & 0xFFu);
-        half s1d = (half)ue4m3_to_f32((ps1 >> 24) & 0xFFu);
+        half s1c = s_ue4m3[(ps1 >> 16) & 0x7Fu];
+        half s1d = s_ue4m3[(ps1 >> 24) & 0x7Fu];
         int8 b1c = unpack_u32x2_to_dpas_b(pw1.s4, pw1.s5, (half2)(s1c, s1c), s_e2m1);
         c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1c, c10);
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1c, c11);
@@ -151,18 +151,20 @@ __kernel void gl_nvfp4_gemm_m16_256(
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b1d, c11);
     }
 
-    uint gn0 = nt0_raw * 16u + lane;
-    uint gn1 = nt1_raw * 16u + lane;
-    __global float *out_sk = out_f32 + (ulong)sk * (ulong)M * (ulong)N;
+    ulong c0_base = (ulong)(nt0_raw * 16u);
+    ulong c1_base = (ulong)(nt1_raw * 16u);
+    __global uint *out_sk = (__global uint *)(out_f32 + (ulong)sk * (ulong)M * (ulong)N);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         if ((uint)r < M) {
-            out_sk[(ulong)r * (ulong)N + (ulong)gn0] = c00[r] * w_s2;
-            out_sk[(ulong)r * (ulong)N + (ulong)gn1] = c10[r] * w_s2;
+            ulong ro = (ulong)r * (ulong)N;
+            intel_sub_group_block_write(out_sk + ro + c0_base, as_uint(c00[r] * w_s2));
+            intel_sub_group_block_write(out_sk + ro + c1_base, as_uint(c10[r] * w_s2));
         }
         if ((uint)(r + 8) < M) {
-            out_sk[(ulong)(r + 8) * (ulong)N + (ulong)gn0] = c01[r] * w_s2;
-            out_sk[(ulong)(r + 8) * (ulong)N + (ulong)gn1] = c11[r] * w_s2;
+            ulong ro = (ulong)(r + 8) * (ulong)N;
+            intel_sub_group_block_write(out_sk + ro + c0_base, as_uint(c01[r] * w_s2));
+            intel_sub_group_block_write(out_sk + ro + c1_base, as_uint(c11[r] * w_s2));
         }
     }
 }

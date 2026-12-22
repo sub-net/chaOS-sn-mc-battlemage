@@ -1,17 +1,19 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
  *
+ * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]` instead of `buf[7]`), doubling per-core occupancy
+ * and halving per-thread loop trips on 16-WG DFlash-2 norm launches!
  * `write_pre` modes:
  *   - 0: skip pre-norm
- *   - 1: write FP32 pre-norm to `desc[1]` (`NORM_OUT`, used for B <= 2 or final B=1 LM head)
- *   - 2: write FP16 pre-norm directly to `desc[1]` (`X_F16`, eliminates 104 `gl_f32_to_f16` dispatches!)
+ *   - 1: write FP32 pre-norm to `desc[1]` (`NORM_OUT`)
+ *   - 2: write FP16 pre-norm directly to `desc[1]` (`X_F16`)
  *
- * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
+ * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (512, 1, 1) (128-GRF, 0 B spill).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
 __kernel void gl_post_add_pre_norm(
     __global const ulong * restrict desc
 ) {
@@ -29,23 +31,23 @@ __kernel void gl_post_add_pre_norm(
     uint split_stride               = (uint)(desc[7] >> 32);
 
     uint r    = get_group_id(0);
-    uint sg   = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-    uint tid  = sg * 16u + lane;
+    uint sg   = get_sub_group_id();       // 0..31
+    uint lane = get_sub_group_local_id(); // 0..15
+    uint tid  = sg * 16u + lane;          // 0..511
 
     __global float *res       = res_inout + (ulong)r * (ulong)hidden_size;
     __global const float *del = delta_in + (ulong)r * (ulong)hidden_size;
     __global float *ho        = h_out + (ulong)r * (ulong)hidden_size;
     __global ushort *ho16     = h_out_f16 + (ulong)r * (ulong)hidden_size;
 
-    __local float s_sg[16];
+    __local float s_sg[32];
     uint n4 = hidden_size >> 2;
 
-    float4 buf[7];
+    float4 buf[4];
     float sum_d = 0.0f;
     #pragma unroll
-    for (uint j = 0u; j < 7u; ++j) {
-        uint i = tid + j * 256u;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
         if (i < n4) {
             float4 d = vload4(i, del);
             for (uint s = 1u; s < split_k; ++s) {
@@ -60,7 +62,7 @@ __kernel void gl_post_add_pre_norm(
     if (lane == 0u) s_sg[sg] = sg_d;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane]);
+        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
         if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps_post);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -68,8 +70,8 @@ __kernel void gl_post_add_pre_norm(
 
     float sum_r = 0.0f;
     #pragma unroll
-    for (uint j = 0u; j < 7u; ++j) {
-        uint i = tid + j * 256u;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
         if (i < n4) {
             float4 rv = vload4(i, res);
             float4 wp = vload4(i, w_post);
@@ -86,7 +88,7 @@ __kernel void gl_post_add_pre_norm(
     if (lane == 0u) s_sg[sg] = sg_r;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane]);
+        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
         if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps_pre);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -94,8 +96,8 @@ __kernel void gl_post_add_pre_norm(
 
     if (write_pre == 2u) {
         #pragma unroll
-        for (uint j = 0u; j < 7u; ++j) {
-            uint i = tid + j * 256u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = tid + j * 512u;
             if (i < n4) {
                 float4 wp = vload4(i, w_pre);
                 vstore4(as_ushort4(convert_half4(buf[j] * (inv_pre * wp))), i, ho16);
@@ -103,8 +105,8 @@ __kernel void gl_post_add_pre_norm(
         }
     } else {
         #pragma unroll
-        for (uint j = 0u; j < 7u; ++j) {
-            uint i = tid + j * 256u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = tid + j * 512u;
             if (i < n4) {
                 float4 wp = vload4(i, w_pre);
                 vstore4(buf[j] * (inv_pre * wp), i, ho);
