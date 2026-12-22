@@ -4,6 +4,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde_json::Value;
+
+use crate::tools::{
+    ChatMsg, esc, esc_attr, esc_header, extract_content_text, forced_tool_name, render_atem,
+    render_tool_defs, render_valid_recipients, tools_disabled_by_choice,
+};
+
 pub const GLIMMER_BOS: u32 = 200_000;
 pub const GLIMMER_EOS: u32 = 200_001;
 pub const GLIMMER_EOM: u32 = 200_007;
@@ -210,22 +217,29 @@ impl GlimmerTokenizer {
     }
 
     fn push_escaped_text(&self, text: &str, out: &mut Vec<u32>) {
-        let escaped = text
-            .replace("<|", "< |")
-            .replace("<image>", "< image>")
-            .replace("<video>", "< video>");
-        self.encode_ordinary(&escaped, out);
+        self.encode_ordinary(&esc(text), out);
     }
 
-    /// Encode OpenAI chat messages using Meta Muse Glimmer 1.5 `chat_template.jinja`.
-    pub fn encode_chat(
+    /// Encode OpenAI chat messages (including `tools`, `tool_calls`, `role: "tool"`, `reasoning_content`,
+    /// and `response_format`) using Meta Muse Glimmer 1.5 `chat_template.jinja`.
+    /// Returns `(prompt_tokens, initial_recipient)` where `initial_recipient` is `None` when the prompt
+    /// ends at `<|start|>assistant` (model chooses recipient) or `Some(recipient)` when prefilled.
+    pub fn encode_chat_full(
         &self,
-        messages: &[(String, String)],
+        messages: &[ChatMsg],
+        tools: Option<&[Value]>,
+        tool_choice: Option<&Value>,
+        response_format: Option<&Value>,
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
-    ) -> Vec<u32> {
-        let mut tokens = Vec::with_capacity(256);
+    ) -> (Vec<u32>, Option<String>) {
+        let mut tokens = Vec::with_capacity(512);
         tokens.push(GLIMMER_BOS);
+
+        let active_tools: Option<&[Value]> = match tools {
+            Some(t) if !t.is_empty() && !tools_disabled_by_choice(tool_choice) => Some(t),
+            _ => None,
+        };
 
         let effort_strength: u32 = match reasoning_effort.map(|s| s.to_ascii_lowercase()).as_deref()
         {
@@ -233,15 +247,26 @@ impl GlimmerTokenizer {
             Some("medium") => 32,
             Some("high") => 256,
             Some("xhigh") => 512,
-            _ => if enable_thinking { 256 } else { 8 },
+            _ => {
+                if enable_thinking {
+                    256
+                } else {
+                    8
+                }
+            }
         };
 
         let mut sys_instructions = String::new();
         let mut rest_start = 0usize;
-        if let Some((role, content)) = messages.first()
-            && (role == "system" || role == "developer")
+        if let Some(first) = messages.first()
+            && (first.role == "system" || first.role == "developer")
         {
-            sys_instructions.push_str(content);
+            let raw = extract_content_text(&first.content)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            sys_instructions.push_str(&raw);
             rest_start = 1;
         }
 
@@ -251,45 +276,187 @@ impl GlimmerTokenizer {
             "Knowledge cutoff: 2026-02-28.".into(),
         ];
         if !sys_instructions.is_empty() {
-            sys_parts.push(sys_instructions);
+            sys_parts.push(esc(&sys_instructions));
         }
-        sys_parts.push(format!("Reasoning strength: {effort_strength}."));
-        sys_parts.push(
-            "Use the appropriate recipient for each message:\n\n\
-             - \"self\": private reasoning and tool planning.\n\
-             - \"commentary\": user-visible intermediate updates while the assistant will continue working.\n\
-             - \"user\": messages that end the assistant turn.\n\n\
-             # Valid recipients: \"self\", \"commentary\", \"user\"."
-                .into(),
-        );
+        if let Some(tlist) = active_tools {
+            sys_parts.push(render_tool_defs(tlist).trim().to_string());
+            if tool_choice.and_then(|v| v.as_str()) == Some("required") {
+                sys_parts.push(
+                    "You must invoke at least one of the available tools in this turn.".into(),
+                );
+            }
+        }
+        if let Some(rf) = response_format
+            && rf.get("type").and_then(|v| v.as_str()) == Some("json_schema")
+            && let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .filter(|s| s.is_object())
+        {
+            let schema_json = serde_json::to_string(schema).unwrap_or_else(|_| "{}".into());
+            sys_parts.push(format!(
+                "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                esc(&schema_json)
+            ));
+        }
+        if !sys_instructions
+            .to_ascii_lowercase()
+            .contains("reasoning strength:")
+        {
+            sys_parts.push(format!("Reasoning strength: {effort_strength}."));
+        }
+        sys_parts.push(render_valid_recipients(active_tools).trim().to_string());
 
         tokens.push(GLIMMER_START);
         self.encode_ordinary("system", &mut tokens);
         tokens.push(GLIMMER_MESSAGE);
-        self.push_escaped_text(&sys_parts.join("\n\n"), &mut tokens);
+        self.encode_ordinary(&sys_parts.join("\n\n"), &mut tokens);
         tokens.push(GLIMMER_EOT);
 
-        for (role, content) in &messages[rest_start..] {
-            tokens.push(GLIMMER_START);
-            if role == "assistant" {
-                self.encode_ordinary("assistant to=user", &mut tokens);
-            } else {
-                self.encode_ordinary(role, &mut tokens);
+        let rest = &messages[rest_start..];
+        for (idx, msg) in rest.iter().enumerate() {
+            let role = msg.role.as_str();
+            let same_next = rest.get(idx + 1).is_some_and(|n| n.role == role);
+            let end_tok = if same_next { GLIMMER_EOM } else { GLIMMER_EOT };
+
+            match role {
+                "system" | "developer" => {
+                    tokens.push(GLIMMER_START);
+                    self.encode_ordinary(role, &mut tokens);
+                    tokens.push(GLIMMER_MESSAGE);
+                    self.push_escaped_text(&extract_content_text(&msg.content), &mut tokens);
+                    tokens.push(GLIMMER_EOT);
+                }
+                "user" => {
+                    tokens.push(GLIMMER_START);
+                    self.encode_ordinary("user", &mut tokens);
+                    tokens.push(GLIMMER_MESSAGE);
+                    self.push_escaped_text(&extract_content_text(&msg.content), &mut tokens);
+                    tokens.push(GLIMMER_EOT);
+                }
+                "tool" => {
+                    let tname = resolve_tool_name(msg, messages);
+                    tokens.push(GLIMMER_START);
+                    self.encode_ordinary(&format!("tool {}", esc_header(&tname)), &mut tokens);
+                    tokens.push(GLIMMER_MESSAGE);
+                    self.encode_ordinary(
+                        &format!("<tool_output name=\"{}\">\n", esc_attr(&tname)),
+                        &mut tokens,
+                    );
+                    self.push_escaped_text(&extract_content_text(&msg.content), &mut tokens);
+                    self.encode_ordinary("\n</tool_output>", &mut tokens);
+                    tokens.push(GLIMMER_EOT);
+                }
+                "assistant" => {
+                    let reasoning = msg
+                        .reasoning_content
+                        .as_deref()
+                        .or(msg.reasoning.as_deref())
+                        .filter(|s| !s.is_empty());
+                    if let Some(rtxt) = reasoning {
+                        tokens.push(GLIMMER_START);
+                        self.encode_ordinary("assistant to=self", &mut tokens);
+                        tokens.push(GLIMMER_MESSAGE);
+                        self.push_escaped_text(rtxt, &mut tokens);
+                        tokens.push(GLIMMER_EOM);
+                    }
+                    let body = extract_content_text(&msg.content);
+                    if let Some(tcs) = msg.tool_calls.as_deref()
+                        && !tcs.is_empty()
+                    {
+                        if !body.is_empty() {
+                            tokens.push(GLIMMER_START);
+                            self.encode_ordinary("assistant to=commentary", &mut tokens);
+                            tokens.push(GLIMMER_MESSAGE);
+                            self.push_escaped_text(&body, &mut tokens);
+                            tokens.push(GLIMMER_EOM);
+                        }
+                        for (ti, tc) in tcs.iter().enumerate() {
+                            tokens.push(GLIMMER_START);
+                            self.encode_ordinary(
+                                &format!("assistant to={}", esc_header(&tc.function.name)),
+                                &mut tokens,
+                            );
+                            tokens.push(GLIMMER_MESSAGE);
+                            self.encode_ordinary(&render_atem(tc), &mut tokens);
+                            tokens.push(if ti + 1 == tcs.len() {
+                                end_tok
+                            } else {
+                                GLIMMER_EOM
+                            });
+                        }
+                    } else if !body.is_empty() || reasoning.is_none() {
+                        tokens.push(GLIMMER_START);
+                        self.encode_ordinary("assistant to=user", &mut tokens);
+                        tokens.push(GLIMMER_MESSAGE);
+                        self.push_escaped_text(&body, &mut tokens);
+                        tokens.push(GLIMMER_EOT);
+                    }
+                }
+                other => {
+                    tokens.push(GLIMMER_START);
+                    self.encode_ordinary(&esc_header(other), &mut tokens);
+                    tokens.push(GLIMMER_MESSAGE);
+                    self.push_escaped_text(&extract_content_text(&msg.content), &mut tokens);
+                    tokens.push(GLIMMER_EOT);
+                }
             }
-            tokens.push(GLIMMER_MESSAGE);
-            self.push_escaped_text(content, &mut tokens);
-            tokens.push(GLIMMER_EOT);
         }
 
         tokens.push(GLIMMER_START);
-        if enable_thinking {
+        if let Some(forced) = forced_tool_name(tool_choice)
+            && active_tools.is_some()
+        {
+            self.encode_ordinary(&format!("assistant to={}", esc_header(&forced)), &mut tokens);
+            tokens.push(GLIMMER_MESSAGE);
+            (tokens, Some(forced))
+        } else if enable_thinking || active_tools.is_some() {
             self.encode_ordinary("assistant", &mut tokens);
+            (tokens, None)
         } else {
             self.encode_ordinary("assistant to=user", &mut tokens);
             tokens.push(GLIMMER_MESSAGE);
+            (tokens, Some("user".into()))
         }
-        tokens
     }
+
+    /// Convenience wrapper for simple `(role, content)` CLI chat turns.
+    pub fn encode_chat(
+        &self,
+        messages: &[(String, String)],
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Vec<u32> {
+        let full: Vec<ChatMsg> = messages
+            .iter()
+            .map(|(r, c)| ChatMsg::simple(r.as_str(), c.as_str()))
+            .collect();
+        self.encode_chat_full(&full, None, None, None, enable_thinking, reasoning_effort)
+            .0
+    }
+}
+
+fn resolve_tool_name(msg: &ChatMsg, all_messages: &[ChatMsg]) -> String {
+    if let Some(n) = msg.name.as_deref()
+        && !n.is_empty()
+    {
+        return n.to_string();
+    }
+    if let Some(tcid) = msg.tool_call_id.as_deref() {
+        for m in all_messages {
+            if let Some(tcs) = m.tool_calls.as_deref() {
+                for tc in tcs {
+                    if tc.id.as_deref() == Some(tcid) && !tc.function.name.is_empty() {
+                        return tc.function.name.clone();
+                    }
+                }
+            }
+        }
+        if !tcid.is_empty() {
+            return tcid.to_string();
+        }
+    }
+    "tool".to_string()
 }
 
 fn pretokenize_glimmer_chunks(s: &str) -> Vec<&str> {

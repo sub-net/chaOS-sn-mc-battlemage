@@ -2,6 +2,7 @@
 //! (Meta Muse Glimmer 1.5 30B NVFP4 on Intel Arc Pro B60 24 GB / B70 32 GB).
 
 mod tokenizer;
+mod tools;
 
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -22,6 +23,9 @@ use glimmer_proto::{
 use serde::Deserialize;
 
 use crate::tokenizer::{GLIMMER_EOM, GLIMMER_MESSAGE, GLIMMER_START, GlimmerTokenizer};
+use crate::tools::{
+    ChatMsg, GlimmerStreamParser, ParsedToolCall, StreamEvent, ToolSchemaIndex,
+};
 
 const DEFAULT_SHM: &str = "/dev/shm/chaos-b70-glimmer.ivshmem";
 const DEFAULT_BIND: &str = "[::]:8080";
@@ -348,19 +352,26 @@ impl Drop for MappedShm {
     }
 }
 
-#[derive(Deserialize)]
-struct ChatMsg {
-    role: String,
+#[derive(Deserialize, Default)]
+struct StreamOptions {
     #[serde(default)]
-    content: serde_json::Value,
+    include_usage: bool,
 }
 
 #[derive(Deserialize)]
 struct ChatReq {
     #[serde(default)]
     messages: Vec<ChatMsg>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -368,27 +379,55 @@ struct ChatReq {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    stop: Option<serde_json::Value>,
 }
 
-fn default_max_tokens() -> usize {
-    256
-}
-
-fn extract_content_text(v: &serde_json::Value) -> String {
+fn extract_stop_sequences(v: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(v) = v else {
+        return Vec::new();
+    };
     if let Some(s) = v.as_str() {
-        return s.to_string();
+        return if s.is_empty() { vec![] } else { vec![s.to_string()] };
     }
     if let Some(arr) = v.as_array() {
-        let mut out = String::new();
-        for part in arr {
-            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
-                out.push_str(t);
-            }
-        }
-        return out;
+        return arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
     }
-    String::new()
+    Vec::new()
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).map_err(|_| ())? == 0 {
+            break;
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+        if sz == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len().saturating_add(sz) > max_bytes {
+            return Err(());
+        }
+        let start = out.len();
+        out.resize(start + sz, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| ())?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
 }
 
 struct SharedState {
@@ -398,7 +437,7 @@ struct SharedState {
 
 fn send_http(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(hdr.as_bytes());
@@ -415,25 +454,45 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
     if parts.len() < 2 {
         return;
     }
-    let (method, path) = (parts[0], parts[1]);
+    let (method, raw_path) = (parts[0], parts[1]);
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
     let mut content_len = 0usize;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
         }
     }
-    let mut body = vec![0u8; content_len.min(8 * 1024 * 1024)];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        return;
-    }
+    let body = if is_chunked {
+        match read_chunked_body(&mut reader, 32 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(()) => {
+                send_http(&mut stream, "400 Bad Request", "text/plain", b"bad chunked body");
+                return;
+            }
+        }
+    } else {
+        let mut buf = vec![0u8; content_len.min(32 * 1024 * 1024)];
+        if content_len > 0 && reader.read_exact(&mut buf).is_err() {
+            return;
+        }
+        buf
+    };
 
     match (method, path) {
+        ("OPTIONS", _) => {
+            send_http(&mut stream, "204 No Content", "text/plain", b"");
+        }
         ("GET", "/health") | ("GET", "/healthz") => {
             let res = state.shm.lock().unwrap().health();
             match res {
@@ -441,14 +500,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 Err(e) => send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes()),
             }
         }
-        ("GET", "/v1/models") => {
+        ("GET", "/v1/models") | ("GET", "/models") => {
             let v = serde_json::json!({
                 "object": "list",
                 "data": [{ "id": MODEL_ID, "object": "model", "owned_by": "sub-net" }]
             });
             send_http(&mut stream, "200 OK", "application/json", v.to_string().as_bytes());
         }
-        ("POST", "/v1/chat/completions") => {
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             let req: ChatReq = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -456,26 +515,27 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                     return;
                 }
             };
-            let msgs: Vec<(String, String)> = req
-                .messages
-                .iter()
-                .map(|m| (m.role.clone(), extract_content_text(&m.content)))
-                .collect();
             let enable_thinking = matches!(
                 req.reasoning_effort.as_deref(),
                 Some("medium") | Some("high") | Some("xhigh")
             );
-            let prompt_tokens = state
-                .tok
-                .encode_chat(&msgs, enable_thinking, req.reasoning_effort.as_deref());
+            let (prompt_tokens, initial_recipient) = state.tok.encode_chat_full(
+                &req.messages,
+                req.tools.as_deref(),
+                req.tool_choice.as_ref(),
+                req.response_format.as_ref(),
+                enable_thinking,
+                req.reasoning_effort.as_deref(),
+            );
+            let schemas = ToolSchemaIndex::from_tools(req.tools.as_deref());
+            let stop_seqs = extract_stop_sequences(req.stop.as_ref());
             let temp = req.temperature.unwrap_or(0.0);
             let inv_temp = if temp > 1e-4 { 1.0 / temp } else { 0.0 };
-            let base_seed = req.seed.unwrap_or_else(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(1)
-            });
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let base_seed = req.seed.unwrap_or(now_ns);
 
             let mut shm = state.shm.lock().unwrap();
             let t_start = Instant::now();
@@ -491,25 +551,147 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let max_tok = req.max_tokens.clamp(1, 8192);
+            let cmpl_id = format!("chatcmpl-{created}-{:x}", now_ns & 0xFFFF);
+            let max_tok = req
+                .max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or(4096)
+                .clamp(1, 32_768);
+            let include_usage = req
+                .stream_options
+                .as_ref()
+                .is_some_and(|o| o.include_usage);
 
             if req.stream {
-                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(hdr.as_bytes());
             }
 
-            let mut out_bytes: Vec<u8> = Vec::new();
+            let mut parser = GlimmerStreamParser::new(
+                initial_recipient.as_deref(),
+                schemas,
+                format!("{created}_{:x}", now_ns & 0xFFFF),
+            );
+            let mut content_text = String::new();
+            let mut reasoning_text = String::new();
+            let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+            let mut streamed_role = false;
             let mut gen_count = 0usize;
             let mut spec_steps = 0usize;
             let mut finish_reason = "length";
-            let mut in_header = enable_thinking;
             let mut pending: Vec<u32> = vec![cur_tok];
             let mut stopped = false;
 
+            let mut emit_events = |events: &mut Vec<StreamEvent>,
+                                   content_text: &mut String,
+                                   reasoning_text: &mut String,
+                                   tool_calls: &mut Vec<ParsedToolCall>,
+                                   streamed_role: &mut bool,
+                                   stopped: &mut bool,
+                                   finish_reason: &mut &str| {
+                for ev in events.drain(..) {
+                    match ev {
+                        StreamEvent::ContentDelta(mut piece) => {
+                            if !stop_seqs.is_empty() {
+                                let prev_len = content_text.len();
+                                content_text.push_str(&piece);
+                                if let Some(cut) = stop_seqs
+                                    .iter()
+                                    .filter_map(|s| content_text.find(s.as_str()))
+                                    .min()
+                                {
+                                    content_text.truncate(cut);
+                                    piece = if cut > prev_len {
+                                        content_text[prev_len..].to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    *stopped = true;
+                                    *finish_reason = "stop";
+                                }
+                            } else {
+                                content_text.push_str(&piece);
+                            }
+                            if req.stream && !piece.is_empty() {
+                                let delta = if !*streamed_role {
+                                    *streamed_role = true;
+                                    serde_json::json!({"role": "assistant", "content": piece})
+                                } else {
+                                    serde_json::json!({"content": piece})
+                                };
+                                let chunk = serde_json::json!({
+                                    "id": &cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": MODEL_ID,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
+                                });
+                                let _ = write!(stream, "data: {}\n\n", chunk);
+                                let _ = stream.flush();
+                            }
+                            if *stopped {
+                                break;
+                            }
+                        }
+                        StreamEvent::ReasoningDelta(piece) => {
+                            reasoning_text.push_str(&piece);
+                            if req.stream && !piece.is_empty() {
+                                let delta = if !*streamed_role {
+                                    *streamed_role = true;
+                                    serde_json::json!({"role": "assistant", "reasoning_content": piece})
+                                } else {
+                                    serde_json::json!({"reasoning_content": piece})
+                                };
+                                let chunk = serde_json::json!({
+                                    "id": &cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": MODEL_ID,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
+                                });
+                                let _ = write!(stream, "data: {}\n\n", chunk);
+                                let _ = stream.flush();
+                            }
+                        }
+                        StreamEvent::ToolCall(tc) => {
+                            let tc_index = tool_calls.len();
+                            if req.stream {
+                                let tc_delta = serde_json::json!([{
+                                    "index": tc_index,
+                                    "id": &tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": &tc.function.name,
+                                        "arguments": &tc.function.arguments
+                                    }
+                                }]);
+                                let delta = if !*streamed_role {
+                                    *streamed_role = true;
+                                    serde_json::json!({"role": "assistant", "content": serde_json::Value::Null, "tool_calls": tc_delta})
+                                } else {
+                                    serde_json::json!({"tool_calls": tc_delta})
+                                };
+                                let chunk = serde_json::json!({
+                                    "id": &cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": MODEL_ID,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
+                                });
+                                let _ = write!(stream, "data: {}\n\n", chunk);
+                                let _ = stream.flush();
+                            }
+                            tool_calls.push(tc);
+                        }
+                    }
+                }
+            };
+
+            let mut events: Vec<StreamEvent> = Vec::new();
             while gen_count < max_tok && !stopped {
                 let mut last_tok = 0u32;
                 for &t in &pending {
-                    if gen_count >= max_tok {
+                    if gen_count >= max_tok || stopped {
                         break;
                     }
                     if state.tok.is_stop_token(t) {
@@ -518,25 +700,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                         break;
                     }
                     if t == GLIMMER_START || t == GLIMMER_EOM {
-                        in_header = true;
+                        parser.on_start_or_eom(&mut events);
                     } else if t == GLIMMER_MESSAGE {
-                        in_header = false;
-                    } else if !in_header {
+                        parser.on_message_token(&mut events);
+                    } else {
                         let tb = state.tok.token_bytes(t);
-                        out_bytes.extend_from_slice(tb);
-                        if req.stream && !tb.is_empty() {
-                            let piece = String::from_utf8_lossy(tb);
-                            let chunk = serde_json::json!({
-                                "id": format!("chatcmpl-{created}"),
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": MODEL_ID,
-                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": serde_json::Value::Null}]
-                            });
-                            let _ = write!(stream, "data: {}\n\n", chunk);
-                            let _ = stream.flush();
-                        }
+                        parser.push_bytes(tb, &mut events);
                     }
+                    emit_events(
+                        &mut events,
+                        &mut content_text,
+                        &mut reasoning_text,
+                        &mut tool_calls,
+                        &mut streamed_role,
+                        &mut stopped,
+                        &mut finish_reason,
+                    );
                     last_tok = t;
                     gen_count += 1;
                 }
@@ -557,44 +736,87 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             }
             drop(shm);
 
+            parser.finish(&mut events);
+            emit_events(
+                &mut events,
+                &mut content_text,
+                &mut reasoning_text,
+                &mut tool_calls,
+                &mut streamed_role,
+                &mut stopped,
+                &mut finish_reason,
+            );
+
+            if !tool_calls.is_empty() {
+                finish_reason = "tool_calls";
+            }
+
             let total_ms = t_start.elapsed().as_millis();
             eprintln!(
-                "[proxy] prompt={} tok (cached={}, delta={} in {} ms) | gen={} tok ({} spec steps) | total={} ms",
+                "[proxy] prompt={} tok (cached={}, delta={} in {} ms) | gen={} tok ({} spec steps, {} tool_calls) | total={} ms",
                 prompt_tokens.len(),
                 cached_len,
                 prompt_tokens.len().saturating_sub(cached_len),
                 pf_us / 1000,
                 gen_count,
                 spec_steps,
+                tool_calls.len(),
                 total_ms
             );
 
+            let usage = serde_json::json!({
+                "prompt_tokens": prompt_tokens.len(),
+                "completion_tokens": gen_count,
+                "total_tokens": prompt_tokens.len() + gen_count
+            });
+
             if req.stream {
                 let done = serde_json::json!({
-                    "id": format!("chatcmpl-{created}"),
+                    "id": &cmpl_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": MODEL_ID,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
                 });
-                let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", done);
+                let _ = write!(stream, "data: {}\n\n", done);
+                if include_usage {
+                    let uchunk = serde_json::json!({
+                        "id": &cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_ID,
+                        "choices": [],
+                        "usage": usage
+                    });
+                    let _ = write!(stream, "data: {}\n\n", uchunk);
+                }
+                let _ = write!(stream, "data: [DONE]\n\n");
+                let _ = stream.flush();
             } else {
-                let text = String::from_utf8_lossy(&out_bytes).to_string();
+                let mut msg_obj = serde_json::Map::new();
+                msg_obj.insert("role".into(), serde_json::json!("assistant"));
+                if !tool_calls.is_empty() && content_text.trim().is_empty() {
+                    msg_obj.insert("content".into(), serde_json::Value::Null);
+                } else {
+                    msg_obj.insert("content".into(), serde_json::json!(content_text));
+                }
+                if !reasoning_text.is_empty() {
+                    msg_obj.insert("reasoning_content".into(), serde_json::json!(reasoning_text));
+                }
+                if !tool_calls.is_empty() {
+                    msg_obj.insert("tool_calls".into(), serde_json::json!(tool_calls));
+                }
                 let resp = serde_json::json!({
-                    "id": format!("chatcmpl-{created}"),
+                    "id": &cmpl_id,
                     "object": "chat.completion",
                     "created": created,
                     "model": MODEL_ID,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
+                        "message": serde_json::Value::Object(msg_obj),
                         "finish_reason": finish_reason
                     }],
-                    "usage": {
-                        "prompt_tokens": prompt_tokens.len(),
-                        "completion_tokens": gen_count,
-                        "total_tokens": prompt_tokens.len() + gen_count
-                    }
+                    "usage": usage
                 });
                 send_http(&mut stream, "200 OK", "application/json", resp.to_string().as_bytes());
             }
