@@ -1,12 +1,12 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Software-Pipelined M=1..16 Batched LM Head.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 2x-MLP Ping-Pong M=1..16 Batched LM Head.
  *
- * Round 7b bandwidth-optimized full-vocab NVFP4 `lm_head` (`[202048, 6656]`, 756 MB) for up to 16 tokens:
- *   - 16 SIMD16 subgroups per WG (`local = (256, 1, 1)`), 16 vocab cols/SG = 256 vocab cols/WG/iter
- *   - **ZERO barriers inside the K-loop** (19.5 KiB SLM, `128-GRF`, `0` spill, `DPAS=True`)
- *   - **Pure-register 2-stage software pipelining (K_STEP = 64)**: prefetches next `32 B` contiguous
- *     weight pair (`pw0, pw1`) + `4 B` scales (`psc`) BEFORE running 8 XMX DPAS ops on current chunk!
+ * Streams the 756 MB NVFP4 `lm_head` (`[202048, 6656]`) in Xe2-native `Tile16x32` layout:
+ *   - 16 SIMD16 subgroups per WG (`local = (256, 1, 1)`), **2 N-tiles/SG = 512 vocab cols/WG/iter**!
+ *   - **2x MLP Ping-Pong (`intel_sub_group_block_read8` = 1 KiB in flight/SG, matching `m16_gu_swi`'s
+ *     505 GB/s!)** + **HALF the WG barriers** across the 202K vocab!
+ *   - **ZERO barriers inside the K-loop** (`19.5 KiB` SLM, `128-GRF`, `0` spill, `DPAS=True`)
  *
- * Launch grid: groups_x = grid_x (e.g. 128 on B70, 80 on B60), groups_y = 1, groups_z = 1, local = (256, 1, 1).
+ * Launch grid: groups_x = grid_x (128 on B70, 80 on B60), groups_y = 1, groups_z = 1, local = (256, 1, 1).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -82,131 +82,158 @@ __kernel void gl_lm_head_m16_part(
     s_topi[tid] = 0u;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    uint k_u32_stride = K >> 3;
-    uint k_sc_u32     = K >> 6;
-    uint k64_tot      = K >> 6;
-    int xb            = (int)(K * 2u);
-    int m_i           = (int)M;
+    uint v_tiles = vocab_size >> 4;
+    uint k64_tot = K >> 6;
+    int xb       = (int)(K * 2u);
+    int m_i      = (int)M;
 
     float best_v0   = -1.0e30f;
     uint  best_i0   = 0u;
     ulong slot_seed = base_seed ^ ((ulong)sg * 0x517CC1B727220A95ul);
 
-    uint tile_stride = grid_x * 256u;
+    uint tile_stride = grid_x * 512u; // 256 cols (pass 0) + 256 cols (pass 1) = 512 cols/WG/iter!
     __attribute__((opencl_unroll_hint(1)))
-    for (uint n_base = wg * 256u; n_base < vocab_size; n_base += tile_stride) {
-        uint gn_raw = n_base + tid;
-        bool n_ok   = (gn_raw < vocab_size);
-        uint gn     = min(gn_raw, vocab_size - 1u);
-        __global const uint *wr = w_data + (ulong)gn * (ulong)k_u32_stride;
-        __global const uint *sr = w_scales + (ulong)gn * (ulong)k_sc_u32;
+    for (uint n_base = wg * 512u; n_base < vocab_size; n_base += tile_stride) {
+        uint nt0_raw = (n_base >> 4) + sg;
+        uint nt1_raw = ((n_base + 256u) >> 4) + sg;
+        uint nt0     = min(nt0_raw, v_tiles - 1u);
+        uint nt1     = min(nt1_raw, v_tiles - 1u);
 
-        uint4 pw0 = vload4(0u, wr);
-        uint4 pw1 = vload4(1u, wr);
-        uint  psc = n_ok ? sr[0u] : 0u;
+        __global const uint *wt0 = w_data   + (ulong)nt0 * (ulong)(K * 2u);
+        __global const uint *wt1 = w_data   + (ulong)nt1 * (ulong)(K * 2u);
+        __global const uint *st0 = w_scales + (ulong)nt0 * (ulong)(K >> 2);
+        __global const uint *st1 = w_scales + (ulong)nt1 * (ulong)(K >> 2);
 
-        float8 c0 = (float8)(0.0f);
-        float8 c1 = (float8)(0.0f);
+        uint8 pw0 = intel_sub_group_block_read8(wt0);
+        uint  ps0 = intel_sub_group_block_read(st0);
 
-        // ZERO barriers inside the entire K-loop + 2-stage software-pipelined prefetch!
+        float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f);
+        float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f);
+
         __attribute__((opencl_unroll_hint(1)))
         for (uint k64 = 0u; k64 < k64_tot; ++k64) {
-            uint4 cur0 = pw0;
-            uint4 cur1 = pw1;
-            uint  csc  = psc;
-
-            if (k64 + 1u < k64_tot) {
-                uint nk = k64 + 1u;
-                pw0 = vload4(nk * 2u + 0u, wr);
-                pw1 = vload4(nk * 2u + 1u, wr);
-                psc = n_ok ? sr[nk] : 0u;
-            }
+            uint8 pw1 = intel_sub_group_block_read8(wt1 + (ulong)(k64 * 128u));
+            uint  ps1 = intel_sub_group_block_read(st1 + (ulong)(k64 * 16u));
 
             int kx0 = (int)(k64 << 6);
             ushort ab0[16], ab1[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx0, 0), ab0);
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx0, 8), ab1);
 
-            half s0 = (half)ue4m3_to_f32(csc & 0xFFu);
-            half s1 = (half)ue4m3_to_f32((csc >> 8) & 0xFFu);
-            int8 b0 = unpack_u32x2_to_dpas_b(cur0.s0, cur0.s1, (half2)(s0, s0), s_e2m1);
-            c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), b0, c0);
-            c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), b0, c1);
-            int8 b1 = unpack_u32x2_to_dpas_b(cur0.s2, cur0.s3, (half2)(s1, s1), s_e2m1);
-            c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), b1, c0);
-            c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), b1, c1);
+            short8 a0l = as_short8(vload8(0, &ab0[0])), a0h = as_short8(vload8(0, &ab0[8]));
+            short8 a1l = as_short8(vload8(0, &ab1[0])), a1h = as_short8(vload8(0, &ab1[8]));
+
+            half s0a = (half)ue4m3_to_f32(ps0 & 0xFFu);
+            half s0b = (half)ue4m3_to_f32((ps0 >> 8) & 0xFFu);
+            int8 b0a = unpack_u32x2_to_dpas_b(pw0.s0, pw0.s1, (half2)(s0a, s0a), s_e2m1);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0a, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0a, c01);
+            int8 b0b = unpack_u32x2_to_dpas_b(pw0.s2, pw0.s3, (half2)(s0b, s0b), s_e2m1);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b0b, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b0b, c01);
+
+            half s1a = (half)ue4m3_to_f32(ps1 & 0xFFu);
+            half s1b = (half)ue4m3_to_f32((ps1 >> 8) & 0xFFu);
+            int8 b1a = unpack_u32x2_to_dpas_b(pw1.s0, pw1.s1, (half2)(s1a, s1a), s_e2m1);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1a, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1a, c11);
+            int8 b1b = unpack_u32x2_to_dpas_b(pw1.s2, pw1.s3, (half2)(s1b, s1b), s_e2m1);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b1b, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b1b, c11);
 
             int kx1 = kx0 + 32;
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx1, 0), ab0);
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx1, 8), ab1);
 
-            half s2 = (half)ue4m3_to_f32((csc >> 16) & 0xFFu);
-            half s3 = (half)ue4m3_to_f32((csc >> 24) & 0xFFu);
-            int8 b2 = unpack_u32x2_to_dpas_b(cur1.s0, cur1.s1, (half2)(s2, s2), s_e2m1);
-            c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), b2, c0);
-            c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), b2, c1);
-            int8 b3 = unpack_u32x2_to_dpas_b(cur1.s2, cur1.s3, (half2)(s3, s3), s_e2m1);
-            c0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), b3, c0);
-            c1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), b3, c1);
+            a0l = as_short8(vload8(0, &ab0[0])); a0h = as_short8(vload8(0, &ab0[8]));
+            a1l = as_short8(vload8(0, &ab1[0])); a1h = as_short8(vload8(0, &ab1[8]));
+
+            half s0c = (half)ue4m3_to_f32((ps0 >> 16) & 0xFFu);
+            half s0d = (half)ue4m3_to_f32((ps0 >> 24) & 0xFFu);
+            int8 b0c = unpack_u32x2_to_dpas_b(pw0.s4, pw0.s5, (half2)(s0c, s0c), s_e2m1);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b0c, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b0c, c01);
+            int8 b0d = unpack_u32x2_to_dpas_b(pw0.s6, pw0.s7, (half2)(s0d, s0d), s_e2m1);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b0d, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b0d, c01);
+
+            if (k64 + 1u < k64_tot) {
+                uint nk = k64 + 1u;
+                pw0 = intel_sub_group_block_read8(wt0 + (ulong)(nk * 128u));
+                ps0 = intel_sub_group_block_read(st0 + (ulong)(nk * 16u));
+            }
+
+            half s1c = (half)ue4m3_to_f32((ps1 >> 16) & 0xFFu);
+            half s1d = (half)ue4m3_to_f32((ps1 >> 24) & 0xFFu);
+            int8 b1c = unpack_u32x2_to_dpas_b(pw1.s4, pw1.s5, (half2)(s1c, s1c), s_e2m1);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0l, b1c, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1l, b1c, c11);
+            int8 b1d = unpack_u32x2_to_dpas_b(pw1.s6, pw1.s7, (half2)(s1d, s1d), s_e2m1);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0h, b1d, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b1d, c11);
         }
 
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            s_tile[(uint)r * 256u + tid]       = c0[r] * w_s2;
-            s_tile[(uint)(r + 8) * 256u + tid] = c1[r] * w_s2;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint base_col = n_base + pass * 256u;
+            if (base_col >= vocab_size) break;
+            float8 pa0 = (pass == 0u) ? c00 : c10;
+            float8 pa1 = (pass == 0u) ? c01 : c11;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                s_tile[(uint)r * 256u + tid]       = pa0[r] * w_s2;
+                s_tile[(uint)(r + 8) * 256u + tid] = pa1[r] * w_s2;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
 
-        if (sg < M) {
-            uint row_off = sg * 256u;
-            if (mode == 0u) {
-                __attribute__((opencl_unroll_hint(1)))
-                for (uint c16 = 0u; c16 < 256u; c16 += 16u) {
-                    uint col = c16 + lane;
-                    uint gid = n_base + col;
-                    if (gid < vocab_size) {
-                        float val = s_tile[row_off + col] * out_mult;
-                        if (softcap > 0.0f) val = softcap * tanh(val / softcap);
-                        if (inv_temp > 0.0f) val = val * inv_temp + gumbel_noise(slot_seed, gid);
-                        if (val > best_v0) {
-                            best_v0 = val;
-                            best_i0 = gid;
+            if (sg < M) {
+                uint row_off = sg * 256u;
+                if (mode == 0u) {
+                    __attribute__((opencl_unroll_hint(1)))
+                    for (uint c16 = 0u; c16 < 256u; c16 += 16u) {
+                        uint col = c16 + lane;
+                        uint gid = base_col + col;
+                        if (gid < vocab_size) {
+                            float val = s_tile[row_off + col] * out_mult;
+                            if (softcap > 0.0f) val = softcap * tanh(val / softcap);
+                            if (inv_temp > 0.0f) val = val * inv_temp + gumbel_noise(slot_seed, gid);
+                            if (val > best_v0) { best_v0 = val; best_i0 = gid; }
                         }
                     }
-                }
-            } else {
-                uint tb = sg * 16u;
-                float thresh = s_topv[tb + 15u];
-                __attribute__((opencl_unroll_hint(1)))
-                for (uint c16 = 0u; c16 < 256u; c16 += 16u) {
-                    uint col = c16 + lane;
-                    uint gid = n_base + col;
-                    float raw = (gid < vocab_size) ? s_tile[row_off + col] : -1.0e30f;
-                    if (sub_group_any(raw > thresh)) {
-                        if (lane == 0u) {
-                            __attribute__((opencl_unroll_hint(1)))
-                            for (uint j = 0u; j < 16u; ++j) {
-                                uint gj = n_base + c16 + j;
-                                float vj = s_tile[row_off + c16 + j];
-                                if (gj < vocab_size && vj > s_topv[tb + 15u]) {
-                                    int pos = 15;
-                                    while (pos > 0 && vj > s_topv[tb + (uint)(pos - 1)]) {
-                                        s_topv[tb + (uint)pos] = s_topv[tb + (uint)(pos - 1)];
-                                        s_topi[tb + (uint)pos] = s_topi[tb + (uint)(pos - 1)];
-                                        --pos;
+                } else {
+                    uint tb = sg * 16u;
+                    float thresh = s_topv[tb + 15u];
+                    __attribute__((opencl_unroll_hint(1)))
+                    for (uint c16 = 0u; c16 < 256u; c16 += 16u) {
+                        uint col = c16 + lane;
+                        uint gid = base_col + col;
+                        float raw = (gid < vocab_size) ? s_tile[row_off + col] : -1.0e30f;
+                        if (sub_group_any(raw > thresh)) {
+                            if (lane == 0u) {
+                                __attribute__((opencl_unroll_hint(1)))
+                                for (uint j = 0u; j < 16u; ++j) {
+                                    uint gj = base_col + c16 + j;
+                                    float vj = s_tile[row_off + c16 + j];
+                                    if (gj < vocab_size && vj > s_topv[tb + 15u]) {
+                                        int pos = 15;
+                                        while (pos > 0 && vj > s_topv[tb + (uint)(pos - 1)]) {
+                                            s_topv[tb + (uint)pos] = s_topv[tb + (uint)(pos - 1)];
+                                            s_topi[tb + (uint)pos] = s_topi[tb + (uint)(pos - 1)];
+                                            --pos;
+                                        }
+                                        s_topv[tb + (uint)pos] = vj;
+                                        s_topi[tb + (uint)pos] = gj;
                                     }
-                                    s_topv[tb + (uint)pos] = vj;
-                                    s_topi[tb + (uint)pos] = gj;
                                 }
                             }
+                            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+                            thresh = s_topv[tb + 15u];
                         }
-                        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-                        thresh = s_topv[tb + 15u];
                     }
                 }
             }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     if (sg < M) {

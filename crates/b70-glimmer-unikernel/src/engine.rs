@@ -127,13 +127,7 @@ fn push_linear_sk(
     split_k: u32,
 ) -> Result<(), CcsError> {
     if m <= 2 {
-        let max_wgs = ceil_div(n, 64);
-        let cap = gpu.rt.xe_cores().max(1) * 4;
-        let grid_x = if max_wgs <= cap + 32 || split_k > 1 {
-            max_wgs
-        } else {
-            cap
-        };
+        let grid_x = ceil_div(n, 128);
         let desc = [
             out_va,
             x_va,
@@ -371,7 +365,7 @@ fn push_target_body(
         )?;
 
         if b <= 2 {
-            let gu_grid = (xe_cores.max(1) * 4).min(ceil_div(inter, 32));
+            let gu_grid = ceil_div(inter, 128);
             gpu.push_op(
                 kslot::NVFP4_GATE_UP_SWIGLU,
                 [gu_grid, b, 1],
@@ -597,10 +591,11 @@ pub fn forward_chunk(
     }
 
     let h = HIDDEN_SIZE as u32;
+    let lm_grid = (gpu.rt.xe_cores().max(1) * 4).min(LM_HEAD_GRID);
     let last_row_va = scr_va(scratch::NORM_OUT) + ((b - 1) as u64) * (h as u64) * 4;
     gpu.push_op(
         kslot::LM_HEAD_PART,
-        [LM_HEAD_GRID, 1, 1],
+        [lm_grid, 1, 1],
         &[
             scr_va(scratch::LM_PART_VALS),
             scr_va(scratch::LM_PART_IDS),
@@ -608,7 +603,7 @@ pub fn forward_chunk(
             wt_va(hdr.lm_head_data_off),
             wt_va(hdr.lm_head_scale_off),
             pack_u32x2(hdr.vocab_size, h),
-            pack_u32x2(LM_HEAD_GRID, hdr.lm_head_s2.to_bits()),
+            pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
             pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
             inv_temp.to_bits() as u64,
             rng_seed,
@@ -622,7 +617,7 @@ pub fn forward_chunk(
             scr_va(scratch::OUT_LOGIT),
             scr_va(scratch::LM_PART_VALS),
             scr_va(scratch::LM_PART_IDS),
-            LM_HEAD_GRID as u64,
+            lm_grid as u64,
         ],
     )?;
     gpu.flush()?;
@@ -1149,7 +1144,7 @@ pub fn bench_breakdown(
         push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::ATTN_OUT), l.w_o_data, l.w_o_scale, l.w_o_s2, 1, h, q_dim, 2)
     })?;
     measure(gpu, "dec_gu_swiglu (39936)", nvfp4_bytes(gu_dim, h), 2 * (gu_dim as u64) * (h as u64), |g| {
-        let gu_grid = (g.rt.xe_cores().max(1) * 4).min(ceil_div(inter, 32));
+        let gu_grid = ceil_div(inter, 128);
         g.push_op(
             kslot::NVFP4_GATE_UP_SWIGLU,
             [gu_grid, 1, 1],
@@ -1169,7 +1164,7 @@ pub fn bench_breakdown(
     measure(gpu, "dec_lm_head (202048)", nvfp4_bytes(hdr.vocab_size, h), 2 * (hdr.vocab_size as u64) * (h as u64), |g| {
         g.push_op(
             kslot::LM_HEAD_PART,
-            [LM_HEAD_GRID, 1, 1],
+            [lm_grid, 1, 1],
             &[
                 scr_va(scratch::LM_PART_VALS),
                 scr_va(scratch::LM_PART_IDS),
@@ -1177,7 +1172,7 @@ pub fn bench_breakdown(
                 wt_va(hdr.lm_head_data_off),
                 wt_va(hdr.lm_head_scale_off),
                 pack_u32x2(hdr.vocab_size, h),
-                pack_u32x2(LM_HEAD_GRID, hdr.lm_head_s2.to_bits()),
+                pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
                 pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
                 0u64,
                 0u64,
@@ -1223,5 +1218,90 @@ pub fn bench_breakdown(
         push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, pm, h, inter, 3)
     })?;
 
+    Ok(())
+}
+
+/// Repack one row-major NVFP4 matrix `[N, K]` (`N % 16 == 0`, `K % 64 == 0`) in-place on GPU into
+/// Xe2 hardware-native `Tile16x32` layout using `SCRATCH[0..72 MiB]` as temporary buffer.
+fn repack_matrix_tile16(
+    gpu: &mut GpuExec<'_>,
+    data_off: u64,
+    scale_off: u64,
+    n: u32,
+    k: u32,
+) -> Result<(), CcsError> {
+    const CHUNK_DATA_MAX: u64 = 64 * 1024 * 1024;
+    let tmp_data = scr_va(0);
+    let tmp_scale = scr_va(CHUNK_DATA_MAX);
+
+    let total_tiles = n / 16;
+    let bytes_per_tile_data = 8 * (k as u64);
+    let bytes_per_tile_scale = k as u64;
+    let max_tiles = (CHUNK_DATA_MAX / bytes_per_tile_data).max(1) as u32;
+
+    let mut done = 0u32;
+    while done < total_tiles {
+        let nt = (total_tiles - done).min(max_tiles);
+        let d_va = wt_va(data_off) + (done as u64) * bytes_per_tile_data;
+        let s_va = wt_va(scale_off) + (done as u64) * bytes_per_tile_scale;
+        let d_u32 = ((nt as u64) * bytes_per_tile_data / 4) as u32;
+        let s_u32 = ((nt as u64) * bytes_per_tile_scale / 4) as u32;
+
+        // Pass 1: Row-major -> Tile16x32 into SCRATCH[0..72 MiB].
+        gpu.push_op(
+            kslot::REPACK_NVFP4_TILE16,
+            [nt, 1, 1],
+            &[tmp_data, tmp_scale, d_va, s_va, pack_u32x2(nt, k), 0],
+        )?;
+        // Pass 2: Fast uint4 commit back to VRAM in-place (weights + scales).
+        gpu.push_op(
+            kslot::REPACK_NVFP4_TILE16,
+            [ceil_div(d_u32, 1024), 1, 1],
+            &[d_va, 0, tmp_data, 0, d_u32 as u64, 1],
+        )?;
+        gpu.push_op(
+            kslot::REPACK_NVFP4_TILE16,
+            [ceil_div(s_u32, 1024), 1, 1],
+            &[s_va, 0, tmp_scale, 0, s_u32 as u64, 1],
+        )?;
+        done += nt;
+    }
+    Ok(())
+}
+
+/// One-time on-GPU repack of all 230 linear + `lm_head` NVFP4 matrices (keeping `embed` row-major
+/// and keeping `CHGL4NV4` v1 100% unchanged on disk!) from row-major to Xe2-native `Tile16x32`.
+pub fn repack_all_weights_tile16(
+    gpu: &mut GpuExec<'_>,
+    hdr: &GlimmerHeader,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let inter = INTERMEDIATE_SIZE as u32;
+    let q_dim = Q_DIM as u32;
+    let qkvg_dim = QKVG_DIM as u32;
+    let gu_dim = GATE_UP_DIM as u32;
+
+    repack_matrix_tile16(gpu, hdr.lm_head_data_off, hdr.lm_head_scale_off, hdr.vocab_size, h)?;
+    for li in 0..(hdr.num_layers as usize) {
+        let l = &hdr.layers[li];
+        repack_matrix_tile16(gpu, l.w_qkvg_data, l.w_qkvg_scale, qkvg_dim, h)?;
+        repack_matrix_tile16(gpu, l.w_o_data, l.w_o_scale, h, q_dim)?;
+        repack_matrix_tile16(gpu, l.w_gu_data, l.w_gu_scale, gu_dim, h)?;
+        repack_matrix_tile16(gpu, l.w_down_data, l.w_down_scale, h, inter)?;
+    }
+
+    if has_dflash2(hdr) {
+        let dfh = &hdr.dflash2;
+        repack_matrix_tile16(gpu, dfh.fc_data, dfh.fc_scale, h, h * 5)?;
+        for dl in 0..DF_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            repack_matrix_tile16(gpu, dlo.w_qkv_data, dlo.w_qkv_scale, DF_QKV_DIM as u32, h)?;
+            repack_matrix_tile16(gpu, dlo.w_o_data, dlo.w_o_scale, h, DF_Q_DIM as u32)?;
+            repack_matrix_tile16(gpu, dlo.w_gu_data, dlo.w_gu_scale, gu_dim, h)?;
+            repack_matrix_tile16(gpu, dlo.w_down_data, dlo.w_down_scale, h, inter)?;
+        }
+    }
+
+    gpu.flush()?;
     Ok(())
 }

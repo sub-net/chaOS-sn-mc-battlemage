@@ -169,11 +169,11 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 16000,
+                slm_bytes: 1024,
                 num_barriers_enc: 1,
-                threads_per_tg: 16,
+                threads_per_tg: 8,
                 max_threads: 2047,
-                local_size: [256, 1, 1],
+                local_size: [128, 1, 1],
             },
         ),
         (
@@ -184,7 +184,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: true,
                 systolic: true,
                 l1_uncached: false,
-                slm_bytes: 17408,
+                slm_bytes: 1024,
                 num_barriers_enc: 1,
                 threads_per_tg: 16,
                 max_threads: 2047,
@@ -274,7 +274,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 16128,
+                slm_bytes: 16384,
                 num_barriers_enc: 1,
                 threads_per_tg: 16,
                 max_threads: 2047,
@@ -304,11 +304,11 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 16000,
+                slm_bytes: 1024,
                 num_barriers_enc: 1,
-                threads_per_tg: 16,
+                threads_per_tg: 8,
                 max_threads: 2047,
-                local_size: [256, 1, 1],
+                local_size: [128, 1, 1],
             },
         ),
         (
@@ -319,7 +319,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: true,
                 systolic: true,
                 l1_uncached: false,
-                slm_bytes: 17408,
+                slm_bytes: 1024,
                 num_barriers_enc: 1,
                 threads_per_tg: 16,
                 max_threads: 2047,
@@ -536,6 +536,21 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 local_size: [128, 1, 1],
             },
         ),
+        (
+            kslot::REPACK_NVFP4_TILE16,
+            "gl_repack_nvfp4_tile16.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: 1088,
+                num_barriers_enc: 1,
+                threads_per_tg: 16,
+                max_threads: 2047,
+                local_size: [256, 1, 1],
+            },
+        ),
     ];
 
     for (slot, name, cfg) in specs {
@@ -548,7 +563,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.9.0-muse-glimmer-df2";
+    const VERSION: &'static str = "0.10.0-muse-glimmer-tile16";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -884,23 +899,31 @@ impl Module for B70GlimmerModule {
                     hdr_buf.copy_from_slice(bulk_hdr);
                     match GlimmerHeader::from_bytes(hdr_buf) {
                         Some(h) => {
-                            unsafe { *(&raw mut MODEL_HDR) = Some(h) };
-                            seq_pos = 0;
-                            kprintln!(
-                                "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB",
-                                h.version,
-                                h.num_layers,
-                                h.hidden_size,
-                                h.vocab_size,
-                                h.vram_total_bytes / (1024 * 1024)
-                            );
-                            let mut p = [0u8; 16];
-                            let used_mib = ((weights_mapped_bytes + SCRATCH_ARENA_BYTES as u64 + kv_map_bytes as u64)
-                                / (1024 * 1024)) as u32;
-                            wr_u32(&mut p, 0, used_mib);
-                            wr_u32(&mut p, 4, vram_total_mib);
-                            wr_u32(&mut p, 8, max_seq_len);
-                            Message::new(MsgType::ModelAck, msg.seq, &p)
+                            let t_rp = chaos::time::now_us();
+                            if let Err(e) = engine::repack_all_weights_tile16(&mut gpu, &h) {
+                                kprintln!("[mdl]  ERROR: Tile16x32 GPU repack failed: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[5])
+                            } else {
+                                let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
+                                unsafe { *(&raw mut MODEL_HDR) = Some(h) };
+                                seq_pos = 0;
+                                kprintln!(
+                                    "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB (Tile16x32 repack={}ms)",
+                                    h.version,
+                                    h.num_layers,
+                                    h.hidden_size,
+                                    h.vocab_size,
+                                    h.vram_total_bytes / (1024 * 1024),
+                                    rp_ms
+                                );
+                                let mut p = [0u8; 16];
+                                let used_mib = ((weights_mapped_bytes + SCRATCH_ARENA_BYTES as u64 + kv_map_bytes as u64)
+                                    / (1024 * 1024)) as u32;
+                                wr_u32(&mut p, 0, used_mib);
+                                wr_u32(&mut p, 4, vram_total_mib);
+                                wr_u32(&mut p, 8, max_seq_len);
+                                Message::new(MsgType::ModelAck, msg.seq, &p)
+                            }
                         }
                         None => {
                             kprintln!("[mdl]  ERROR: invalid CHGL4NV4 header");

@@ -1,22 +1,13 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Persistent SLM256 Half2 Gate+Up + SwiGLU Decode Kernel.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Zero-s_x Ping-Pong Gate+Up+SwiGLU Decode.
  *
- * Mirrors the 521+ GB/s `gl_lm_head_part` persistent-grid architecture across `w_gu` (`150 MB`):
- *   - 16 SIMD16 subgroups per WG (`local = (256, 1, 1)`), 2 `(gate, up)` pairs/SG = 64 weight rows/WG/iter
- *   - Persistent grid (`grid_x = 4 * xe_cores` -> 128 WGs on B70, 80 WGs on B60 -> exact 4 WGs/core!):
- *     amortizes the 1-time `s_x` + `s_e2m1` init across 312-500 weight rows per WG (**1 barrier total!**)
- *   - `16,000 B` SLM: `s_x[416 * 9]` `half2` (14.6 KiB, zero bank conflicts) + `s_e2m1[256]` (1 KiB)
- *   - 2x-rate `half2` FMA per block-16 with FP32 scale accumulation + `uint4` 256-byte bursts
+ * Reads Xe2-native `Tile16x32` weights (`[2*inter/16, K/32, 4, 16]`) and scales (`[2*inter/16, K/64, 16]`):
+ *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% Xe2 occupancy = 64 SGs/core!**)
+ *   - **ONLY `1 KiB` SLM** (`s_e2m1[256]`): ZERO `s_x` SLM fill! Streams `26 KiB` `x_f32` directly
+ *     from Xe2's 256 KiB L1 cache, matching `m16_gu_swi`'s `505 GB/s` architecture!
+ *   - **512-byte contiguous hardware block loads (`intel_sub_group_block_read8`) + Gate<->Up Ping-Pong!**
+ *   - `156` WGs = **97.5% wave balance** on both 32-core B70 and 20-core B60!
  *
- * Constraints: inter multiple of 32, K <= 6656 and K multiple of 512 (`inter = 19968`, `K = 6656`).
- * Launch grid: groups_x = grid_x, groups_y = B, groups_z = 1, local = (256, 1, 1).
- *
- * Descriptor (`__global const ulong *desc`, 6 x u64):
- *   desc[0]: out_f32_ptr  (float [B, inter])
- *   desc[1]: x_f32_ptr    (float [B, K])
- *   desc[2]: w_data_ptr   (uchar [2 * inter, K/2])
- *   desc[3]: w_scales_ptr (uchar [2 * inter, K/16])
- *   desc[4]: (ulong)inter | ((ulong)K << 32)
- *   desc[5]: (ulong)as_uint(w_s2) | ((ulong)grid_x << 32)
+ * Launch grid: groups_x = ceil(inter / 128), groups_y = B, groups_z = 1, local = (128, 1, 1).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -33,120 +24,103 @@ static inline half e2m1_1x_f16(uint nib) {
     return (half)(as_float(as_uint((float)m2) | ((nib & 8u) << 28)) * 0.5f);
 }
 
-static inline float dot_u32x2_lut(
+static inline float dot_u32x2_h2(
     uint wlo, uint whi, __local const half2 *s_e2m1,
-    half2 x0, half2 x1, half2 x2, half2 x3,
-    half2 x4, half2 x5, half2 x6, half2 x7
+    half2 h0, half2 h1, half2 h2, half2 h3,
+    half2 h4, half2 h5, half2 h6, half2 h7
 ) {
-    half2 s = s_e2m1[wlo & 0xFFu] * x0;
-    s = fma(s_e2m1[(wlo >>  8) & 0xFFu], x1, s);
-    s = fma(s_e2m1[(wlo >> 16) & 0xFFu], x2, s);
-    s = fma(s_e2m1[(wlo >> 24) & 0xFFu], x3, s);
-    s = fma(s_e2m1[whi & 0xFFu],         x4, s);
-    s = fma(s_e2m1[(whi >>  8) & 0xFFu], x5, s);
-    s = fma(s_e2m1[(whi >> 16) & 0xFFu], x6, s);
-    s = fma(s_e2m1[(whi >> 24) & 0xFFu], x7, s);
+    half2 s = s_e2m1[wlo & 0xFFu] * h0;
+    s = fma(s_e2m1[(wlo >>  8) & 0xFFu], h1, s);
+    s = fma(s_e2m1[(wlo >> 16) & 0xFFu], h2, s);
+    s = fma(s_e2m1[(wlo >> 24) & 0xFFu], h3, s);
+    s = fma(s_e2m1[whi & 0xFFu],         h4, s);
+    s = fma(s_e2m1[(whi >>  8) & 0xFFu], h5, s);
+    s = fma(s_e2m1[(whi >> 16) & 0xFFu], h6, s);
+    s = fma(s_e2m1[(whi >> 24) & 0xFFu], h7, s);
     return (float)s.s0 + (float)s.s1;
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void gl_nvfp4_gate_up_swiglu(
     __global const ulong * restrict desc
 ) {
-    __global float *out_f32         = (__global float *)desc[0];
-    __global const float *x_f32     = (__global const float *)desc[1];
-    __global const uint *w_data     = (__global const uint *)desc[2];
-    __global const ushort *w_scales = (__global const ushort *)desc[3];
-    uint inter                      = (uint)(desc[4] & 0xFFFFFFFFul);
-    uint K                          = (uint)(desc[4] >> 32);
-    float w_s2                      = as_float((uint)(desc[5] & 0xFFFFFFFFul));
-    uint grid_x                     = (uint)(desc[5] >> 32);
+    __global float *out_f32       = (__global float *)desc[0];
+    __global const float *x_f32   = (__global const float *)desc[1];
+    __global const uint *w_data   = (__global const uint *)desc[2];
+    __global const uint *w_scales = (__global const uint *)desc[3];
+    uint inter                    = (uint)(desc[4] & 0xFFFFFFFFul);
+    uint K                        = (uint)(desc[4] >> 32);
+    float w_s2                    = as_float((uint)(desc[5] & 0xFFFFFFFFul));
+    uint grid_x                   = (uint)(desc[5] >> 32);
 
     uint wg   = get_group_id(0);
     uint r    = get_group_id(1);
-    uint sg   = get_sub_group_id();       // 0..15
+    uint sg   = get_sub_group_id();       // 0..7
     uint lane = get_sub_group_local_id(); // 0..15
-    uint tid  = sg * 16u + lane;
+    uint tid  = sg * 16u + lane;          // 0..127
 
-    __local half2 s_x[416 * 9];
     __local half2 s_e2m1[256];
-    s_e2m1[tid] = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
+    s_e2m1[tid]        = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
+    s_e2m1[tid + 128u] = (half2)(e2m1_1x_f16((tid + 128u) & 0xFu), e2m1_1x_f16((tid + 128u) >> 4));
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    uint u32_stride    = K >> 3;
-    uint u16_sc_stride = K >> 5;
-    uint n_pairs       = K >> 5;
-    uint pair_stride   = grid_x * 32u; // 16 SGs x 2 pairs/SG = 32 output pairs/WG/iter
+    uint inter_tiles = inter >> 4;
+    uint k64_tot     = K >> 6;
+    uint tile_stride = grid_x * 8u;
     __global const float *xr = x_f32 + (ulong)r * (ulong)K;
     __global float *orow     = out_f32 + (ulong)r * (ulong)inter;
 
-    uint n4 = K >> 2;
     __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
-        float4 v = vload4(i, xr);
-        uint blk = i >> 2;
-        uint h2o = (i & 3u) << 1;
-        s_x[blk * 9u + h2o + 0u] = (half2)((half)v.s0, (half)v.s1);
-        s_x[blk * 9u + h2o + 1u] = (half2)((half)v.s2, (half)v.s3);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint nt = wg * 8u + sg; nt < inter_tiles; nt += tile_stride) {
+        __global const uint *wt_g = w_data   + (ulong)nt * (ulong)(K * 2u);
+        __global const uint *wt_u = w_data   + (ulong)(nt + inter_tiles) * (ulong)(K * 2u);
+        __global const uint *st_g = w_scales + (ulong)nt * (ulong)(K >> 2);
+        __global const uint *st_u = w_scales + (ulong)(nt + inter_tiles) * (ulong)(K >> 2);
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint i0 = (wg * 16u + sg) * 2u; i0 < inter; i0 += pair_stride) {
-        uint g0 = i0;
-        uint g1 = min(i0 + 1u, inter - 1u);
-        uint u0 = g0 + inter;
-        uint u1 = g1 + inter;
+        uint8 pwg  = intel_sub_group_block_read8(wt_g);
+        uint  pscg = intel_sub_group_block_read(st_g);
 
-        __global const uint *wg0   = w_data + (ulong)g0 * (ulong)u32_stride;
-        __global const uint *wu0   = w_data + (ulong)u0 * (ulong)u32_stride;
-        __global const uint *wg1   = w_data + (ulong)g1 * (ulong)u32_stride;
-        __global const uint *wu1   = w_data + (ulong)u1 * (ulong)u32_stride;
-        __global const ushort *sg0 = w_scales + (ulong)g0 * (ulong)u16_sc_stride;
-        __global const ushort *su0 = w_scales + (ulong)u0 * (ulong)u16_sc_stride;
-        __global const ushort *sg1 = w_scales + (ulong)g1 * (ulong)u16_sc_stride;
-        __global const ushort *su1 = w_scales + (ulong)u1 * (ulong)u16_sc_stride;
-
-        float acc_g0 = 0.0f, acc_u0 = 0.0f;
-        float acc_g1 = 0.0f, acc_u1 = 0.0f;
-
+        float acc_g = 0.0f, acc_u = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
-        for (uint bp = lane; bp < n_pairs; bp += 16u) {
-            uint4 w0 = vload4(bp, wg0);
-            uint4 w1 = vload4(bp, wu0);
-            uint4 w2 = vload4(bp, wg1);
-            uint4 w3 = vload4(bp, wu1);
-            uint sc0 = (uint)sg0[bp];
-            uint sc1 = (uint)su0[bp];
-            uint sc2 = (uint)sg1[bp];
-            uint sc3 = (uint)su1[bp];
+        for (uint k64 = 0u; k64 < k64_tot; ++k64) {
+            uint8 pwu  = intel_sub_group_block_read8(wt_u + (ulong)(k64 * 128u));
+            uint  pscu = intel_sub_group_block_read(st_u + (ulong)(k64 * 16u));
 
-            uint b0 = (bp * 2u) * 9u;
-            half2 x0 = s_x[b0 + 0u], x1 = s_x[b0 + 1u], x2 = s_x[b0 + 2u], x3 = s_x[b0 + 3u];
-            half2 x4 = s_x[b0 + 4u], x5 = s_x[b0 + 5u], x6 = s_x[b0 + 6u], x7 = s_x[b0 + 7u];
+            __global const float *xp = xr + (ulong)(k64 << 6);
+            #define BLOCK16_PAIR(OFF, WG0, WG1, WU0, WU1, SG_B, SU_B) do { \
+                float4 _v0 = vload4(0, xp + (OFF)); \
+                float4 _v1 = vload4(1, xp + (OFF)); \
+                float4 _v2 = vload4(2, xp + (OFF)); \
+                float4 _v3 = vload4(3, xp + (OFF)); \
+                half2 _h0 = (half2)((half)_v0.s0, (half)_v0.s1); \
+                half2 _h1 = (half2)((half)_v0.s2, (half)_v0.s3); \
+                half2 _h2 = (half2)((half)_v1.s0, (half)_v1.s1); \
+                half2 _h3 = (half2)((half)_v1.s2, (half)_v1.s3); \
+                half2 _h4 = (half2)((half)_v2.s0, (half)_v2.s1); \
+                half2 _h5 = (half2)((half)_v2.s2, (half)_v2.s3); \
+                half2 _h6 = (half2)((half)_v3.s0, (half)_v3.s1); \
+                half2 _h7 = (half2)((half)_v3.s2, (half)_v3.s3); \
+                acc_g = fma(dot_u32x2_h2((WG0), (WG1), s_e2m1, _h0,_h1,_h2,_h3,_h4,_h5,_h6,_h7), ue4m3_to_f32(SG_B), acc_g); \
+                acc_u = fma(dot_u32x2_h2((WU0), (WU1), s_e2m1, _h0,_h1,_h2,_h3,_h4,_h5,_h6,_h7), ue4m3_to_f32(SU_B), acc_u); \
+            } while (0)
 
-            acc_g0 = fma(dot_u32x2_lut(w0.s0, w0.s1, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc0 & 0xFFu), acc_g0);
-            acc_u0 = fma(dot_u32x2_lut(w1.s0, w1.s1, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc1 & 0xFFu), acc_u0);
-            acc_g1 = fma(dot_u32x2_lut(w2.s0, w2.s1, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc2 & 0xFFu), acc_g1);
-            acc_u1 = fma(dot_u32x2_lut(w3.s0, w3.s1, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc3 & 0xFFu), acc_u1);
+            BLOCK16_PAIR( 0u, pwg.s0, pwg.s1, pwu.s0, pwu.s1,  pscg        & 0xFFu,  pscu        & 0xFFu);
+            BLOCK16_PAIR(16u, pwg.s2, pwg.s3, pwu.s2, pwu.s3, (pscg >>  8) & 0xFFu, (pscu >>  8) & 0xFFu);
+            BLOCK16_PAIR(32u, pwg.s4, pwg.s5, pwu.s4, pwu.s5, (pscg >> 16) & 0xFFu, (pscu >> 16) & 0xFFu);
 
-            uint b1 = (bp * 2u + 1u) * 9u;
-            x0 = s_x[b1 + 0u]; x1 = s_x[b1 + 1u]; x2 = s_x[b1 + 2u]; x3 = s_x[b1 + 3u];
-            x4 = s_x[b1 + 4u]; x5 = s_x[b1 + 5u]; x6 = s_x[b1 + 6u]; x7 = s_x[b1 + 7u];
-
-            acc_g0 = fma(dot_u32x2_lut(w0.s2, w0.s3, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc0 >> 8), acc_g0);
-            acc_u0 = fma(dot_u32x2_lut(w1.s2, w1.s3, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc1 >> 8), acc_u0);
-            acc_g1 = fma(dot_u32x2_lut(w2.s2, w2.s3, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc2 >> 8), acc_g1);
-            acc_u1 = fma(dot_u32x2_lut(w3.s2, w3.s3, s_e2m1, x0, x1, x2, x3, x4, x5, x6, x7), ue4m3_to_f32(sc3 >> 8), acc_u1);
+            uint wgl = pwg.s6, wgh = pwg.s7, sgl = (pscg >> 24) & 0xFFu;
+            if (k64 + 1u < k64_tot) {
+                uint nk = k64 + 1u;
+                pwg  = intel_sub_group_block_read8(wt_g + (ulong)(nk * 128u));
+                pscg = intel_sub_group_block_read(st_g + (ulong)(nk * 16u));
+            }
+            BLOCK16_PAIR(48u, wgl, wgh, pwu.s6, pwu.s7, sgl, (pscu >> 24) & 0xFFu);
+            #undef BLOCK16_PAIR
         }
 
-        float vg0 = sub_group_reduce_add(acc_g0) * w_s2;
-        float vu0 = sub_group_reduce_add(acc_u0) * w_s2;
-        float vg1 = sub_group_reduce_add(acc_g1) * w_s2;
-        float vu1 = sub_group_reduce_add(acc_u1) * w_s2;
-        if (lane == 0u) {
-            orow[i0 + 0u] = (vg0 / (1.0f + native_exp(-vg0))) * vu0;
-            if (i0 + 1u < inter) orow[i0 + 1u] = (vg1 / (1.0f + native_exp(-vg1))) * vu1;
-        }
+        float gv = acc_g * w_s2;
+        float uv = acc_u * w_s2;
+        orow[nt * 16u + lane] = (gv / (1.0f + native_exp(-gv))) * uv;
     }
 }

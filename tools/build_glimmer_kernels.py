@@ -54,6 +54,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_df_select_walk", BASE_OPTS, 128, False),
     ("gl_f32_to_f16", BASE_OPTS, 128, False),
     ("gl_nvfp4_m16_gate_up_swiglu", BASE_OPTS, 128, True),
+    ("gl_repack_nvfp4_tile16", BASE_OPTS, 128, False),
 ]
 
 
