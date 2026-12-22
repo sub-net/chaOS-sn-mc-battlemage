@@ -240,21 +240,6 @@ fn push_linear_sk(
     }
 }
 
-#[inline]
-fn push_linear(
-    gpu: &mut GpuExec<'_>,
-    out_va: u64,
-    x_va: u64,
-    w_data_off: u64,
-    w_scale_off: u64,
-    w_s2: f32,
-    m: u32,
-    n: u32,
-    k: u32,
-) -> Result<(), CcsError> {
-    push_linear_sk(gpu, out_va, x_va, w_data_off, w_scale_off, w_s2, m, n, k, 1)
-}
-
 enum TokInput<'a> {
     Host(&'a [u32]),
     Vram { va: u64, len: usize },
@@ -320,7 +305,7 @@ fn push_target_body(
     )?;
 
     // 2. 52 dense hybrid SWA-2048 / Global-NoPE transformer layers (ZERO `F32_TO_F16` dispatches!).
-    let qkvg_sk = if b >= 3 && b <= 16 { 4u32 } else { 1u32 };
+    let qkvg_sk = if b >= 3 && b <= 16 { 4u32 } else if b <= 2 { 2u32 } else { 1u32 };
     for li in 0..n_layers {
         let l = &hdr.layers[li];
         let is_swa = if l.layer_kind == LAYER_KIND_SWA { 1u32 } else { 0u32 };
@@ -344,7 +329,7 @@ fn push_target_body(
                 qkvg_sk,
             )?;
         } else {
-            push_linear(
+            push_linear_sk(
                 gpu,
                 scr_va(scratch::QKVG),
                 scr_va(scratch::NORM_OUT),
@@ -354,6 +339,7 @@ fn push_target_body(
                 b,
                 qkvg_dim,
                 h,
+                qkvg_sk,
             )?;
         }
 
@@ -459,7 +445,7 @@ fn push_target_body(
             )?;
         }
 
-        let wo_sk = if b >= 3 && b <= 16 { 4u32 } else { 2u32 };
+        let wo_sk = if b <= 16 { 4u32 } else { 2u32 };
         if use_f16 {
             push_linear_f16_sk(
                 gpu,
@@ -503,7 +489,7 @@ fn push_target_body(
             ],
         )?;
 
-        let down_sk = if b >= 3 && b <= 16 { 6u32 } else { 3u32 };
+        let down_sk = if b <= 16 { 6u32 } else { 3u32 };
         if b <= 2 {
             let gu_grid = ceil_div(inter, 128);
             gpu.push_op(
@@ -700,6 +686,9 @@ pub fn df_commit_taps(
     }
 
     // Project K|V for all 5 DFlash-2 layers and commit into lossless BF16 ring.
+    // For `count <= 16`, use `sk = 8` on `256N` (`64` WGs = 2.0 full waves on 32 cores!);
+    // for `count <= 2`, use `sk = 4` (`64` WGs on matvec); for prefill (`count > 16`), use `sk = 2`!
+    let kv_sk = if count <= 2 { 4u32 } else if count <= 16 { 8u32 } else { 2u32 };
     for dl in 0..DF_NUM_LAYERS {
         let dlo = &dfh.layers[dl];
         let ring_va = df_ring_layer_va(dl as u32);
@@ -714,10 +703,10 @@ pub fn df_commit_taps(
                 count,
                 kv_out,
                 h,
-                1,
+                kv_sk,
             )?;
         } else {
-            push_linear(
+            push_linear_sk(
                 gpu,
                 scr_va(scratch::DF_QKV),
                 scr_va(scratch::DF_CTX),
@@ -727,11 +716,12 @@ pub fn df_commit_taps(
                 count,
                 kv_out,
                 h,
+                kv_sk,
             )?;
         }
         gpu.push_op(
             kslot::DF_QK_ROPE_RING,
-            [40, count, 1],
+            [8, count, 1],
             &[
                 scr_va(scratch::DF_Q_ROT),
                 scr_va(scratch::DF_K_BLK),
@@ -742,7 +732,8 @@ pub fn df_commit_taps(
                 wt_va(dlo.k_norm),
                 pack_u32x2(base_pos, 1),
                 pack_u32x2(kv_out, ROPE_INV_STEP_500K.to_bits()),
-                RMS_NORM_EPS.to_bits() as u64,
+                pack_u32x2(RMS_NORM_EPS.to_bits(), kv_sk),
+                (count * kv_out) as u64,
             ],
         )?;
     }
@@ -919,7 +910,7 @@ fn push_df_draft_b16(
             b_df,
             df_qkv_dim,
             h,
-            1,
+            4,
         )?;
         gpu.push_op(
             kslot::DF_QK_ROPE_RING,
@@ -934,7 +925,8 @@ fn push_df_draft_b16(
                 wt_va(dlo.k_norm),
                 pack_u32x2(seq_pos, 0),
                 pack_u32x2(df_qkv_dim, ROPE_INV_STEP_500K.to_bits()),
-                RMS_NORM_EPS.to_bits() as u64,
+                pack_u32x2(RMS_NORM_EPS.to_bits(), 4),
+                (b_df * df_qkv_dim) as u64,
             ],
         )?;
         gpu.push_op(
@@ -1346,11 +1338,11 @@ pub fn bench_breakdown(
 
     let nvfp4_bytes = |n: u32, k: u32| -> u64 { ((n as u64) * (k as u64) * 9) / 16 };
 
-    measure(gpu, "dec_qkvg (8704x6656)", nvfp4_bytes(qkvg_dim, h), 2 * (qkvg_dim as u64) * (h as u64), |g| {
-        push_linear(g, scr_va(scratch::QKVG), scr_va(scratch::NORM_OUT), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 1, qkvg_dim, h)
+    measure(gpu, "dec_qkvg (sk2,8704)", nvfp4_bytes(qkvg_dim, h), 2 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_linear_sk(g, scr_va(scratch::QKVG), scr_va(scratch::NORM_OUT), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 1, qkvg_dim, h, 2)
     })?;
-    measure(gpu, "dec_wo   (sk2,6656)", nvfp4_bytes(h, q_dim), 2 * (h as u64) * (q_dim as u64), |g| {
-        push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::ATTN_OUT), l.w_o_data, l.w_o_scale, l.w_o_s2, 1, h, q_dim, 2)
+    measure(gpu, "dec_wo   (sk4,6656)", nvfp4_bytes(h, q_dim), 2 * (h as u64) * (q_dim as u64), |g| {
+        push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::ATTN_OUT), l.w_o_data, l.w_o_scale, l.w_o_s2, 1, h, q_dim, 4)
     })?;
     measure(gpu, "dec_gu_swiglu (39936)", nvfp4_bytes(gu_dim, h), 2 * (gu_dim as u64) * (h as u64), |g| {
         let gu_grid = ceil_div(inter, 128);
@@ -1367,8 +1359,8 @@ pub fn bench_breakdown(
             ],
         )
     })?;
-    measure(gpu, "dec_down (sk3,19968)", nvfp4_bytes(h, inter), 2 * (h as u64) * (inter as u64), |g| {
-        push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 1, h, inter, 3)
+    measure(gpu, "dec_down (sk6,19968)", nvfp4_bytes(h, inter), 2 * (h as u64) * (inter as u64), |g| {
+        push_linear_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 1, h, inter, 6)
     })?;
     measure(gpu, "dec_lm_head (202048)", nvfp4_bytes(hdr.vocab_size, h), 2 * (hdr.vocab_size as u64) * (h as u64), |g| {
         g.push_op(

@@ -238,7 +238,7 @@ __kernel void gl_lm_head_m16_part(
     }
 
     // mode == 1: DFlash-2 RAW top-16 across 512 cols in 4-row chunks using 4 KiB `s_tile` +
-    // 16-lane parallel register top-16 heap (`tv`, `ti` updated via `intel_sub_group_shuffle_up`)!
+    // 1-instruction-init unsorted 16-lane register top-16 tracker (ZERO `shuffle_up`!)
     __attribute__((opencl_unroll_hint(1)))
     for (uint chunk = 0u; chunk < 4u; ++chunk) {
         uint r0 = chunk * 4u;
@@ -246,6 +246,7 @@ __kernel void gl_lm_head_m16_part(
         float tv     = -1.0e30f;
         uint  ti     = 0u;
         float thresh = -1.0e30f;
+        uint  min_l  = 0u;
 
         __attribute__((opencl_unroll_hint(1)))
         for (uint pass = 0u; pass < 2u; ++pass) {
@@ -272,25 +273,28 @@ __kernel void gl_lm_head_m16_part(
             if (sg < 4u && (r0 + sg) < M) {
                 uint row_off = sg * 256u;
                 uint n_valid = min(256u, vocab_size - base_col);
+                uint c_start = 0u;
+                if (pass == 0u) {
+                    // Seed all 16 lanes in 1 step instead of 16 serial insertions!
+                    tv     = (lane < n_valid) ? s_tile[row_off + lane] : -1.0e30f;
+                    ti     = (lane < n_valid) ? (base_col + lane) : 0u;
+                    thresh = sub_group_reduce_min(tv);
+                    min_l  = sub_group_reduce_min((tv == thresh) ? lane : 16u);
+                    c_start = 16u;
+                }
                 __attribute__((opencl_unroll_hint(1)))
-                for (uint c16 = 0u; c16 < n_valid; c16 += 16u) {
+                for (uint c16 = c_start; c16 < n_valid; c16 += 16u) {
                     uint col = c16 + lane;
                     float v = (col < n_valid) ? s_tile[row_off + col] : -1.0e30f;
                     while (sub_group_any(v > thresh)) {
                         float mx = sub_group_reduce_max(v);
                         uint wlane = sub_group_reduce_min((v == mx) ? lane : 16u);
-                        uint mid = base_col + c16 + wlane;
-                        uint ins = sub_group_reduce_min((mx > tv) ? lane : 16u);
-                        float sh_v = intel_sub_group_shuffle_up(tv, tv, 1);
-                        uint  sh_i = intel_sub_group_shuffle_up(ti, ti, 1);
-                        if (lane > ins) {
-                            tv = sh_v;
-                            ti = sh_i;
-                        } else if (lane == ins) {
+                        if (lane == min_l) {
                             tv = mx;
-                            ti = mid;
+                            ti = base_col + c16 + wlane;
                         }
-                        thresh = sub_group_broadcast(tv, 15u);
+                        thresh = sub_group_reduce_min(tv);
+                        min_l  = sub_group_reduce_min((tv == thresh) ? lane : 16u);
                         if (lane == wlane) v = -1.0e30f;
                     }
                 }

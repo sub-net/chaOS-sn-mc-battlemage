@@ -1,22 +1,14 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 QK RMSNorm + NeoX RoPE + BF16 KV Ring.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 QK RMSNorm + NeoX RoPE + BF16 KV Ring + Split-K Reduce.
  *
  * `commit_only == 1`: projects K[8, 128] + V[8, 128] (stride 2048) -> lossless BF16 ring
  *                     `ring_layer[pos & 2047, 0..2048)` (`K[1024] | V[1024]`, 4,096 B/row = 8 MiB/layer).
+ *                     Launch `groups_x = 8` (0..7 = KV heads, zero idle WGs!).
  * `commit_only == 0`: projects Q[32, 128], K[8, 128], V[8, 128] (stride 6144) for draft block
  *                     into FP32 `DF_Q_ROT[16, 4096]`, `DF_K_BLK[16, 1024]`, `DF_V_BLK[16, 1024]`.
+ *                     Launch `groups_x = 40` (0..31 = Q, 32..39 = KV).
+ * Optional `split_k > 1` (high 32b of `desc[9]`): sums `split_k` partials in `qkv_in` (`stride = desc[10]`).
  *
- * Launch grid: groups_x = 40 (0..31=Q, 32..39=KV), groups_y = B, groups_z = 1, local = (128, 1, 1).
- * Descriptor (`__global const ulong *desc`, 10 x u64):
- *   desc[0]: q_rot_out_ptr   (float [B, 4096])
- *   desc[1]: k_blk_out_ptr   (float [B, 1024])
- *   desc[2]: v_blk_out_ptr   (float [B, 1024])
- *   desc[3]: ring_layer_ptr  (ushort [2048, 2048], BF16)
- *   desc[4]: qkv_in_ptr      (float [B, qkv_stride])
- *   desc[5]: q_norm_w_ptr    (float [128])
- *   desc[6]: k_norm_w_ptr    (float [128])
- *   desc[7]: (ulong)base_pos | ((ulong)commit_only << 32)
- *   desc[8]: (ulong)qkv_stride | ((ulong)as_uint(rope_inv_step) << 32)
- *   desc[9]: (ulong)as_uint(eps)
+ * Launch grid: groups_x = (commit_only ? 8 : 40), groups_y = B, groups_z = 1, local = (128, 1, 1).
  */
 
 static inline ushort f32_to_bf16(float f) {
@@ -41,11 +33,12 @@ __kernel void gl_df_qk_rope_ring(
     uint qkv_stride                = (uint)(desc[8] & 0xFFFFFFFFul);
     float rope_inv_step            = as_float((uint)(desc[8] >> 32));
     float eps                      = as_float((uint)(desc[9] & 0xFFFFFFFFul));
+    uint split_k                   = (uint)(desc[9] >> 32);
+    uint sk                        = (split_k > 1u) ? split_k : 1u;
+    ulong sk_stride                = (sk > 1u) ? desc[10] : 0ul;
 
-    uint h    = get_group_id(0); // 0..39
+    uint h    = get_group_id(0);
     uint r    = get_group_id(1);
-    if (commit_only != 0u && h < 32u) return;
-
     uint sg   = get_sub_group_id();       // 0..7
     uint lane = get_sub_group_local_id(); // 0..15
     uint d    = sg * 16u + lane;          // 0..127
@@ -60,8 +53,12 @@ __kernel void gl_df_qk_rope_ring(
     float cs    = native_cos(angle);
     float sn    = native_sin(angle);
 
-    if (h < 32u) {
-        float val = row[h * 128u + d];
+    if (commit_only == 0u && h < 32u) {
+        ulong off = (ulong)(h * 128u + d);
+        float val = row[off];
+        for (uint s = 1u; s < sk; ++s) {
+            val += row[(ulong)s * sk_stride + off];
+        }
         float sg_s = sub_group_reduce_add(val * val);
         if (lane == 0u) s_sg[sg] = sg_s;
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -78,11 +75,15 @@ __kernel void gl_df_qk_rope_ring(
         q_rot_out[(ulong)r * 4096ul + (ulong)(h * 128u + d)] =
             (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
     } else {
-        uint kvh   = h - 32u; // 0..7
-        uint k_off = (commit_only != 0u) ? (kvh * 128u) : (4096u + kvh * 128u);
-        uint v_off = (commit_only != 0u) ? (1024u + kvh * 128u) : (5120u + kvh * 128u);
-        float kval = row[k_off + d];
-        float vval = row[v_off + d];
+        uint kvh   = (commit_only != 0u) ? h : (h - 32u); // 0..7
+        ulong koff = (ulong)((commit_only != 0u) ? (kvh * 128u + d) : (4096u + kvh * 128u + d));
+        ulong voff = (ulong)((commit_only != 0u) ? (1024u + kvh * 128u + d) : (5120u + kvh * 128u + d));
+        float kval = row[koff];
+        float vval = row[voff];
+        for (uint s = 1u; s < sk; ++s) {
+            kval += row[(ulong)s * sk_stride + koff];
+            vval += row[(ulong)s * sk_stride + voff];
+        }
         float sg_s = sub_group_reduce_add(kval * kval);
         if (lane == 0u) s_sg[sg] = sg_s;
         barrier(CLK_LOCAL_MEM_FENCE);
