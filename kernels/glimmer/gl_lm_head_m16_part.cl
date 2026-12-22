@@ -1,11 +1,12 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG Tile16x32 2x-MLP M=1..16 Batched LM Head.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG 5 KiB-SLM 100%-Occ M=1..16 Batched LM Head.
  *
- * Eliminates the 4th-pass straggler completely by launching `grid_x = ceil(vocab_size / 512)` = `395` WGs
- * (exact 1 single 32-tile pass per WG, matching `m16_gu_swi`'s `510 GB/s` hardware dispatcher streaming!):
- *   - 16 SIMD16 SGs (`local = (256, 1, 1)` -> **100% occupancy = 64 SGs/core!**), 2 N-tiles/SG = 512 cols/WG
- *   - **ZERO outer loop, ZERO `ok0/ok1` branches inside the K-loop, ZERO straggler pass!**
- *   - **ZERO `tanh` calls in greedy `mode == 0`** (apply `softcap * tanh` ONCE to winning logit at exit!)
- *   - Compact `< 25 KiB` ISA (100% L1 I-cache hit!), `19.5 KiB` SLM, `128-GRF`, `0` spill, `DPAS=True`.
+ * Cuts SLM from `19.5 KiB` -> `5 KiB` (`4 WGs x 5 KiB = 20 KiB <= 32 KiB` -> **100% Xe2 occupancy = 64 SGs/core!**):
+ *   - `mode == 0` (target verify argmax): ZERO `s_tile` transpose! Each SG reduces its 2 N-tiles in registers
+ *     via `sub_group_reduce_max`, writes `16 x 16` winners (`2 KiB`), 1 barrier, then 16 SGs reduce 16 rows
+ *     in parallel in registers (greedy applies `out_mult` + `softcap * tanh` ONCE to the winning logit!).
+ *   - `mode == 1` (DFlash-2 RAW top-16): 4-row chunks in `s_tile[4 * 256]` (`4 KiB`) with a **16-lane parallel
+ *     register top-16 heap** updated via `intel_sub_group_shuffle_up` (ZERO serial lane-0 insertion sort!).
+ *   - Compact `< 28 KiB` ISA (100% L1 I-cache hit!), `5 KiB` SLM, `128-GRF`, `0` spill, `DPAS=True`.
  *
  * Launch grid: groups_x = ceil(vocab_size / 512) (395), groups_y = 1, groups_z = 1, local = (256, 1, 1).
  */
@@ -73,14 +74,11 @@ __kernel void gl_lm_head_m16_part(
     uint lane = get_sub_group_local_id(); // 0..15
     uint tid  = sg * 16u + lane;
 
-    __local float s_tile[16 * 256];
+    // 5 KiB total SLM (`s_e2m1` = 1 KiB, `s_tile` = 4 KiB) -> 100% Xe2 occupancy (64 SGs/core)!
     __local half2 s_e2m1[256];
-    __local float s_topv[16 * 16];
-    __local uint  s_topi[16 * 16];
+    __local float s_tile[4 * 256];
 
     s_e2m1[tid] = (half2)(e2m1_1x_f16(tid & 0xFu), e2m1_1x_f16(tid >> 4));
-    s_topv[tid] = -1.0e30f;
-    s_topi[tid] = 0u;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     uint v_tiles = vocab_size >> 4;
@@ -105,7 +103,7 @@ __kernel void gl_lm_head_m16_part(
     float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f);
     float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f);
 
-    // Branch-free, barrier-free 2x-MLP K-loop (identical to 510 GB/s m16_gu_swi!).
+    // Branch-free, barrier-free 2x-MLP K-loop (identical to 512 GB/s m16_gu_swi!).
     __attribute__((opencl_unroll_hint(1)))
     for (uint k64 = 0u; k64 < k64_tot; ++k64) {
         uint8 pw1 = intel_sub_group_block_read8(wt1 + (ulong)(k64 * 128u));
@@ -169,104 +167,140 @@ __kernel void gl_lm_head_m16_part(
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1h, b1d, c11);
     }
 
-    float best_v0   = -1.0e30f;
-    uint  best_i0   = 0u;
-    ulong slot_seed = base_seed ^ ((ulong)sg * 0x517CC1B727220A95ul);
+    uint col0 = n_base + tid;
+    uint col1 = col0 + 256u;
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint pass = 0u; pass < 2u; ++pass) {
-        uint base_col = n_base + pass * 256u;
-        if (base_col >= vocab_size) break;
-        float8 pa0 = (pass == 0u) ? c00 : c10;
-        float8 pa1 = (pass == 0u) ? c01 : c11;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            s_tile[(uint)r * 256u + tid]       = pa0[r] * w_s2;
-            s_tile[(uint)(r + 8) * 256u + tid] = pa1[r] * w_s2;
+    if (mode == 0u) {
+        // Reuse `s_tile` (4 KiB) as `s_sgv[16 * 16]` (1 KiB) + `s_sgi[16 * 16]` (1 KiB)!
+        __local float *s_sgv = s_tile;
+        __local uint  *s_sgi = (__local uint *)(s_tile + 256u);
+
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint chunk = 0u; chunk < 4u; ++chunk) {
+            uint r0 = chunk * 4u;
+            if (r0 >= M) break;
+            float4 v0_4, v1_4;
+            if (chunk == 0u)      { v0_4 = c00.lo; v1_4 = c10.lo; }
+            else if (chunk == 1u) { v0_4 = c00.hi; v1_4 = c10.hi; }
+            else if (chunk == 2u) { v0_4 = c01.lo; v1_4 = c11.lo; }
+            else                  { v0_4 = c01.hi; v1_4 = c11.hi; }
+
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint rr = 0u; rr < 4u; ++rr) {
+                uint r_cur = r0 + rr;
+                if (r_cur >= M) break;
+                float r0_raw = (rr == 0u) ? v0_4.s0 : ((rr == 1u) ? v0_4.s1 : ((rr == 2u) ? v0_4.s2 : v0_4.s3));
+                float r1_raw = (rr == 0u) ? v1_4.s0 : ((rr == 1u) ? v1_4.s1 : ((rr == 2u) ? v1_4.s2 : v1_4.s3));
+                float v0 = (col0 < vocab_size) ? (r0_raw * w_s2) : -1.0e30f;
+                float v1 = (col1 < vocab_size) ? (r1_raw * w_s2) : -1.0e30f;
+                if (inv_temp != 0.0f) {
+                    ulong rseed = base_seed ^ ((ulong)r_cur * 0x517CC1B727220A95ul);
+                    if (col0 < vocab_size) {
+                        v0 *= out_mult;
+                        if (softcap > 0.0f) v0 = softcap * tanh(v0 / softcap);
+                        v0 = v0 * inv_temp + gumbel_noise(rseed, col0);
+                    }
+                    if (col1 < vocab_size) {
+                        v1 *= out_mult;
+                        if (softcap > 0.0f) v1 = softcap * tanh(v1 / softcap);
+                        v1 = v1 * inv_temp + gumbel_noise(rseed, col1);
+                    }
+                }
+                float bv = (v1 > v0) ? v1 : v0;
+                uint  bi = (v1 > v0) ? col1 : col0;
+                float sg_max = sub_group_reduce_max(bv);
+                uint  win_id = sub_group_reduce_min((bv == sg_max) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    s_sgv[r_cur * 16u + sg] = sg_max;
+                    s_sgi[r_cur * 16u + sg] = win_id;
+                }
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (sg < M) {
-            uint row_off = sg * 256u;
-            uint n_valid = min(256u, vocab_size - base_col);
-            if (mode == 0u) {
+            float bv = s_sgv[sg * 16u + lane];
+            uint  bi = s_sgi[sg * 16u + lane];
+            float mx = sub_group_reduce_max(bv);
+            uint  id = sub_group_reduce_min((bv == mx) ? bi : 0xFFFFFFFFu);
+            if (lane == 0u) {
                 if (inv_temp == 0.0f) {
-                    __attribute__((opencl_unroll_hint(1)))
-                    for (uint c16 = 0u; c16 < n_valid; c16 += 16u) {
-                        uint col = c16 + lane;
-                        float val = s_tile[row_off + col];
-                        if (val > best_v0) { best_v0 = val; best_i0 = base_col + col; }
-                    }
-                } else {
-                    __attribute__((opencl_unroll_hint(1)))
-                    for (uint c16 = 0u; c16 < n_valid; c16 += 16u) {
-                        uint col = c16 + lane;
-                        uint gid = base_col + col;
-                        float val = s_tile[row_off + col] * out_mult;
-                        if (softcap > 0.0f) val = softcap * tanh(val / softcap);
-                        val = val * inv_temp + gumbel_noise(slot_seed, gid);
-                        if (val > best_v0) { best_v0 = val; best_i0 = gid; }
-                    }
+                    mx = mx * out_mult;
+                    if (softcap > 0.0f) mx = softcap * tanh(mx / softcap);
                 }
+                out_vals[(ulong)sg * (ulong)grid_x + (ulong)wg] = mx;
+                out_ids[(ulong)sg * (ulong)grid_x + (ulong)wg]  = id;
+            }
+        }
+        return;
+    }
+
+    // mode == 1: DFlash-2 RAW top-16 across 512 cols in 4-row chunks using 4 KiB `s_tile` +
+    // 16-lane parallel register top-16 heap (`tv`, `ti` updated via `intel_sub_group_shuffle_up`)!
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint chunk = 0u; chunk < 4u; ++chunk) {
+        uint r0 = chunk * 4u;
+        if (r0 >= M) break;
+        float tv     = -1.0e30f;
+        uint  ti     = 0u;
+        float thresh = -1.0e30f;
+
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint base_col = n_base + pass * 256u;
+            if (base_col >= vocab_size) break;
+            float4 v4;
+            if (pass == 0u) {
+                if (chunk == 0u)      v4 = c00.lo;
+                else if (chunk == 1u) v4 = c00.hi;
+                else if (chunk == 2u) v4 = c01.lo;
+                else                  v4 = c01.hi;
             } else {
-                uint tb = sg * 16u;
-                float thresh = s_topv[tb + 15u];
+                if (chunk == 0u)      v4 = c10.lo;
+                else if (chunk == 1u) v4 = c10.hi;
+                else if (chunk == 2u) v4 = c11.lo;
+                else                  v4 = c11.hi;
+            }
+            s_tile[0u * 256u + tid] = v4.s0 * w_s2;
+            s_tile[1u * 256u + tid] = v4.s1 * w_s2;
+            s_tile[2u * 256u + tid] = v4.s2 * w_s2;
+            s_tile[3u * 256u + tid] = v4.s3 * w_s2;
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (sg < 4u && (r0 + sg) < M) {
+                uint row_off = sg * 256u;
+                uint n_valid = min(256u, vocab_size - base_col);
                 __attribute__((opencl_unroll_hint(1)))
                 for (uint c16 = 0u; c16 < n_valid; c16 += 16u) {
                     uint col = c16 + lane;
-                    float raw = s_tile[row_off + col];
-                    if (sub_group_any(raw > thresh)) {
-                        if (lane == 0u) {
-                            __attribute__((opencl_unroll_hint(1)))
-                            for (uint j = 0u; j < 16u; ++j) {
-                                uint gj = base_col + c16 + j;
-                                float vj = s_tile[row_off + c16 + j];
-                                if (vj > s_topv[tb + 15u]) {
-                                    int pos = 15;
-                                    while (pos > 0 && vj > s_topv[tb + (uint)(pos - 1)]) {
-                                        s_topv[tb + (uint)pos] = s_topv[tb + (uint)(pos - 1)];
-                                        s_topi[tb + (uint)pos] = s_topi[tb + (uint)(pos - 1)];
-                                        --pos;
-                                    }
-                                    s_topv[tb + (uint)pos] = vj;
-                                    s_topi[tb + (uint)pos] = gj;
-                                }
-                            }
+                    float v = (col < n_valid) ? s_tile[row_off + col] : -1.0e30f;
+                    while (sub_group_any(v > thresh)) {
+                        float mx = sub_group_reduce_max(v);
+                        uint wlane = sub_group_reduce_min((v == mx) ? lane : 16u);
+                        uint mid = base_col + c16 + wlane;
+                        uint ins = sub_group_reduce_min((mx > tv) ? lane : 16u);
+                        float sh_v = intel_sub_group_shuffle_up(tv, tv, 1);
+                        uint  sh_i = intel_sub_group_shuffle_up(ti, ti, 1);
+                        if (lane > ins) {
+                            tv = sh_v;
+                            ti = sh_i;
+                        } else if (lane == ins) {
+                            tv = mx;
+                            ti = mid;
                         }
-                        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-                        thresh = s_topv[tb + 15u];
+                        thresh = sub_group_broadcast(tv, 15u);
+                        if (lane == wlane) v = -1.0e30f;
                     }
                 }
             }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
 
-    if (sg < M) {
-        if (mode == 0u) {
-            uint tb = sg * 16u;
-            s_topv[tb + lane] = best_v0;
-            s_topi[tb + lane] = best_i0;
-            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane == 0u) {
-                float bv = s_topv[tb];
-                uint  bi = s_topi[tb];
-                #pragma unroll
-                for (uint k = 1u; k < 16u; ++k) {
-                    if (s_topv[tb + k] > bv) { bv = s_topv[tb + k]; bi = s_topi[tb + k]; }
-                }
-                if (inv_temp == 0.0f) {
-                    bv = bv * out_mult;
-                    if (softcap > 0.0f) bv = softcap * tanh(bv / softcap);
-                }
-                out_vals[(ulong)sg * (ulong)grid_x + (ulong)wg] = bv;
-                out_ids[(ulong)sg * (ulong)grid_x + (ulong)wg]  = bi;
-            }
-        } else {
-            uint tb = sg * 16u;
-            ulong oidx = ((ulong)sg * (ulong)grid_x + (ulong)wg) * 16ul + (ulong)lane;
-            out_vals[oidx] = s_topv[tb + lane];
-            out_ids[oidx]  = s_topi[tb + lane];
+        if (sg < 4u && (r0 + sg) < M) {
+            uint r = r0 + sg;
+            ulong oidx = ((ulong)r * (ulong)grid_x + (ulong)wg) * 16ul + (ulong)lane;
+            out_vals[oidx] = tv;
+            out_ids[oidx]  = ti;
         }
     }
 }

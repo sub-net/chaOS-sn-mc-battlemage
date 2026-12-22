@@ -1,11 +1,14 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm + Fused Aux Out.
  *
- * Reduces `split_k` (`1..3`) partials of `sub_in`, applies side-1 2-tap group-16 post-conv
- * (`base[2, c] + coeff[r, 2, g]` on `r`, `base[3, c] + coeff[r, 3, g]` on `r - 1`), adds to
- * `res_inout[r, c]`, and applies un-offset RMSNorm (`eps = 1e-5`) into `h_out[r, c]`.
+ * Reduces `split_k` partials of `sub_in`, applies side-1 2-tap group-16 post-conv, adds to
+ * `res_inout[r, c]`, and applies un-offset RMSNorm (`eps = 1e-5`) into FP32 `h_out[r, c]`.
+ * High 2 bits of `desc[7]` low 32b (`aux_mode = split_k_raw >> 30`):
+ *   - `0`: FP32 `h_out` only (`desc[8]` not read)
+ *   - `1`: also writes BF16 `aux_out[r, c]` (`desc[8]`) for zero-barrier `gl_df_conv2_proj_pre`
+ *   - `2`: also writes FP16 `aux_out[r - 1, c]` (`desc[8]`) for `r >= 1` (feeds `LM_HEAD_M16_PART` directly!)
  *
  * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 8 x u64):
+ * Descriptor (`__global const ulong *desc`, 8 or 9 x u64):
  *   desc[0]: res_inout_ptr  (float [16, H])
  *   desc[1]: h_out_ptr      (float [16, H])
  *   desc[2]: sub_in_ptr     (float [split_k, 16, H])
@@ -13,11 +16,19 @@
  *   desc[4]: base_bf16_ptr  (ushort [4, H])
  *   desc[5]: norm_w_ptr     (float [H])
  *   desc[6]: (ulong)hidden_size | ((ulong)as_uint(eps) << 32)
- *   desc[7]: (ulong)split_k | ((ulong)split_stride_f32 << 32)
+ *   desc[7]: (ulong)(split_k | (aux_mode << 30)) | ((ulong)split_stride_f32 << 32)
+ *   desc[8]: aux_out_ptr    (ushort *, only read when aux_mode != 0)
  */
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 static inline float bf16_to_f32(ushort h) {
     return as_float((uint)h << 16);
+}
+
+static inline ushort f32_to_bf16(float f) {
+    uint u = as_uint(f);
+    return (ushort)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -33,8 +44,12 @@ __kernel void gl_df_conv2_post_add_norm(
     __global const float *norm_w     = (__global const float *)desc[5];
     uint hidden_size                 = (uint)(desc[6] & 0xFFFFFFFFul);
     float eps                        = as_float((uint)(desc[6] >> 32));
-    uint split_k                     = (uint)(desc[7] & 0xFFFFFFFFul);
+    uint sk_raw                      = (uint)(desc[7] & 0xFFFFFFFFul);
     uint split_stride                = (uint)(desc[7] >> 32);
+
+    uint aux_mode = sk_raw >> 30;
+    uint split_k  = sk_raw & 0x3FFFFFFFu;
+    __global ushort *aux_out = (aux_mode != 0u) ? ((__global ushort *)desc[8]) : (__global ushort *)0;
 
     uint r    = get_group_id(0); // 0..15
     uint sg   = get_sub_group_id();
@@ -72,7 +87,7 @@ __kernel void gl_df_conv2_post_add_norm(
         uint i = tid + j * 256u;
         if (i < n4) {
             uint c0 = i << 2;
-            uint g  = c0 >> 4; // 4 contiguous floats share the same group-16!
+            uint g  = c0 >> 4;
             float c2 = s_c2[g];
             float4 cur = vload4(i, s_cur);
             for (uint s = 1u; s < sk; ++s) {
@@ -113,12 +128,25 @@ __kernel void gl_df_conv2_post_add_norm(
 
     float inv = s_sg[0];
     __global float *ho = h_out + (ulong)r * (ulong)hidden_size;
+    __global ushort *ao_bf16 = (aux_mode == 1u) ? (aux_out + (ulong)r * (ulong)hidden_size) : (__global ushort *)0;
+    __global ushort *ao_f16  = (aux_mode == 2u && r >= 1u) ? (aux_out + (ulong)(r - 1u) * (ulong)hidden_size) : (__global ushort *)0;
+
     #pragma unroll
     for (uint j = 0u; j < 7u; ++j) {
         uint i = tid + j * 256u;
         if (i < n4) {
             float4 nw = vload4(i, norm_w);
-            vstore4(buf[j] * (inv * nw), i, ho);
+            float4 nv = buf[j] * (inv * nw);
+            vstore4(nv, i, ho);
+            if (aux_mode == 1u) {
+                ushort4 bh = (ushort4)(
+                    f32_to_bf16(nv.s0), f32_to_bf16(nv.s1),
+                    f32_to_bf16(nv.s2), f32_to_bf16(nv.s3)
+                );
+                vstore4(bh, i, ao_bf16);
+            } else if (aux_mode == 2u && r >= 1u) {
+                vstore4(as_ushort4(convert_half4(nv)), i, ao_f16);
+            }
         }
     }
 }

@@ -46,7 +46,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_df_conv2_apply", BASE_OPTS, 128, False),
     ("gl_df_conv2_post_add_norm", BASE_OPTS, 128, False),
     ("gl_df_qk_rope_ring", BASE_OPTS, 128, False),
-    ("gl_df_window_gqa", BASE_OPTS, 128, False),
+    ("gl_df_window_gqa", BASE_OPTS, 128, True),
     ("gl_lm_head_m16_part", BASE_OPTS, 128, True),
     ("gl_lm_head_m16_reduce", BASE_OPTS, 128, False),
     ("gl_df_hidden_proj", BASE_OPTS, 128, False),
@@ -56,6 +56,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_nvfp4_m16_gate_up_swiglu", BASE_OPTS, 128, True),
     ("gl_repack_nvfp4_tile16", BASE_OPTS, 128, False),
     ("gl_nvfp4_gemm_m16_256", BASE_OPTS, 128, True),
+    ("gl_gqa_m16_xmx", BASE_OPTS, 128, True),
 ]
 
 

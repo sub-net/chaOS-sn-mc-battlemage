@@ -41,25 +41,25 @@ All 7 `bmg_g31` kernels pass our hard ZEBin v1.73 build gate (`0 B` spills, `0` 
 - `crates/b70-glimmer-unikernel/` — Ring-0 PVH unikernel serving 52-layer `Meta Muse Glimmer 1.5 30B NVFP4` (`CHGL4NV4` v1) on B60 (with or without ReBAR) and B70.
 - `crates/b70-glimmer-proxy/` — Linux IPv6 OpenAI HTTP/SSE host proxy (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) + CLI client with `GlimmerTokenizer` (`o200k` BPE).
 - `kernels/` — 13 clean-room MIT Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL C kernels (`xmx_gemm`, `rmsnorm_rope`, `w8a16_gemv`, `w8a16_gate_up`, `w4a16_gemv`, `flash_attn_decode`, `flash_attn_splitk_part`, `flash_attn_splitk_reduce`, `eco_step`, `ai_flow`, `voxel_los`, `combat_net`, `vecadd`).
-- `kernels/glimmer/` — 30 zero-spill Xe2 (`bmg_g21` / `bmg_g31`) OpenCL C kernels for `Meta Muse Glimmer 1.5 30B NVFP4` + DFlash-2 (`B=16`) speculative decoding: on-GPU `Tile16x32` weight repacker (`132 ms` at `ModelFinalize`, keeping `CHGL4NV4` v1 unchanged on disk), fused FP16 output eliminating 215+ `F32_TO_F16` launches, `515+ GB/s` block-load decode matvec & fused Gate+Up+SwiGLU, `512 GB/s` / `435 GB/s` 100%-occupancy `M=16` DPAS (`gl_nvfp4_gemm_m16_256`) & 1-pass `395`-WG batched LM head, `65.7 TFLOPS` zero-barrier `256-GRF` prefill GEMMs, software-pipelined SWA-2048 + Global-NoPE GQA, lossless BF16 DFlash-2 ring & CandidateSelector.
+- `kernels/glimmer/` — 31 zero-spill Xe2 (`bmg_g21` / `bmg_g31`) OpenCL C kernels for `Meta Muse Glimmer 1.5 30B NVFP4` + DFlash-2 (`B=16`) speculative decoding: on-GPU `Tile16x32` NVFP4 + `Tile16x16` BF16 weight repacker (`134 ms` at `ModelFinalize`, keeping `CHGL4NV4` v1 unchanged on disk), single-submission DFlash-2 step with fused FP16/BF16 outputs, `530 GB/s` decode matvec, `528 GB/s` 5 KiB-SLM 100%-occupancy batched LM head, `423–503 GB/s` `256N` `M=16` DPAS, `0 B`-SLM zero-barrier `df_conv2_proj`, XMX FP16 `Q=16` FlashAttention-2 (`gl_gqa_m16_xmx` & `gl_df_window_gqa`), and `65.8 TFLOPS` `256-GRF` prefill GEMMs.
 - `kernels/flux2/` — 14 zero-spill `bmg_g31` OpenCL C kernels for FLUX.2 + Qwen3 + AlphaVAE (`flux2_gemm_bf16`, `flux2_gemm_bf16_256`, `flux2_gemm_w8a8_256`, `flux2_quant_i8`, `flux2_flash_attn_bf16`, `flux2_rmsnorm_bf16`, `flux2_rope_1d_bf16`, `flux2_rope_4d_bf16`, `flux2_adaln_mod_bf16`, `flux2_swiglu_bf16`, `flux2_elem_ops`, `vae_conv2d_f32`, `vae_gn_silu_f32`, `vae_spatial_f32`).
 - `tools/build_kernels.py` & `tools/build_flux2_kernels.py` — `ocloc` compiler wrappers with ZEBin v1.73 zero-spill, exact GRF, `has_dpas`, inline payload, single-`.text`, and `gcc -E` macro self-shadowing gates.
 - `tools/pack_flux2_b70.py` — Offline safetensors packer that merges Qwen3-4B, FLUX.2-klein-base-4B, `extract_4b` LoRA, and AlphaVAE weights into `CHFLX2B7`.
 - `infra/tofu/` & `infra/ansible/` — sanitized Proxmox VE VFIO + 32 GiB ReBAR + `ivshmem-plain` setup.
 
-## Measured Meta Muse Glimmer 1.5 30B NVFP4 Timings (`v0.11.0`, `1x Intel Arc Pro B70 32 GB`)
+## Measured Meta Muse Glimmer 1.5 30B NVFP4 Timings (`v0.12.0`, `1x Intel Arc Pro B70 32 GB`)
 
-Fits in **`18,644 MiB`** VRAM (`131,072`-token lossless BF16 KV + `40 MiB` DFlash-2 BF16 ring -> `~5.8 GiB` free on 24 GiB Arc Pro B60, verified identically with `rebar=true` and forced `bmg_bar2_mib=256` `rebar=false`). Keeps `CHGL4NV4` v1 unchanged on disk with a **`132 ms`** one-time on-GPU `Tile16x32` repack at `ModelFinalize`:
+Fits in **`18,644 MiB`** VRAM (`131,072`-token lossless BF16 KV + `40 MiB` DFlash-2 BF16 ring -> `~5.8 GiB` free on 24 GiB Arc Pro B60, verified identically with `rebar=true` and forced `bmg_bar2_mib=256` `rebar=false`). Keeps `CHGL4NV4` v1 unchanged on disk with a **`134 ms`** one-time on-GPU `Tile16x32` NVFP4 + `Tile16x16` BF16 repack at `ModelFinalize`:
 
-| Workload (`CHGL4NV4` v1, 30 zero-spill kernels on `bmg_g31` & `bmg_g21`) | `v0.8.0` Baseline | `v0.10.0` `Tile16x32` | `v0.11.0` Fused FP16 + 256N | Speedup / Notes |
+| Workload (`CHGL4NV4` v1, 31 zero-spill kernels on `bmg_g31` & `bmg_g21`) | `v0.8.0` Baseline | `v0.11.0` Fused FP16 | `v0.12.0` XMX FA-2 + 5K LM | Speedup vs `v0.8.0` |
 |---|---:|---:|---:|---|
-| Model upload (`16.34 GiB`, BCS0 DMA) + `Tile16x32` repack | `233 s` | `41 s` + `132 ms` | **`41 s` + `132 ms`** | `5.7x` faster upload; zero offline repack |
-| Prefill (`127 tok`, `256-GRF` `Tile16x32` DPAS + pipelined GQA) | `87.5 tok/s` | `967.5 tok/s` | **`995.5 tok/s`** (`127.6 ms`) | **`11.4x`** (`pf_gu256` `65.7 TFLOPS`, `pf_down` `50.7 TFLOPS`) |
-| Serial `B=1` decode (`--no-spec`, `Tile16x32` `block_read8`) | `13.28 tok/s` | `24.63 tok/s` | **`25.19 tok/s`** | **`1.90x`** (`25.00 tok/s` non-ReBAR; `dec_gu_swiglu` `515.5 GB/s`) |
-| DFlash-2 `B=16` prose (`solar eclipse`, `avg_acc=3.12`) | `13.28 tok/s` | `57.22 tok/s` | **`67.32 tok/s`** | **`5.07x`** (bit-for-bit greedy parity with `--no-spec`) |
-| DFlash-2 `B=16` code (`Rust binary search 160T`, `avg_acc=3.88`) | `13.28 tok/s` | `65.14 tok/s` | **`73.12 tok/s`** | **`5.51x`** (`~53.4 ms/step`; `m16_gu_swi` **`512.0 GB/s`**, `m16_down` **`434.6 GB/s`**) |
-| DFlash-2 `B=16` structured (`primes 2..200 128T`, `avg_acc=14.11`) | `13.28 tok/s` | `243.31 tok/s` | **`271.18 tok/s`** | **`20.4x`** (`271.2 tok/s` non-ReBAR, `267.8 tok/s` ReBAR) |
-| DFlash-2 `B=16` extractive summary (`48T`, `avg_acc=15.67`) | `13.28 tok/s` | `267.69 tok/s` | **`302.47 tok/s`** | **`22.8x`** (`m16_lm_m0` `2.05 ms` / `368.8 GB/s`) |
+| Model upload (`16.34 GiB`, BCS0 DMA) + GPU `Tile16` repack | `233 s` | `41 s` + `132 ms` | **`41 s` + `134 ms`** | `5.7x` faster upload; zero offline repack |
+| Prefill (`125–251 tok`, `256-GRF` DPAS + XMX `Q=16` FA-2) | `87.5 tok/s` | `995.5 tok/s` (`127T`) | **`982.2 tok/s`** (`125T`) / **`970.3`** (`251T`) | **`11.2x`** (`1,159 tok`: **`840.7 tok/s`**!) |
+| Serial `B=1` decode (`--no-spec`, `Tile16x32` `block_read8`) | `13.28 tok/s` | `25.19 tok/s` | **`26.16 tok/s`** (`25.64` non-ReBAR) | **`1.97x`** (`dec_gu_swiglu` `530.2 GB/s`) |
+| DFlash-2 `B=16` prose (`solar eclipse`, `avg_acc=3.88`) | `13.28 tok/s` | `67.32 tok/s` | **`87.29 tok/s`** (`87.08` ReBAR) | **`6.57x`** (bit-for-bit greedy parity with `--no-spec`) |
+| DFlash-2 `B=16` code (`Rust binary search 160T`, `avg_acc=3.79`) | `13.28 tok/s` | `73.12 tok/s` | **`82.61 tok/s`** (`~46 ms/step`) | **`6.22x`** (`m16_lm_m0` **`528.2 GB/s`**, `m16_qkvg` `423.2 GB/s`) |
+| DFlash-2 `B=16` math (`347 * 829`, `64T`, `avg_acc=4.20`) | `13.28 tok/s` | — | **`92.18 tok/s`** (`0.69 s`) | **`6.94x`** (`df_draft_b16`: `6.59 ms`, `df_conv2_proj`: `22 us`) |
+| DFlash-2 `B=16` structured (`primes 2..200 128T`, `avg_acc=14.11`) | `13.28 tok/s` | `271.18 tok/s` | **`327.98 tok/s`** (`0.39 s`) | **`24.7x`** (`328.0 tok/s` ReBAR, `307.5 tok/s` non-ReBAR) |
 
 ## Measured FLUX.2-klein-4B + AlphaVAE Timings (`1x Intel Arc Pro B70 32 GB`)
 

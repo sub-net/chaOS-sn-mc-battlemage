@@ -364,8 +364,8 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: true,
                 l1_uncached: false,
-                slm_bytes: 10240,
-                num_barriers_enc: 1,
+                slm_bytes: 0,
+                num_barriers_enc: 0,
                 threads_per_tg: 8,
                 max_threads: 2047,
                 local_size: [128, 1, 1],
@@ -422,13 +422,13 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
             KernelConfig {
                 simd: SimdWidth::Simd16,
                 large_grf: false,
-                systolic: false,
+                systolic: true,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
-                threads_per_tg: 4,
+                slm_bytes: 13056,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
                 max_threads: 2047,
-                local_size: [64, 1, 1],
+                local_size: [128, 1, 1],
             },
         ),
         (
@@ -439,7 +439,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: true,
                 l1_uncached: false,
-                slm_bytes: 19456,
+                slm_bytes: 5120,
                 num_barriers_enc: 1,
                 threads_per_tg: 16,
                 max_threads: 2047,
@@ -566,6 +566,21 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 local_size: [128, 1, 1],
             },
         ),
+        (
+            kslot::GQA_M16_XMX,
+            "gl_gqa_m16_xmx.bin",
+            KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: 13056,
+                num_barriers_enc: 1,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            },
+        ),
     ];
 
     for (slot, name, cfg) in specs {
@@ -578,7 +593,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.11.0-muse-glimmer-fused";
+    const VERSION: &'static str = "0.12.0-muse-glimmer-xmx-attn";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -963,6 +978,7 @@ impl Module for B70GlimmerModule {
                             Message::new(MsgType::InfoResponse, msg.seq, &p)
                         }
                         (CMD_RESET, _) => {
+                            let _ = gpu.flush();
                             seq_pos = 0;
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
@@ -1109,6 +1125,7 @@ impl Module for B70GlimmerModule {
                             }
                         }
                         (CMD_BENCH, Some(hdr)) => {
+                            let _ = gpu.flush();
                             let pm = rd_u32(&msg.payload, 4).clamp(4, MAX_PREFILL_BATCH as u32);
                             match engine::bench_breakdown(&mut gpu, hdr, pm) {
                                 Ok(()) => Message::new(MsgType::ModelAck, msg.seq, &[]),
