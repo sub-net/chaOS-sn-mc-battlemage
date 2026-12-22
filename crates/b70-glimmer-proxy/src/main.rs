@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaos_ipc::{BULK_OFFSET, GuestState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 use glimmer_proto::{
     CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, CMD_TRUNCATE,
-    GLIMMER_BULK_MAX, GlimmerHeader,
+    GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader,
 };
 use serde::Deserialize;
 
@@ -133,17 +133,21 @@ impl MappedShm {
 
     fn upload_model(&mut self, path: &PathBuf) -> Result<(u32, u32, u32), String> {
         let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut hdr_bytes = vec![0u8; GlimmerHeader::SIZE];
+        let mut hdr_bytes = vec![0u8; 16384];
         f.read_exact(&mut hdr_bytes)
             .map_err(|e| format!("read header: {e}"))?;
-        let hdr = GlimmerHeader::from_bytes(&hdr_bytes)
-            .ok_or_else(|| format!("{}: invalid CHGL4NV4 v1 header", path.display()))?;
-        let total = hdr.vram_total_bytes;
-        let file_off = hdr.vram_file_off;
+        let (magic_lbl, ver, n_layers, total, file_off) = if let Some(hdr) = GlimmerHeader::from_bytes(&hdr_bytes) {
+            ("CHGL4NV4", hdr.version, hdr.num_layers, hdr.vram_total_bytes, hdr.vram_file_off)
+        } else if let Some(hdr) = RcoHeader::from_bytes(&hdr_bytes) {
+            ("CHGL3RCO", hdr.version, hdr.num_layers, hdr.vram_total_bytes, hdr.vram_file_off)
+        } else {
+            return Err(format!("{}: invalid CHGL4NV4 / CHGL3RCO v1 header", path.display()));
+        };
         eprintln!(
-            "[proxy] uploading CHGL4NV4 v{} ({}L, {:.2} GiB) to Ring-0 GPU...",
-            hdr.version,
-            hdr.num_layers,
+            "[proxy] uploading {} v{} ({}L, {:.2} GiB) to Ring-0 GPU...",
+            magic_lbl,
+            ver,
+            n_layers,
             (total as f64) / (1024.0 * 1024.0 * 1024.0)
         );
         let t0 = Instant::now();
@@ -174,7 +178,7 @@ impl MappedShm {
             }
         }
 
-        self.bulk_mut(GlimmerHeader::SIZE)
+        self.bulk_mut(hdr_bytes.len())
             .copy_from_slice(&hdr_bytes);
         let ack = self.rpc(MsgType::ModelFinalize, &[], Duration::from_secs(30))?;
         let used_mib = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap());

@@ -1428,6 +1428,7 @@ pub fn run_boot_flash_attn_splitk_bench(
                 pack_flash_attn_splitk_cfg(n_splits, HQ as u32),
             ],
             indirect_data: &[],
+            no_barrier: false,
         },
         ChainStep {
             slot: SLOT_FLASH_ATTN_SPLITK_REDUCE,
@@ -1443,6 +1444,7 @@ pub fn run_boot_flash_attn_splitk_bench(
                 0,
             ],
             indirect_data: &[],
+            no_barrier: false,
         },
     ];
 

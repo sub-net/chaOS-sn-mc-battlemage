@@ -44,6 +44,7 @@ impl<'a> GpuExec<'a> {
             num_groups: [1, 1, 1],
             inline_data: [0; 8],
             indirect_data: &[],
+            no_barrier: false,
         };
         Self {
             rt,
@@ -74,12 +75,33 @@ impl<'a> GpuExec<'a> {
         num_groups: [u32; 3],
         desc: &[u64],
     ) -> Result<(), CcsError> {
+        self.push_op_ex(slot, num_groups, desc, false)
+    }
+
+    pub fn push_op_nobarrier(
+        &mut self,
+        slot: usize,
+        num_groups: [u32; 3],
+        desc: &[u64],
+    ) -> Result<(), CcsError> {
+        self.push_op_ex(slot, num_groups, desc, true)
+    }
+
+    fn push_op_ex(
+        &mut self,
+        slot: usize,
+        num_groups: [u32; 3],
+        desc: &[u64],
+        no_barrier: bool,
+    ) -> Result<(), CcsError> {
         let is_large_grf = matches!(
             slot,
             glimmer_proto::kslot::NVFP4_GEMM_PREFILL
                 | glimmer_proto::kslot::NVFP4_GEMM_PREFILL_256
                 | glimmer_proto::kslot::NVFP4_PREFILL_GATE_UP_SWIGLU
-        );
+        ) || (glimmer_proto::kslot::RCO_M64_BASE
+            ..glimmer_proto::kslot::RCO_M64_BASE + glimmer_proto::rco_qtype::COUNT)
+            .contains(&slot);
         let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 4 } else { 0 };
         if self.step_count >= MAX_CHAIN || self.est_dwords + op_dw > MAX_BATCH_DWORDS {
             self.flush()?;
@@ -103,6 +125,7 @@ impl<'a> GpuExec<'a> {
             num_groups,
             inline_data: inline_ptr(GPU_VA_DESC_RING_BASE + off),
             indirect_data: &[],
+            no_barrier,
         };
         self.step_count += 1;
         Ok(())

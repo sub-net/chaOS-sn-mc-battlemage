@@ -1207,6 +1207,7 @@ fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
                 0,
             ],
             indirect_data: &[],
+            no_barrier: false,
         },
         ChainStep {
             slot: SLOT_AI_FLOW,
@@ -1222,6 +1223,7 @@ fn run_boot_chain_parity(rt: &mut CcsRuntime) -> bool {
                 0,
             ],
             indirect_data: &[],
+            no_barrier: false,
         },
     ];
 

@@ -60,6 +60,25 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_nvfp4_prefill_gate_up_swiglu", LARGE_GRF_OPTS, 256, True),
 ]
 
+# 29 GSQ-RCO (`CHGL3RCO`) kernels: (out_name, src_stem, extra_opts, exp_grf, exp_dpas)
+RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
+    ("gl_embed_bf16", "gl_embed_bf16", BASE_OPTS, 128, False),
+    *[
+        (f"gl_ggml_matvec_q{q}", "gl_ggml_matvec", f"{BASE_OPTS} -DQTYPE={q}", 128, False)
+        for q in range(13)
+    ],
+    *[
+        (f"gl_ggml_m16_q{q}", "gl_ggml_m16", f"{BASE_OPTS} -DQTYPE={q}", 128, True)
+        for q in range(13)
+    ],
+    *[
+        (f"gl_ggml_m64_q{q}", "gl_ggml_m16", f"{LARGE_GRF_OPTS} -DQTYPE={q} -DGGML_M64", 256, True)
+        for q in range(13)
+    ],
+    ("gl_ggml_lm_head_iq4xs", "gl_ggml_lm_head_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, False),
+    ("gl_ggml_lm_head_m16_iq4xs", "gl_ggml_lm_head_m16_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, True),
+]
+
 
 def audit_macro_self_shadowing(cl_path: Path) -> None:
     if not shutil.which("gcc"):
@@ -157,25 +176,28 @@ def _assert_no_ocloc_spill_log(name: str, out: str, err: str) -> None:
 
 
 def compile_one(
-    cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None, device: str
+    cl_path: Path, opts: str, out_bin: Path, ssh_host: str | None, device: str, out_name: str, remote_inc_dir: str | None = None
 ) -> None:
     if ssh_host:
-        stem = cl_path.stem
-        remote_cl = f"/tmp/b70_gl_{os.getpid()}_{stem}.cl"
-        remote_out = f"/tmp/b70_gl_{os.getpid()}_{stem}"
+        remote_cl = f"/tmp/b70_gl_{os.getpid()}_{out_name}.cl"
+        remote_out = f"/tmp/b70_gl_{os.getpid()}_{out_name}"
         subprocess.run(["scp", "-q", str(cl_path), f"{ssh_host}:{remote_cl}"], check=True)
+        inc_opt = f" -I{remote_inc_dir}" if remote_inc_dir else ""
         cmd = (
             f"ocloc compile -file {remote_cl} -device {device} "
-            f"-options '{opts}' -output {remote_out} -output_no_suffix && "
+            f"-options '{opts}{inc_opt}' -output {remote_out} -output_no_suffix && "
             f"rm -f {remote_cl} {remote_out}.gen {remote_out}.spv {remote_out}.dbg"
         )
-        r = subprocess.run(["ssh", ssh_host, cmd], check=True, capture_output=True, text=True)
-        _assert_no_ocloc_spill_log(cl_path.name, r.stdout, r.stderr)
+        r = subprocess.run(["ssh", ssh_host, cmd], check=False, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"{out_name}: ocloc failed:\n{r.stdout}\n{r.stderr}")
+        _assert_no_ocloc_spill_log(out_name, r.stdout, r.stderr)
         subprocess.run(["scp", "-q", f"{ssh_host}:{remote_out}.bin", str(out_bin)], check=True)
         subprocess.run(["ssh", ssh_host, f"rm -f {remote_out}.bin"], check=True)
     else:
         with tempfile.TemporaryDirectory() as td:
-            out_stem = Path(td) / cl_path.stem
+            out_stem = Path(td) / out_name
+            inc_opt = f" -I{cl_path.parent}"
             r = subprocess.run(
                 [
                     "ocloc",
@@ -185,16 +207,18 @@ def compile_one(
                     "-device",
                     device,
                     "-options",
-                    opts,
+                    f"{opts}{inc_opt}",
                     "-output",
                     str(out_stem),
                     "-output_no_suffix",
                 ],
-                check=True,
+                check=False,
                 capture_output=True,
                 text=True,
             )
-            _assert_no_ocloc_spill_log(cl_path.name, r.stdout, r.stderr)
+            if r.returncode != 0:
+                raise RuntimeError(f"{out_name}: ocloc failed:\n{r.stdout}\n{r.stderr}")
+            _assert_no_ocloc_spill_log(out_name, r.stdout, r.stderr)
             shutil.copy2(f"{out_stem}.bin", out_bin)
 
 
@@ -207,6 +231,8 @@ def main() -> int:
         help="ocloc target device (default: bmg_g31; use bmg_g21 for Arc Pro B60)",
     )
     ap.add_argument("--out-dir", required=True, help="Output directory for verified ZEBin .bin files")
+    ap.add_argument("--rco-only", action="store_true", help="Compile only the 29 GSQ-RCO GGML kernels")
+    ap.add_argument("--nvfp4-only", action="store_true", help="Compile only the 32 NVFP4 kernels")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -214,42 +240,66 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    jobs: list[tuple[str, str, str, int, bool]] = []
+    if not args.rco_only:
+        jobs.extend([(n, n, opts, grf, dpas) for (n, opts, grf, dpas) in KERNELS])
+    if not args.nvfp4_only:
+        jobs.extend(RCO_KERNELS)
+
+    remote_inc_dir: str | None = None
+    if args.ssh:
+        remote_inc_dir = f"/tmp/b70_gl_inc_{os.getpid()}"
+        subprocess.run(["ssh", args.ssh, f"mkdir -p {remote_inc_dir}"], check=True)
+        for hdr in kdir.glob("*.h"):
+            subprocess.run(["scp", "-q", str(hdr), f"{args.ssh}:{remote_inc_dir}/{hdr.name}"], check=True)
+
     print(
-        f"{'KERNEL':<24} {'ISA':>6} {'GRF':>4} {'SIMD':>4} {'SLM':>5} "
+        f"{'KERNEL':<28} {'ISA':>6} {'GRF':>4} {'SIMD':>4} {'SLM':>5} "
         f"{'SPILL':>5} {'SCR':>5} {'INL':>4} {'DPAS':>5} {'IMPL':>4}"
     )
     failed = False
-    for name, opts, exp_grf, exp_dpas in KERNELS:
-        cl_path = kdir / f"{name}.cl"
-        audit_macro_self_shadowing(cl_path)
-        out_bin = out_dir / f"{name}.bin"
-        compile_one(cl_path, opts, out_bin, args.ssh, args.device)
-        info = parse_zebin_info(out_bin.read_bytes())
-        print(
-            f"{name:<24} {info['isa_bytes']:6d} {info['grf_count']:4d} {info['simd_size']:4d} "
-            f"{info['slm_size']:5d} {info['spill_size']:5d} {info['scratch_size']:5d} "
-            f"{info['inline_bytes']:4d} {str(info['has_dpas']):>5} {len(info['implicit_args']):4d}"
-        )
-        errs = []
-        if info["spill_size"] != 0 or info["scratch_size"] != 0:
-            errs.append(f"spill={info['spill_size']} scratch={info['scratch_size']}")
-        if info["grf_count"] != exp_grf:
-            errs.append(f"grf={info['grf_count']} != {exp_grf}")
-        if info["inline_bytes"] > 32:
-            errs.append(f"inline={info['inline_bytes']} > 32")
-        if info["implicit_args"]:
-            errs.append(f"implicit_args={info['implicit_args']}")
-        if len(info["text_sections"]) != 1:
-            errs.append(f"text_sections={info['text_sections']}")
-        if exp_dpas and not info["has_dpas"]:
-            errs.append("missing DPAS instructions")
-        if info["slm_size"] > 32768:
-            errs.append(f"slm={info['slm_size']} > 32768 (Xe2 occupancy cliff)")
-        if info["isa_bytes"] > 65536:
-            errs.append(f"isa={info['isa_bytes']} > 65536 (CcsRuntime 64 KiB slot stride)")
-        if errs:
-            print(f"  FAIL {name}: {'; '.join(errs)}", file=sys.stderr)
-            failed = True
+    try:
+        for out_name, src_stem, opts, exp_grf, exp_dpas in jobs:
+            cl_path = kdir / f"{src_stem}.cl"
+            if src_stem == out_name:
+                audit_macro_self_shadowing(cl_path)
+            out_bin = out_dir / f"{out_name}.bin"
+            try:
+                compile_one(cl_path, opts, out_bin, args.ssh, args.device, out_name, remote_inc_dir)
+                info = parse_zebin_info(out_bin.read_bytes())
+            except Exception as e:
+                print(f"  FAIL {out_name}: {e}", file=sys.stderr)
+                failed = True
+                continue
+            print(
+                f"{out_name:<28} {info['isa_bytes']:6d} {info['grf_count']:4d} {info['simd_size']:4d} "
+                f"{info['slm_size']:5d} {info['spill_size']:5d} {info['scratch_size']:5d} "
+                f"{info['inline_bytes']:4d} {str(info['has_dpas']):>5} {len(info['implicit_args']):4d}",
+                flush=True,
+            )
+            errs = []
+            if info["spill_size"] != 0 or info["scratch_size"] != 0:
+                errs.append(f"spill={info['spill_size']} scratch={info['scratch_size']}")
+            if info["grf_count"] != exp_grf:
+                errs.append(f"grf={info['grf_count']} != {exp_grf}")
+            if info["inline_bytes"] > 32:
+                errs.append(f"inline={info['inline_bytes']} > 32")
+            if info["implicit_args"]:
+                errs.append(f"implicit_args={info['implicit_args']}")
+            if len(info["text_sections"]) != 1:
+                errs.append(f"text_sections={info['text_sections']}")
+            if exp_dpas and not info["has_dpas"]:
+                errs.append("missing DPAS instructions")
+            if info["slm_size"] > 32768:
+                errs.append(f"slm={info['slm_size']} > 32768 (Xe2 occupancy cliff)")
+            if info["isa_bytes"] > 65536:
+                errs.append(f"isa={info['isa_bytes']} > 65536 (CcsRuntime 64 KiB slot stride)")
+            if errs:
+                print(f"  FAIL {out_name}: {'; '.join(errs)}", file=sys.stderr)
+                failed = True
+    finally:
+        if args.ssh and remote_inc_dir:
+            subprocess.run(["ssh", args.ssh, f"rm -rf {remote_inc_dir}"], check=False)
 
     return 1 if failed else 0
 

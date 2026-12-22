@@ -10,8 +10,65 @@
 use core::mem::size_of;
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHGL4NV4";
+pub const MODEL_MAGIC_RCO: [u8; 8] = *b"CHGL3RCO";
 pub const MODEL_VERSION: u32 = 1;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
+
+/// Compact mixed-precision GGML quant type IDs used inside `CHGL3RCO` (`0..13`).
+pub mod rco_qtype {
+    pub const Q8_0: u32 = 0;
+    pub const Q4_K: u32 = 1;
+    pub const IQ4_XS: u32 = 2;
+    pub const IQ3_S: u32 = 3;
+    pub const Q3_K: u32 = 4;
+    pub const IQ3_XXS: u32 = 5;
+    pub const Q2_K: u32 = 6;
+    pub const IQ2_S: u32 = 7;
+    pub const IQ2_XS: u32 = 8;
+    pub const Q2_0: u32 = 9;
+    pub const IQ2_XXS: u32 = 10;
+    pub const IQ1_M: u32 = 11;
+    pub const IQ1_S: u32 = 12;
+    pub const COUNT: usize = 13;
+
+    /// Exact bytes per 256 weights in `Tile16x256` SOA layout (zero padding).
+    pub const fn bytes_per_256(qt: u32) -> u64 {
+        match qt {
+            Q8_0 => 272,
+            Q4_K => 144,
+            IQ4_XS => 136,
+            IQ3_S | Q3_K => 110,
+            IQ3_XXS => 98,
+            Q2_K => 84,
+            IQ2_S => 82,
+            IQ2_XS => 74,
+            Q2_0 => 72,
+            IQ2_XXS => 66,
+            IQ1_M => 56,
+            IQ1_S => 50,
+            _ => 0,
+        }
+    }
+
+    pub const fn name(qt: u32) -> &'static str {
+        match qt {
+            Q8_0 => "Q8_0",
+            Q4_K => "Q4_K",
+            IQ4_XS => "IQ4_XS",
+            IQ3_S => "IQ3_S",
+            Q3_K => "Q3_K",
+            IQ3_XXS => "IQ3_XXS",
+            Q2_K => "Q2_K",
+            IQ2_S => "IQ2_S",
+            IQ2_XS => "IQ2_XS",
+            Q2_0 => "Q2_0",
+            IQ2_XXS => "IQ2_XXS",
+            IQ1_M => "IQ1_M",
+            IQ1_S => "IQ1_S",
+            _ => "UNKNOWN",
+        }
+    }
+}
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -144,7 +201,15 @@ pub mod kslot {
     pub const NVFP4_GEMM_M16_256: usize = 29;
     pub const GQA_M16_XMX: usize = 30;
     pub const NVFP4_PREFILL_GATE_UP_SWIGLU: usize = 31;
-    pub const COUNT: usize = 32;
+    pub const NVFP4_COUNT: usize = 32;
+    // `CHGL3RCO` (GSQ-RCO mixed-precision GGML) kernel slots (`32..74`, fits inside `MAX_KERNEL_SLOTS = 96`).
+    pub const RCO_EMBED_BF16: usize = 32;
+    pub const RCO_MATVEC_BASE: usize = 33; // 13 slots: 33..46
+    pub const RCO_M16_BASE: usize = 46;    // 13 slots: 46..59
+    pub const RCO_LM_HEAD_PART: usize = 59;
+    pub const RCO_LM_HEAD_M16_PART: usize = 60;
+    pub const RCO_M64_BASE: usize = 61;    // 13 slots: 61..74 (256-GRF M=64 prefill)
+    pub const COUNT: usize = 74;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).
@@ -221,6 +286,8 @@ pub mod scratch {
     pub const DF_DRAFT_IDS: u64 = 0x06F4_0000;
     /// Target verified token IDs `[16]` u32.
     pub const DF_VERIFY_TOKS: u64 = 0x06F5_0000;
+    /// Pre-expanded FP16 GGML codebook LUTs (`66 KiB`, `0x06F6_0000 .. 0x06F7_0800`) for zero-SLM L1 reads.
+    pub const RCO_TABLES_FP16: u64 = 0x06F6_0000;
     /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x0800_0000` = `16 MiB`).
     pub const X_F16: u64 = 0x0700_0000;
 }
@@ -401,6 +468,103 @@ pub const fn global_kv_bytes(max_seq_len: u32) -> u64 {
     raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024)
 }
 
+// ---------------------------------------------------------------------------
+// Exact `CHGL3RCO` v1 binary header (`9,784` bytes at file offset `0`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RcoMatrixDesc {
+    pub off: u64,
+    pub qtype: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RcoLayerOffsets {
+    pub layer_kind: u32,
+    pub kv_layer_idx: u32,
+    pub in_norm: u64,
+    pub post_attn_norm: u64,
+    pub pre_ffn_norm: u64,
+    pub post_ffn_norm: u64,
+    pub w_q: RcoMatrixDesc,
+    pub w_k: RcoMatrixDesc,
+    pub w_v: RcoMatrixDesc,
+    pub w_gate: RcoMatrixDesc,
+    pub w_o: RcoMatrixDesc,
+    pub w_ffn_gate: RcoMatrixDesc,
+    pub w_ffn_up: RcoMatrixDesc,
+    pub w_down: RcoMatrixDesc,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RcoHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub flags: u32,
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub vocab_size: u32,
+    pub num_layers: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub sliding_window: u32,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub eom_token_id: u32,
+    pub eot_token_id: u32,
+    pub rope_theta: f32,
+    pub qk_scale_factor: f32,
+    pub output_multiplier: f32,
+    pub final_logit_softcapping: f32,
+    pub rms_norm_eps: f32,
+    pub post_norm_eps: f32,
+    pub lm_head_qtype: u32,
+    pub _pad0: u32,
+    pub vram_file_off: u64,
+    pub vram_total_bytes: u64,
+    pub embed_off: u64,
+    pub final_norm_off: u64,
+    pub lm_head_off: u64,
+    pub tables_off: u64,
+    pub _reserved: [u64; 10],
+    pub dflash2: GlimmerDFlash2Offsets,
+    pub layers: [RcoLayerOffsets; NUM_LAYERS],
+}
+
+impl RcoHeader {
+    pub const SIZE: usize = size_of::<Self>();
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<&Self> {
+        if bytes.len() < Self::SIZE {
+            return None;
+        }
+        if bytes[0..8] != MODEL_MAGIC_RCO {
+            return None;
+        }
+        let ver = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        if ver != MODEL_VERSION {
+            return None;
+        }
+        // SAFETY: `RcoHeader` is `#[repr(C)]` POD, validated magic/version/len above.
+        let hdr = unsafe { &*(bytes.as_ptr() as *const Self) };
+        if hdr.num_layers == 0
+            || hdr.num_layers as usize > NUM_LAYERS
+            || hdr.hidden_size as usize != HIDDEN_SIZE
+            || hdr.intermediate_size as usize != INTERMEDIATE_SIZE
+            || hdr.vocab_size as usize != VOCAB_SIZE
+            || hdr.lm_head_qtype as usize >= rco_qtype::COUNT
+        {
+            return None;
+        }
+        Some(hdr)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +575,10 @@ mod tests {
         assert_eq!(size_of::<GlimmerDfLayerOffsets>(), 144);
         assert_eq!(size_of::<GlimmerDFlash2Offsets>(), 824);
         assert_eq!(GlimmerHeader::SIZE, 7288);
+        assert_eq!(size_of::<RcoMatrixDesc>(), 16);
+        assert_eq!(size_of::<RcoLayerOffsets>(), 168);
+        assert_eq!(RcoHeader::SIZE, 9784);
+        assert!(RcoHeader::SIZE <= 16384);
 
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;

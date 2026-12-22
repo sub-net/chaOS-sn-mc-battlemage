@@ -15,27 +15,27 @@ use inference::select_gqa_splitk_splits;
 use crate::gpu_exec::{GpuExec, ceil_div, pack_u32x2};
 
 #[inline]
-const fn scr_va(off: u64) -> u64 {
+pub(crate) const fn scr_va(off: u64) -> u64 {
     GPU_VA_SCRATCH_BASE + off
 }
 
 #[inline]
-const fn wt_va(off: u64) -> u64 {
+pub(crate) const fn wt_va(off: u64) -> u64 {
     GPU_VA_WEIGHTS_BASE + off
 }
 
 #[inline]
-const fn swa_layer_va(swa_idx: u32) -> u64 {
+pub(crate) const fn swa_layer_va(swa_idx: u32) -> u64 {
     GPU_VA_KV_BASE + (swa_idx as u64) * ((SWA_RING_SLOTS * KV_ROW_BYTES) as u64)
 }
 
 #[inline]
-const fn df_ring_layer_va(dl: u32) -> u64 {
+pub(crate) const fn df_ring_layer_va(dl: u32) -> u64 {
     GPU_VA_KV_BASE + SWA_KV_BYTES + (dl as u64) * DF_KV_RING_LAYER_BYTES
 }
 
 #[inline]
-const fn global_layer_va(global_idx: u32, max_seq_len: u32) -> u64 {
+pub(crate) const fn global_layer_va(global_idx: u32, max_seq_len: u32) -> u64 {
     GPU_VA_KV_BASE
         + SWA_KV_BYTES
         + DF_KV_RING_BYTES
@@ -605,7 +605,18 @@ pub fn df_commit_taps(
     if count == 0 || !has_dflash2(hdr) {
         return Ok(());
     }
-    let dfh = &hdr.dflash2;
+    df_commit_taps_dfh(gpu, &hdr.dflash2, count, base_pos)
+}
+
+pub(crate) fn df_commit_taps_dfh(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    count: u32,
+    base_pos: u32,
+) -> Result<(), CcsError> {
+    if count == 0 || dfh.present == 0 {
+        return Ok(());
+    }
     let h = HIDDEN_SIZE as u32;
     let taps_k = h * 5;
     let kv_out = (2 * DF_KV_DIM) as u32; // 2048
@@ -802,7 +813,6 @@ fn push_df_draft_b16(
 ) -> Result<(), CcsError> {
     let dfh = &hdr.dflash2;
     let h = HIDDEN_SIZE as u32;
-    let inter = INTERMEDIATE_SIZE as u32;
     let b_df = DF_BLOCK_SIZE as u32;
     let n_drafts = DF_NUM_DRAFTS as u32;
 
@@ -828,6 +838,48 @@ fn push_df_draft_b16(
             pack_u32x2(h, hdr.vocab_size),
         ],
     )?;
+    push_df_draft_b16_body(gpu, dfh, seq_pos, ctx_len)?;
+
+    // 3. Batched full-vocab RAW top-16 LM head on `X_F16` (`DF_XN[1..16]`) + CandidateSelector bilinear walk.
+    let lm_grid = ceil_div(hdr.vocab_size, 512);
+    gpu.push_op(
+        kslot::LM_HEAD_M16_PART,
+        [lm_grid, 1, 1],
+        &[
+            scr_va(scratch::DF_LM_PART_VALS),
+            scr_va(scratch::DF_LM_PART_IDS),
+            scr_va(scratch::X_F16),
+            wt_va(hdr.lm_head_data_off),
+            wt_va(hdr.lm_head_scale_off),
+            pack_u32x2(hdr.vocab_size, h),
+            pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
+            pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
+            pack_u32x2(inv_temp.to_bits(), n_drafts),
+            rng_seed,
+            1u64, // mode 1 = RAW unary top-16
+        ],
+    )?;
+    push_df_selector_tail(
+        gpu,
+        dfh,
+        anchor_tok,
+        hdr.output_multiplier,
+        hdr.final_logit_softcapping,
+        inv_temp,
+        rng_seed,
+        lm_grid,
+    )
+}
+
+pub(crate) fn push_df_draft_b16_body(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    seq_pos: u32,
+    ctx_len: u32,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let inter = INTERMEDIATE_SIZE as u32;
+    let b_df = DF_BLOCK_SIZE as u32;
     // Bit 30 writes FP32 `DF_XN` AND BF16 `X_F16` for layer-0 zero-barrier `DF_CONV2_PROJ_PRE`!
     gpu.push_op(
         kslot::RMS_NORM,
@@ -1053,26 +1105,21 @@ fn push_df_draft_b16(
             ],
         )?;
     }
+    Ok(())
+}
 
-    // 3. Batched full-vocab RAW top-16 LM head on `X_F16` (`DF_XN[1..16]`) + CandidateSelector bilinear walk.
-    let lm_grid = ceil_div(hdr.vocab_size, 512);
-    gpu.push_op(
-        kslot::LM_HEAD_M16_PART,
-        [lm_grid, 1, 1],
-        &[
-            scr_va(scratch::DF_LM_PART_VALS),
-            scr_va(scratch::DF_LM_PART_IDS),
-            scr_va(scratch::X_F16),
-            wt_va(hdr.lm_head_data_off),
-            wt_va(hdr.lm_head_scale_off),
-            pack_u32x2(hdr.vocab_size, h),
-            pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
-            pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
-            pack_u32x2(inv_temp.to_bits(), n_drafts),
-            rng_seed,
-            1u64, // mode 1 = RAW unary top-16
-        ],
-    )?;
+pub(crate) fn push_df_selector_tail(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    anchor_tok: u32,
+    out_mult: f32,
+    softcap: f32,
+    inv_temp: f32,
+    rng_seed: u64,
+    lm_grid: u32,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let n_drafts = DF_NUM_DRAFTS as u32;
     gpu.push_op(
         kslot::LM_HEAD_M16_REDUCE,
         [n_drafts, 1, 1],
@@ -1118,7 +1165,7 @@ fn push_df_draft_b16(
             scr_va(scratch::DF_PAIR_SCORES),
             scr_va(scratch::DF_CAND_IDS),
             pack_u32x2(anchor_tok, n_drafts),
-            pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
+            pack_u32x2(out_mult.to_bits(), softcap.to_bits()),
             inv_temp.to_bits() as u64,
             rng_seed,
         ],
@@ -1739,19 +1786,32 @@ pub fn repack_all_weights_tile16(
     }
 
     if has_dflash2(hdr) {
-        let dfh = &hdr.dflash2;
-        repack_matrix_tile16(gpu, dfh.fc_data, dfh.fc_scale, h, h * 5)?;
-        for dl in 0..DF_NUM_LAYERS {
-            let dlo = &dfh.layers[dl];
-            repack_bf16_tile16(gpu, dlo.attn_conv_proj, DF_CONV_PROJ_DIM as u32, h)?;
-            repack_bf16_tile16(gpu, dlo.mlp_conv_proj, DF_CONV_PROJ_DIM as u32, h)?;
-            repack_matrix_tile16(gpu, dlo.w_qkv_data, dlo.w_qkv_scale, DF_QKV_DIM as u32, h)?;
-            repack_matrix_tile16(gpu, dlo.w_o_data, dlo.w_o_scale, h, DF_Q_DIM as u32)?;
-            repack_matrix_tile16(gpu, dlo.w_gu_data, dlo.w_gu_scale, gu_dim, h)?;
-            repack_matrix_tile16(gpu, dlo.w_down_data, dlo.w_down_scale, h, inter)?;
-        }
+        repack_dflash2_tile16(gpu, &hdr.dflash2)?;
     }
 
     gpu.flush()?;
+    Ok(())
+}
+
+pub(crate) fn repack_dflash2_tile16(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+) -> Result<(), CcsError> {
+    if dfh.present == 0 {
+        return Ok(());
+    }
+    let h = HIDDEN_SIZE as u32;
+    let inter = INTERMEDIATE_SIZE as u32;
+    let gu_dim = GATE_UP_DIM as u32;
+    repack_matrix_tile16(gpu, dfh.fc_data, dfh.fc_scale, h, h * 5)?;
+    for dl in 0..DF_NUM_LAYERS {
+        let dlo = &dfh.layers[dl];
+        repack_bf16_tile16(gpu, dlo.attn_conv_proj, DF_CONV_PROJ_DIM as u32, h)?;
+        repack_bf16_tile16(gpu, dlo.mlp_conv_proj, DF_CONV_PROJ_DIM as u32, h)?;
+        repack_matrix_tile16(gpu, dlo.w_qkv_data, dlo.w_qkv_scale, DF_QKV_DIM as u32, h)?;
+        repack_matrix_tile16(gpu, dlo.w_o_data, dlo.w_o_scale, h, DF_Q_DIM as u32)?;
+        repack_matrix_tile16(gpu, dlo.w_gu_data, dlo.w_gu_scale, gu_dim, h)?;
+        repack_matrix_tile16(gpu, dlo.w_down_data, dlo.w_down_scale, h, inter)?;
+    }
     Ok(())
 }

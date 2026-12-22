@@ -134,6 +134,7 @@ impl<'a> GpuExec<'a> {
             num_groups: [1, 1, 1],
             inline_data: [0; 8],
             indirect_data: &[],
+            no_barrier: false,
         };
         Self {
             rt,
@@ -179,6 +180,7 @@ impl<'a> GpuExec<'a> {
             num_groups,
             inline_data: inline_ptr(GPU_VA_DESC_RING_BASE + off),
             indirect_data: &[],
+            no_barrier: false,
         };
         self.step_count += 1;
         Ok(())

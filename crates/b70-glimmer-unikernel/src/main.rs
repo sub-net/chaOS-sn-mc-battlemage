@@ -7,6 +7,7 @@
 
 mod engine;
 mod gpu_exec;
+mod rco_engine;
 
 use chaos::bmg::ccs::{CcsRuntime, KernelConfig, SimdWidth};
 use chaos::bmg::ctb::GucCtb;
@@ -24,17 +25,26 @@ use glimmer_proto::{
     CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, CMD_TRUNCATE,
     DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES, GLIMMER_BULK_MAX,
     GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE,
-    GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, SCRATCH_ARENA_BYTES, SWA_KV_BYTES,
-    VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
-    WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes, kslot,
+    GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES,
+    SWA_KV_BYTES, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
+    WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes, kslot, rco_qtype,
 };
 
 use crate::gpu_exec::GpuExec;
 
+const HDR_BUF_MAX: usize = 16384;
+
 #[repr(C, align(8))]
-struct HeaderBuf([u8; GlimmerHeader::SIZE]);
-static mut HDR_BUF: HeaderBuf = HeaderBuf([0u8; GlimmerHeader::SIZE]);
-static mut MODEL_HDR: Option<&'static GlimmerHeader> = None;
+struct HeaderBuf([u8; HDR_BUF_MAX]);
+static mut HDR_BUF: HeaderBuf = HeaderBuf([0u8; HDR_BUF_MAX]);
+
+#[derive(Clone, Copy)]
+enum LoadedModel {
+    Nvfp4(&'static GlimmerHeader),
+    Rco(&'static RcoHeader),
+}
+
+static mut MODEL_HDR: Option<LoadedModel> = None;
 
 struct B70GlimmerModule;
 
@@ -115,7 +125,7 @@ fn parse_bar2_cap_mib(cmdline: &str) -> Option<u64> {
 }
 
 fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static str> {
-    let specs: [(usize, &str, KernelConfig); kslot::COUNT] = [
+    let specs: [(usize, &str, KernelConfig); kslot::NVFP4_COUNT] = [
         (
             kslot::EMBED_LOOKUP,
             "gl_embed_lookup.bin",
@@ -603,6 +613,122 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
         let isa = rt.load_kernel(slot, blob, cfg).map_err(|_| name)?;
         kprintln!("[kld]  slot {:02} {:<26} isa={:5}B OK", slot, name, isa);
     }
+
+    // Optional `CHGL3RCO` (GSQ-RCO mixed-precision GGML) kernels (`slots 32..74`).
+    // All IQ formats now read pre-expanded FP16 LUTs from L1-cached VRAM (`SLM = 0`, zero barrier);
+    // only `IQ4_XS` keeps its 64 B inline float table in SLM.
+    let rco_slm = |qt: u32| -> u32 {
+        if qt == rco_qtype::IQ4_XS { 64 } else { 0 }
+    };
+    const MATVEC_NAMES: [&str; rco_qtype::COUNT] = [
+        "gl_ggml_matvec_q0.bin",  "gl_ggml_matvec_q1.bin",  "gl_ggml_matvec_q2.bin",
+        "gl_ggml_matvec_q3.bin",  "gl_ggml_matvec_q4.bin",  "gl_ggml_matvec_q5.bin",
+        "gl_ggml_matvec_q6.bin",  "gl_ggml_matvec_q7.bin",  "gl_ggml_matvec_q8.bin",
+        "gl_ggml_matvec_q9.bin",  "gl_ggml_matvec_q10.bin", "gl_ggml_matvec_q11.bin",
+        "gl_ggml_matvec_q12.bin",
+    ];
+    const M16_NAMES: [&str; rco_qtype::COUNT] = [
+        "gl_ggml_m16_q0.bin",  "gl_ggml_m16_q1.bin",  "gl_ggml_m16_q2.bin",
+        "gl_ggml_m16_q3.bin",  "gl_ggml_m16_q4.bin",  "gl_ggml_m16_q5.bin",
+        "gl_ggml_m16_q6.bin",  "gl_ggml_m16_q7.bin",  "gl_ggml_m16_q8.bin",
+        "gl_ggml_m16_q9.bin",  "gl_ggml_m16_q10.bin", "gl_ggml_m16_q11.bin",
+        "gl_ggml_m16_q12.bin",
+    ];
+    const M64_NAMES: [&str; rco_qtype::COUNT] = [
+        "gl_ggml_m64_q0.bin",  "gl_ggml_m64_q1.bin",  "gl_ggml_m64_q2.bin",
+        "gl_ggml_m64_q3.bin",  "gl_ggml_m64_q4.bin",  "gl_ggml_m64_q5.bin",
+        "gl_ggml_m64_q6.bin",  "gl_ggml_m64_q7.bin",  "gl_ggml_m64_q8.bin",
+        "gl_ggml_m64_q9.bin",  "gl_ggml_m64_q10.bin", "gl_ggml_m64_q11.bin",
+        "gl_ggml_m64_q12.bin",
+    ];
+    if let Some(blob) = find_tar_entry(initrd, "gl_embed_bf16.bin") {
+        let cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 64,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let isa = rt.load_kernel(kslot::RCO_EMBED_BF16, blob, cfg).map_err(|_| "gl_embed_bf16.bin")?;
+        kprintln!("[kld]  slot {:02} {:<26} isa={:5}B OK", kslot::RCO_EMBED_BF16, "gl_embed_bf16.bin", isa);
+        for qt in 0..rco_qtype::COUNT {
+            let slm = rco_slm(qt as u32);
+            let nbar = if slm > 0 { 1 } else { 0 };
+            let mv_name = MATVEC_NAMES[qt];
+            let mv_blob = find_tar_entry(initrd, mv_name).ok_or(mv_name)?;
+            let mv_cfg = KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: false,
+                slm_bytes: slm,
+                num_barriers_enc: nbar,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            };
+            let _ = rt.load_kernel(kslot::RCO_MATVEC_BASE + qt, mv_blob, mv_cfg).map_err(|_| mv_name)?;
+            let m16_name = M16_NAMES[qt];
+            let m16_blob = find_tar_entry(initrd, m16_name).ok_or(m16_name)?;
+            let m16_cfg = KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: slm,
+                num_barriers_enc: nbar,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            };
+            let _ = rt.load_kernel(kslot::RCO_M16_BASE + qt, m16_blob, m16_cfg).map_err(|_| m16_name)?;
+            let m64_name = M64_NAMES[qt];
+            let m64_blob = find_tar_entry(initrd, m64_name).ok_or(m64_name)?;
+            let m64_cfg = KernelConfig {
+                simd: SimdWidth::Simd16,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_bytes: slm,
+                num_barriers_enc: nbar,
+                threads_per_tg: 8,
+                max_threads: 2047,
+                local_size: [128, 1, 1],
+            };
+            let _ = rt.load_kernel(kslot::RCO_M64_BASE + qt, m64_blob, m64_cfg).map_err(|_| m64_name)?;
+        }
+        let lm1_blob = find_tar_entry(initrd, "gl_ggml_lm_head_iq4xs.bin").ok_or("gl_ggml_lm_head_iq4xs.bin")?;
+        let lm1_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 192,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_HEAD_PART, lm1_blob, lm1_cfg).map_err(|_| "gl_ggml_lm_head_iq4xs.bin")?;
+        let lm16_blob = find_tar_entry(initrd, "gl_ggml_lm_head_m16_iq4xs.bin").ok_or("gl_ggml_lm_head_m16_iq4xs.bin")?;
+        let lm16_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 4160,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_HEAD_M16_PART, lm16_blob, lm16_cfg).map_err(|_| "gl_ggml_lm_head_m16_iq4xs.bin")?;
+        kprintln!("[kld]  loaded 42 CHGL3RCO GSQ-RCO GGML kernels (slots 32..73) OK");
+    }
     Ok(())
 }
 
@@ -880,7 +1006,7 @@ impl Module for B70GlimmerModule {
                 continue;
             };
 
-            let hdr_ref: Option<&'static GlimmerHeader> = unsafe { *(&raw const MODEL_HDR) };
+            let hdr_ref: Option<LoadedModel> = unsafe { *(&raw const MODEL_HDR) };
 
             let resp = match msg.kind() {
                 MsgType::Ping => Message::new(MsgType::Pong, msg.seq, &[]),
@@ -940,43 +1066,67 @@ impl Module for B70GlimmerModule {
                     }
                 }
                 MsgType::ModelFinalize => {
-                    // Host copies the 7,288-byte CHGL4NV4 header into `ivshmem` bulk buffer before sending ModelFinalize.
+                    // Host copies the CHGL4NV4 (7,288 B) or CHGL3RCO (9,784 B) header into `ivshmem` bulk buffer.
                     let hdr_buf = unsafe { &mut (*(&raw mut HDR_BUF)).0 };
-                    let bulk_hdr = unsafe { core::slice::from_raw_parts(bulk_base, GlimmerHeader::SIZE) };
+                    let bulk_hdr = unsafe { core::slice::from_raw_parts(bulk_base, HDR_BUF_MAX) };
                     hdr_buf.copy_from_slice(bulk_hdr);
-                    match GlimmerHeader::from_bytes(hdr_buf) {
-                        Some(h) => {
-                            let t_rp = chaos::time::now_us();
-                            if let Err(e) = engine::repack_all_weights_tile16(&mut gpu, &h) {
-                                kprintln!("[mdl]  ERROR: Tile16x32 GPU repack failed: {:?}", e);
-                                Message::new(MsgType::ErrorResponse, msg.seq, &[5])
-                            } else {
-                                let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
-                                unsafe { *(&raw mut MODEL_HDR) = Some(h) };
-                                seq_pos = 0;
-                                max_kv_written = 0;
-                                kprintln!(
-                                    "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB (Tile16x32 repack={}ms)",
-                                    h.version,
-                                    h.num_layers,
-                                    h.hidden_size,
-                                    h.vocab_size,
-                                    h.vram_total_bytes / (1024 * 1024),
-                                    rp_ms
-                                );
-                                let mut p = [0u8; 16];
-                                let used_mib = ((weights_mapped_bytes + SCRATCH_ARENA_BYTES as u64 + kv_map_bytes as u64)
-                                    / (1024 * 1024)) as u32;
-                                wr_u32(&mut p, 0, used_mib);
-                                wr_u32(&mut p, 4, vram_total_mib);
-                                wr_u32(&mut p, 8, max_seq_len);
-                                Message::new(MsgType::ModelAck, msg.seq, &p)
-                            }
+                    if let Some(h) = GlimmerHeader::from_bytes(hdr_buf) {
+                        let t_rp = chaos::time::now_us();
+                        if let Err(e) = engine::repack_all_weights_tile16(&mut gpu, h) {
+                            kprintln!("[mdl]  ERROR: Tile16x32 GPU repack failed: {:?}", e);
+                            Message::new(MsgType::ErrorResponse, msg.seq, &[5])
+                        } else {
+                            let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
+                            unsafe { *(&raw mut MODEL_HDR) = Some(LoadedModel::Nvfp4(h)) };
+                            seq_pos = 0;
+                            max_kv_written = 0;
+                            kprintln!(
+                                "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB (Tile16x32 repack={}ms)",
+                                h.version,
+                                h.num_layers,
+                                h.hidden_size,
+                                h.vocab_size,
+                                h.vram_total_bytes / (1024 * 1024),
+                                rp_ms
+                            );
+                            let mut p = [0u8; 16];
+                            let used_mib = ((weights_mapped_bytes + SCRATCH_ARENA_BYTES as u64 + kv_map_bytes as u64)
+                                / (1024 * 1024)) as u32;
+                            wr_u32(&mut p, 0, used_mib);
+                            wr_u32(&mut p, 4, vram_total_mib);
+                            wr_u32(&mut p, 8, max_seq_len);
+                            Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
-                        None => {
-                            kprintln!("[mdl]  ERROR: invalid CHGL4NV4 header");
-                            Message::new(MsgType::ErrorResponse, msg.seq, &[4])
+                    } else if let Some(h) = RcoHeader::from_bytes(hdr_buf) {
+                        let t_rp = chaos::time::now_us();
+                        if let Err(e) = rco_engine::finalize_rco_weights(&mut gpu, h) {
+                            kprintln!("[mdl]  ERROR: CHGL3RCO DFlash-2 repack failed: {:?}", e);
+                            Message::new(MsgType::ErrorResponse, msg.seq, &[5])
+                        } else {
+                            let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
+                            unsafe { *(&raw mut MODEL_HDR) = Some(LoadedModel::Rco(h)) };
+                            seq_pos = 0;
+                            max_kv_written = 0;
+                            kprintln!(
+                                "[mdl]  CHGL3RCO v{} READY: {}L H={} V={} weights={} MiB (df2 repack={}ms)",
+                                h.version,
+                                h.num_layers,
+                                h.hidden_size,
+                                h.vocab_size,
+                                h.vram_total_bytes / (1024 * 1024),
+                                rp_ms
+                            );
+                            let mut p = [0u8; 16];
+                            let used_mib = ((weights_mapped_bytes + SCRATCH_ARENA_BYTES as u64 + kv_map_bytes as u64)
+                                / (1024 * 1024)) as u32;
+                            wr_u32(&mut p, 0, used_mib);
+                            wr_u32(&mut p, 4, vram_total_mib);
+                            wr_u32(&mut p, 8, max_seq_len);
+                            Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
+                    } else {
+                        kprintln!("[mdl]  ERROR: invalid CHGL4NV4 / CHGL3RCO header");
+                        Message::new(MsgType::ErrorResponse, msg.seq, &[4])
                     }
                 }
                 MsgType::TokenStep => {
@@ -1051,17 +1201,17 @@ impl Module for B70GlimmerModule {
                                         chunk_buf[i] = rd_u32(raw, o);
                                     }
                                     let is_last = done + n == count;
-                                    match engine::forward_chunk(
-                                        &mut gpu,
-                                        hdr,
-                                        &chunk_buf[..n],
-                                        seq_pos,
-                                        max_seq_len,
-                                        sample_last && is_last,
-                                        true,
-                                        inv_temp,
-                                        rng_seed,
-                                    ) {
+                                    let res = match hdr {
+                                        LoadedModel::Nvfp4(h) => engine::forward_chunk(
+                                            &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
+                                            sample_last && is_last, true, inv_temp, rng_seed,
+                                        ),
+                                        LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
+                                            &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
+                                            sample_last && is_last, true, inv_temp, rng_seed,
+                                        ),
+                                    };
+                                    match res {
                                         Ok(tok) => {
                                             seq_pos = seq_pos.saturating_add(n as u32);
                                             max_kv_written = max_kv_written.max(seq_pos);
@@ -1103,17 +1253,15 @@ impl Module for B70GlimmerModule {
                             let inv_temp = f32::from_bits(rd_u32(&msg.payload, 8));
                             let rng_seed = rd_u64(&msg.payload, 12);
                             let t0 = time::now_us();
-                            match engine::forward_chunk(
-                                &mut gpu,
-                                hdr,
-                                &[tok_id],
-                                seq_pos,
-                                max_seq_len,
-                                true,
-                                true,
-                                inv_temp,
-                                rng_seed,
-                            ) {
+                            let res = match hdr {
+                                LoadedModel::Nvfp4(h) => engine::forward_chunk(
+                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, rng_seed,
+                                ),
+                                LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
+                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, rng_seed,
+                                ),
+                            };
+                            match res {
                                 Ok(Some(next_tok)) => {
                                     seq_pos = seq_pos.saturating_add(1);
                                     max_kv_written = max_kv_written.max(seq_pos);
@@ -1139,17 +1287,15 @@ impl Module for B70GlimmerModule {
                             let rng_seed = rd_u64(&msg.payload, 12);
                             let max_emit = (rd_u32(&msg.payload, 20) as usize).clamp(1, 16);
                             let t0 = time::now_us();
-                            match engine::speculative_step(
-                                &mut gpu,
-                                hdr,
-                                anchor_tok,
-                                seq_pos,
-                                seq_pos,
-                                max_seq_len,
-                                max_emit,
-                                inv_temp,
-                                rng_seed,
-                            ) {
+                            let res = match hdr {
+                                LoadedModel::Nvfp4(h) => engine::speculative_step(
+                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, rng_seed,
+                                ),
+                                LoadedModel::Rco(h) => rco_engine::speculative_step_rco(
+                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, rng_seed,
+                                ),
+                            };
+                            match res {
                                 Ok((acc, emitted)) => {
                                     let b_ver = (glimmer_proto::DF_BLOCK_SIZE as u32)
                                         .min(max_seq_len.saturating_sub(seq_pos));
@@ -1180,7 +1326,11 @@ impl Module for B70GlimmerModule {
                         (CMD_BENCH, Some(hdr)) => {
                             let _ = gpu.flush();
                             let pm = rd_u32(&msg.payload, 4).clamp(4, MAX_PREFILL_BATCH as u32);
-                            match engine::bench_breakdown(&mut gpu, hdr, pm) {
+                            let res = match hdr {
+                                LoadedModel::Nvfp4(h) => engine::bench_breakdown(&mut gpu, h, pm),
+                                LoadedModel::Rco(h) => rco_engine::bench_breakdown_rco(&mut gpu, h, pm),
+                            };
+                            match res {
                                 Ok(()) => Message::new(MsgType::ModelAck, msg.seq, &[]),
                                 Err(e) => {
                                     kprintln!("[bench] ERROR: {:?}", e);
