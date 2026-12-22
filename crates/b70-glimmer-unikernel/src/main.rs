@@ -169,7 +169,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 1024,
+                slm_bytes: 1536,
                 num_barriers_enc: 1,
                 threads_per_tg: 8,
                 max_threads: 2047,
@@ -274,7 +274,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 16384,
+                slm_bytes: 1536,
                 num_barriers_enc: 1,
                 threads_per_tg: 16,
                 max_threads: 2047,
@@ -304,7 +304,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 1024,
+                slm_bytes: 1536,
                 num_barriers_enc: 1,
                 threads_per_tg: 8,
                 max_threads: 2047,
@@ -469,8 +469,8 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
+                slm_bytes: 480,
+                num_barriers_enc: 1,
                 threads_per_tg: 8,
                 max_threads: 2047,
                 local_size: [128, 1, 1],
@@ -608,7 +608,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.17.0-muse-glimmer-reg-fp4";
+    const VERSION: &'static str = "0.18.0-muse-glimmer-fp16-b1-dfsk";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");

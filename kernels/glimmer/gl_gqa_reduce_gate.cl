@@ -24,7 +24,8 @@ __kernel void gl_gqa_reduce_gate(
     __global const float *qkvg_in   = (__global const float *)desc[2];
     uint flags                      = (uint)(desc[3] & 0xFFFFFFFFul);
     uint B_raw                      = (uint)(desc[3] >> 32);
-    uint n_splits                   = flags & 0x7FFFFFFFu;
+    uint n_splits                   = flags & 0x3FFFFFFFu;
+    uint no_gate                    = (flags >> 30) & 1u;
     uint out_is_f16                 = flags >> 31;
     uint B                          = (B_raw > 0u) ? B_raw : 1u;
 
@@ -61,13 +62,16 @@ __kernel void gl_gqa_reduce_gate(
     float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
     float8 norm_o = o_acc * inv_l;
 
-    // Fused sigmoid(gate) multiply (`gate` starts at offset 4096 + 512 = 4608 in QKVG).
-    uint8 g_raw = intel_sub_group_block_read8(
-        (__global const uint *)(qkvg_in + (ulong)r * 8704ul + 4608ul + (ulong)qh * 128ul)
-    );
-    float8 g = as_float8(g_raw);
-    float8 sig = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-g));
-    float8 out_v = norm_o * sig;
+    float8 out_v = norm_o;
+    if (no_gate == 0u) {
+        // Fused sigmoid(gate) multiply (`gate` starts at offset 4096 + 512 = 4608 in QKVG).
+        uint8 g_raw = intel_sub_group_block_read8(
+            (__global const uint *)(qkvg_in + (ulong)r * 8704ul + 4608ul + (ulong)qh * 128ul)
+        );
+        float8 g = as_float8(g_raw);
+        float8 sig = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-g));
+        out_v = norm_o * sig;
+    }
 
     ulong out_off = (ulong)r * 4096ul + (ulong)qh * 128ul;
     if (out_is_f16 != 0u) {

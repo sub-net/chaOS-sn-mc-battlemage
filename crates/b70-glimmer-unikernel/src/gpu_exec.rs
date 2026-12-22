@@ -5,8 +5,9 @@ use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep};
 use chaos::time;
 use glimmer_proto::{DESC_RING_BYTES, GPU_VA_DESC_RING_BASE, VRAM_DESC_RING_BASE};
 
-/// Maximum chained walkers per CCS0 batch (~100 fits cleanly in 32 KiB CCS_BATCH_BYTES).
-pub const MAX_CHAIN: usize = 96;
+/// Maximum chained walkers per CCS0 batch (fits inside 32 KiB CCS_BATCH_BYTES and 16 KiB CCS_INDIRECT_BYTES).
+pub const MAX_CHAIN: usize = 160;
+const MAX_BATCH_DWORDS: usize = 8050; // < CCS_BATCH_BYTES / 4 (8192 dwords)
 const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
 const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
 const MAX_POLLS: u32 = 80_000_000;
@@ -31,6 +32,8 @@ pub struct GpuExec<'a> {
     desc_cursor: u64,
     steps: [ChainStep<'static>; MAX_CHAIN],
     step_count: usize,
+    est_dwords: usize,
+    last_large_grf: Option<bool>,
 }
 
 impl<'a> GpuExec<'a> {
@@ -46,6 +49,8 @@ impl<'a> GpuExec<'a> {
             desc_cursor: 0,
             steps: [empty; MAX_CHAIN],
             step_count: 0,
+            est_dwords: 0,
+            last_large_grf: None,
         }
     }
 
@@ -55,6 +60,8 @@ impl<'a> GpuExec<'a> {
         }
         let n = self.step_count;
         self.step_count = 0;
+        self.est_dwords = 0;
+        self.last_large_grf = None;
         self.rt
             .dispatch_chain(&self.steps[..n], MAX_POLLS, time::now_us)?;
         Ok(())
@@ -66,9 +73,19 @@ impl<'a> GpuExec<'a> {
         num_groups: [u32; 3],
         desc: &[u64],
     ) -> Result<(), CcsError> {
-        if self.step_count >= MAX_CHAIN {
+        let is_large_grf = matches!(
+            slot,
+            glimmer_proto::kslot::NVFP4_GEMM_PREFILL
+                | glimmer_proto::kslot::NVFP4_GEMM_PREFILL_256
+                | glimmer_proto::kslot::NVFP4_PREFILL_GATE_UP_SWIGLU
+        );
+        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 36 } else { 0 };
+        if self.step_count >= MAX_CHAIN || self.est_dwords + op_dw > MAX_BATCH_DWORDS {
             self.flush()?;
         }
+        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 36 } else { 0 };
+        self.est_dwords += op_dw;
+        self.last_large_grf = Some(is_large_grf);
         let idx = self.desc_cursor & DESC_RING_MASK;
         self.desc_cursor = self.desc_cursor.wrapping_add(1);
         let off = idx * DESC_STRIDE;

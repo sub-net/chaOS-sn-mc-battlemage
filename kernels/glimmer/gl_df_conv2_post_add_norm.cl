@@ -64,8 +64,8 @@ __kernel void gl_df_conv2_post_add_norm(
     __global float *res         = res_inout + (ulong)r * (ulong)hidden_size;
     __global const float *s_cur = sub_in + (ulong)r * (ulong)hidden_size;
     __global const float *s_prv = (r > 0u) ? (sub_in + (ulong)(r - 1u) * (ulong)hidden_size) : s_cur;
-    __global const ushort *b2   = base_bf16 + 2ul * (ulong)hidden_size;
-    __global const ushort *b3   = base_bf16 + 3ul * (ulong)hidden_size;
+    __global const uint *b2_u32 = (__global const uint *)(base_bf16 + 2ul * (ulong)hidden_size);
+    __global const uint *b3_u32 = (__global const uint *)(base_bf16 + 3ul * (ulong)hidden_size);
 
     uint n4 = hidden_size >> 2;
     float4 buf[4];
@@ -75,16 +75,16 @@ __kernel void gl_df_conv2_post_add_norm(
     for (uint j = 0u; j < 4u; ++j) {
         uint i = tid + j * 512u;
         if (i < n4) {
-            uint c0 = i << 2;
-            uint g  = c0 >> 4;
+            uint g = i >> 2;
             float c2 = s_c2[g];
             float4 cur = vload4(i, s_cur);
             for (uint s = 1u; s < sk; ++s) {
                 cur += vload4(i, s_cur + (ulong)s * (ulong)split_stride);
             }
+            uint2 b2v = vload2(i, b2_u32);
             float4 w0 = (float4)(
-                bf16_to_f32(b2[c0 + 0u]) + c2, bf16_to_f32(b2[c0 + 1u]) + c2,
-                bf16_to_f32(b2[c0 + 2u]) + c2, bf16_to_f32(b2[c0 + 3u]) + c2
+                bf16_to_f32((ushort)(b2v.s0 & 0xFFFFu)) + c2, bf16_to_f32((ushort)(b2v.s0 >> 16)) + c2,
+                bf16_to_f32((ushort)(b2v.s1 & 0xFFFFu)) + c2, bf16_to_f32((ushort)(b2v.s1 >> 16)) + c2
             );
             float4 cv = w0 * cur;
             if (r > 0u) {
@@ -93,9 +93,10 @@ __kernel void gl_df_conv2_post_add_norm(
                 for (uint s = 1u; s < sk; ++s) {
                     prv += vload4(i, s_prv + (ulong)s * (ulong)split_stride);
                 }
+                uint2 b3v = vload2(i, b3_u32);
                 float4 w1 = (float4)(
-                    bf16_to_f32(b3[c0 + 0u]) + c3, bf16_to_f32(b3[c0 + 1u]) + c3,
-                    bf16_to_f32(b3[c0 + 2u]) + c3, bf16_to_f32(b3[c0 + 3u]) + c3
+                    bf16_to_f32((ushort)(b3v.s0 & 0xFFFFu)) + c3, bf16_to_f32((ushort)(b3v.s0 >> 16)) + c3,
+                    bf16_to_f32((ushort)(b3v.s1 & 0xFFFFu)) + c3, bf16_to_f32((ushort)(b3v.s1 >> 16)) + c3
                 );
                 cv = fma(w1, prv, cv);
             }

@@ -69,24 +69,24 @@ __kernel void gl_df_conv2_apply(
     __global const float *x_prev = (r > 0u) ? (x_in + (ulong)(r - 1u) * (ulong)hidden_size) : x_cur;
     ulong dst_off = (ulong)r * (ulong)hidden_size;
 
+    __global const uint *base_u32 = (__global const uint *)base_bf16;
     uint n4 = hidden_size >> 2;
     __attribute__((opencl_unroll_hint(1)))
     for (uint i = tid; i < n4; i += 512u) {
-        uint c0 = i << 2;
-        uint g  = c0 >> 4; // 4 contiguous elements share the same group-16!
+        uint g = i >> 2; // 4 contiguous elements share the same group-16!
         float sc0 = s_c0[g];
+        uint2 b0 = vload2(i, base_u32);
         float4 w0 = (float4)(
-            bf16_to_f32(base_bf16[c0 + 0u]) + sc0, bf16_to_f32(base_bf16[c0 + 1u]) + sc0,
-            bf16_to_f32(base_bf16[c0 + 2u]) + sc0, bf16_to_f32(base_bf16[c0 + 3u]) + sc0
+            bf16_to_f32((ushort)(b0.s0 & 0xFFFFu)) + sc0, bf16_to_f32((ushort)(b0.s0 >> 16)) + sc0,
+            bf16_to_f32((ushort)(b0.s1 & 0xFFFFu)) + sc0, bf16_to_f32((ushort)(b0.s1 >> 16)) + sc0
         );
         float4 o = w0 * vload4(i, x_cur);
         if (r > 0u) {
             float sc1 = s_c1[g];
+            uint2 b1 = vload2(i, base_u32 + (ulong)(hidden_size >> 1));
             float4 w1 = (float4)(
-                bf16_to_f32(base_bf16[hidden_size + c0 + 0u]) + sc1,
-                bf16_to_f32(base_bf16[hidden_size + c0 + 1u]) + sc1,
-                bf16_to_f32(base_bf16[hidden_size + c0 + 2u]) + sc1,
-                bf16_to_f32(base_bf16[hidden_size + c0 + 3u]) + sc1
+                bf16_to_f32((ushort)(b1.s0 & 0xFFFFu)) + sc1, bf16_to_f32((ushort)(b1.s0 >> 16)) + sc1,
+                bf16_to_f32((ushort)(b1.s1 & 0xFFFFu)) + sc1, bf16_to_f32((ushort)(b1.s1 >> 16)) + sc1
             );
             o = fma(w1, vload4(i, x_prev), o);
         }
