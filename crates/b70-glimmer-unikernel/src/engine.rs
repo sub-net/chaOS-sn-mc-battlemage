@@ -663,13 +663,13 @@ pub fn df_commit_taps(
     }
 
     // Project K|V for all 5 DFlash-2 layers and commit into lossless 4096-slot BF16 ring.
-    // `sk=8` on `256N` (`64` WGs x 16 SGs = `1,024` SGs); `sk=4` for `count<=2`; `sk=2` for prefill.
+    // `sk=8` on `256N` (`64` WGs); `sk=4` for `count<=2` and prefill (`16x4=64` WGs = 100% 256-GRF occ!).
     let kv_sk = if count <= 2 {
         4u32
     } else if count <= 16 {
         8u32
     } else {
-        2u32
+        4u32
     };
     for dl in 0..DF_NUM_LAYERS {
         let dlo = &dfh.layers[dl];

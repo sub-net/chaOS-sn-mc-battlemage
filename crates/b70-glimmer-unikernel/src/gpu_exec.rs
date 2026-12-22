@@ -5,9 +5,10 @@ use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep};
 use chaos::time;
 use glimmer_proto::{DESC_RING_BYTES, GPU_VA_DESC_RING_BASE, VRAM_DESC_RING_BASE};
 
-/// Maximum chained walkers per CCS0 batch (fits inside 32 KiB CCS_BATCH_BYTES and 16 KiB CCS_INDIRECT_BYTES).
-pub const MAX_CHAIN: usize = 160;
-const MAX_BATCH_DWORDS: usize = 8050; // < CCS_BATCH_BYTES / 4 (8192 dwords)
+/// Maximum chained walkers per CCS0 batch (fits inside 128 KiB CCS_BATCH_BYTES = 32,768 dwords ->
+/// ONE single submission for an entire DFlash-2 step, B=1 token, or 128T prefill chunk!).
+pub const MAX_CHAIN: usize = 640;
+const MAX_BATCH_DWORDS: usize = 32_500; // < CCS_BATCH_BYTES / 4 (32,768 dwords)
 const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
 const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
 const MAX_POLLS: u32 = 80_000_000;
@@ -79,11 +80,11 @@ impl<'a> GpuExec<'a> {
                 | glimmer_proto::kslot::NVFP4_GEMM_PREFILL_256
                 | glimmer_proto::kslot::NVFP4_PREFILL_GATE_UP_SWIGLU
         );
-        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 36 } else { 0 };
+        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 4 } else { 0 };
         if self.step_count >= MAX_CHAIN || self.est_dwords + op_dw > MAX_BATCH_DWORDS {
             self.flush()?;
         }
-        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 36 } else { 0 };
+        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 4 } else { 0 };
         self.est_dwords += op_dw;
         self.last_large_grf = Some(is_large_grf);
         let idx = self.desc_cursor & DESC_RING_MASK;
