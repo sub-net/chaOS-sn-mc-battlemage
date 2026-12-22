@@ -1,15 +1,17 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Split-K GQA Reduce + Fused Sigmoid Gate Multiply.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Multi-Row Split-K GQA Reduce + Fused Sigmoid Gate + Optional FP16 Out.
  *
- * Reduces `n_splits` partials from `gl_gqa_splitk_part.cl` and multiplies by
- * `sigmoid(qkvg[4096 + 512 + qh*128 + d])` -> writes FP32 `attn_out[qh, 0..127]`.
+ * Reduces `n_splits` partials from `gl_gqa_splitk_part.cl` (`B=1`, FP32) OR `gl_gqa_m16_xmx.cl` (`B=1..16`, FP16)
+ * and multiplies by `sigmoid(qkvg[r, 4608 + qh*128 + d])`.
  *
- * Launch grid: groups_x = 32, groups_y = 1, groups_z = 1, local = (16, 1, 1) (128-GRF, 0 B spill).
+ * Launch grid: groups_x = 32, groups_y = B, groups_z = 1, local = (16, 1, 1) (128-GRF, 0 B spill).
  * Descriptor (`__global const ulong *desc`, 4 x u64):
- *   desc[0]: attn_out_ptr (float [1, 4096])
+ *   desc[0]: attn_out_ptr (float [B, 4096] or ushort [B, 4096] if out_is_f16)
  *   desc[1]: part_in_ptr  (float)
- *   desc[2]: qkvg_in_ptr  (float [1, 8704])
- *   desc[3]: (ulong)n_splits
+ *   desc[2]: qkvg_in_ptr  (float [B, 8704])
+ *   desc[3]: (ulong)(n_splits | (out_is_f16 << 31)) | ((ulong)B << 32)  (B == 0 -> B = 1)
  */
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16, 1, 1)))
@@ -17,18 +19,24 @@ __kernel void gl_gqa_reduce_gate(
     __global const ulong * restrict desc
 ) {
     __global float *attn_out        = (__global float *)desc[0];
+    __global ushort *attn_out_f16   = (__global ushort *)desc[0];
     __global const float *part_in   = (__global const float *)desc[1];
     __global const float *qkvg_in   = (__global const float *)desc[2];
-    uint n_splits                   = (uint)(desc[3] & 0xFFFFFFFFul);
+    uint flags                      = (uint)(desc[3] & 0xFFFFFFFFul);
+    uint B_raw                      = (uint)(desc[3] >> 32);
+    uint n_splits                   = flags & 0x7FFFFFFFu;
+    uint out_is_f16                 = flags >> 31;
+    uint B                          = (B_raw > 0u) ? B_raw : 1u;
 
     uint qh = get_group_id(0);
-    if (qh >= 32u) return;
+    uint r  = get_group_id(1);
+    if (qh >= 32u || r >= B) return;
 
-    ulong ms_base = (ulong)n_splits * 32ul * 128ul;
+    ulong ms_base = (ulong)n_splits * (ulong)B * 32ul * 128ul;
     float m_global = -1.0e30f;
     __attribute__((opencl_unroll_hint(1)))
     for (uint sp = 0u; sp < n_splits; ++sp) {
-        ulong idx = (ulong)sp * 32ul + (ulong)qh;
+        ulong idx = ((ulong)sp * (ulong)B + (ulong)r) * 32ul + (ulong)qh;
         float l_sp = part_in[ms_base + idx * 2ul + 1ul];
         if (l_sp > 0.0f) {
             m_global = fmax(m_global, part_in[ms_base + idx * 2ul + 0ul]);
@@ -39,7 +47,7 @@ __kernel void gl_gqa_reduce_gate(
     float8 o_acc = (float8)(0.0f);
     __attribute__((opencl_unroll_hint(1)))
     for (uint sp = 0u; sp < n_splits; ++sp) {
-        ulong idx = (ulong)sp * 32ul + (ulong)qh;
+        ulong idx = ((ulong)sp * (ulong)B + (ulong)r) * 32ul + (ulong)qh;
         float l_sp = part_in[ms_base + idx * 2ul + 1ul];
         if (l_sp > 0.0f) {
             float m_sp = part_in[ms_base + idx * 2ul + 0ul];
@@ -54,10 +62,17 @@ __kernel void gl_gqa_reduce_gate(
     float8 norm_o = o_acc * inv_l;
 
     // Fused sigmoid(gate) multiply (`gate` starts at offset 4096 + 512 = 4608 in QKVG).
-    uint8 g_raw = intel_sub_group_block_read8((__global const uint *)(qkvg_in + 4608ul + (ulong)qh * 128ul));
+    uint8 g_raw = intel_sub_group_block_read8(
+        (__global const uint *)(qkvg_in + (ulong)r * 8704ul + 4608ul + (ulong)qh * 128ul)
+    );
     float8 g = as_float8(g_raw);
     float8 sig = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-g));
     float8 out_v = norm_o * sig;
 
-    intel_sub_group_block_write8((__global uint *)(attn_out + (ulong)qh * 128ul), as_uint8(out_v));
+    ulong out_off = (ulong)r * 4096ul + (ulong)qh * 128ul;
+    if (out_is_f16 != 0u) {
+        intel_sub_group_block_write_us8(attn_out_f16 + out_off, as_ushort8(convert_half8(out_v)));
+    } else {
+        intel_sub_group_block_write8((__global uint *)(attn_out + out_off), as_uint8(out_v));
+    }
 }

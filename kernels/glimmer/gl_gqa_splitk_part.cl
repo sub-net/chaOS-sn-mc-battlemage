@@ -61,9 +61,10 @@ __kernel void gl_gqa_splitk_part(
     float l_sum = 0.0f;
     float8 o_reg = (float8)(0.0f);
 
+    uint ring_mask = (swa_window << 1) - 1u;
     __attribute__((opencl_unroll_hint(1)))
     for (uint t = t_start; t < t_end; ++t) {
-        uint cpos = (is_swa != 0u) ? (t & (swa_window - 1u)) : t;
+        uint cpos = (is_swa != 0u) ? (t & ring_mask) : t;
         __global const ushort *k_row = kv_layer + (ulong)cpos * 512ul + (ulong)(kvh * 128u);
         __global const ushort *v_row = k_row + 256ul;
 

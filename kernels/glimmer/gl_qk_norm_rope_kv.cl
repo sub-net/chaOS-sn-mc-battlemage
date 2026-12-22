@@ -1,13 +1,12 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) QK Scaleless RMSNorm + NeoX RoPE + BF16 KV Write + Optional Split-K QKVG Reduce.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) QK Scaleless RMSNorm + NeoX RoPE + BF16 KV Write + Fused Split-K Gate Reduce.
  *
- * Matches Meta Muse-Glimmer 1.5 (`Q=32, KV=2, D=128, QKVG=8704, SWA=2048, theta=500,000`):
- *   - Groups 0..31: scaleless RMSNorm (`eps = 1e-5`) + NeoX half-split RoPE (if `is_swa != 0`) -> `q_rot`
+ * Matches Meta Muse-Glimmer 1.5 (`Q=32, KV=2, D=128, QKVG=8704, SWA=2048 in 4096-slot ring, theta=500,000`):
+ *   - Groups 0..31: scaleless RMSNorm (`eps = 1e-5`) + range-reduced hardware `native_sin/cos` NeoX RoPE
+ *     (if `is_swa != 0`) -> `q_rot`; when `split_k > 1`, fuses matching gate head `h` reduction in-place!
  *   - Groups 32..33: scaleless RMSNorm + NeoX RoPE (if `is_swa != 0`) on K, stores lossless BF16
- *     `(K[256], V[256])` (`1024 B/row`) at `cache_pos = is_swa ? ((pos + r) & (swa_window - 1)) : (pos + r)`.
- *   - Optional `split_k > 1` (high 32b of `desc[5]`): reduces `split_k` partials in `qkvg_in` (`stride = desc[6]`),
- *     and Groups 34..65 reduce the `32` attention gate heads `G[4608..8704]` in-place into split 0!
+ *     `(K[256], V[256])` (`1024 B/row`) at `cache_pos = is_swa ? ((pos + r) & ((swa_window << 1) - 1)) : (pos + r)`.
  *
- * Launch grid: groups_x = (split_k > 1 ? 66 : 34), groups_y = B, groups_z = 1, local = (128, 1, 1) (128-GRF, 0 B spill).
+ * Launch grid: groups_x = 34 ALWAYS (eliminates 32*B separate gate-reduce WGs!), groups_y = B, groups_z = 1, local = (128, 1, 1).
  * Descriptor (`__global const ulong *desc`, 6 or 7 x u64):
  *   desc[0]: q_rot_out_ptr  (float [B, 4096])
  *   desc[1]: kv_layer_ptr   (ushort [kv_rows, 512], BF16 K[256] + V[256])
@@ -51,18 +50,6 @@ __kernel void gl_qk_norm_rope_kv(
     uint pos = base_pos + r;
     __global float *row_in = qkvg_inout + (ulong)r * 8704ul;
 
-    if (h >= 34u) {
-        // Reduce gate head `gh = h - 34` across `sk` splits back into split 0 in-place.
-        uint gh = h - 34u;
-        ulong off = 4608ul + (ulong)(gh * 128u + d);
-        float gsum = row_in[off];
-        for (uint s = 1u; s < sk; ++s) {
-            gsum += row_in[(ulong)s * sk_stride + off];
-        }
-        row_in[off] = gsum;
-        return;
-    }
-
     __local float s_vec[128];
     __local float s_sg[8];
 
@@ -85,16 +72,26 @@ __kernel void gl_qk_norm_rope_kv(
         float q_out = qn;
         if (is_swa != 0u) {
             uint half_d = d & 63u;
-            float inv_freq = exp(-(float)(2u * half_d) * rope_inv_step);
-            float ang = (float)pos * inv_freq;
-            float sn = sin(ang);
-            float cs = cos(ang);
+            float inv_freq = native_exp(-(float)(2u * half_d) * rope_inv_step);
+            float turns = (float)pos * inv_freq * 0.15915494309189533577f;
+            float ang = (turns - rint(turns)) * 6.2831853071795864769f;
+            float sn = native_sin(ang);
+            float cs = native_cos(ang);
             float x0 = s_vec[half_d];
             float x1 = s_vec[half_d + 64u];
             q_out = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
         }
         q_rot_out[(ulong)r * 4096ul + (ulong)(h * 128u + d)] = q_out;
-    } else {
+
+        if (sk > 1u) {
+            ulong goff = 4608ul + (ulong)(h * 128u + d);
+            float gsum = row_in[goff];
+            for (uint s = 1u; s < sk; ++s) {
+                gsum += row_in[(ulong)s * sk_stride + goff];
+            }
+            row_in[goff] = gsum;
+        }
+    } else if (h < 34u) {
         uint kvh = h - 32u; // 0..1
         ulong koff = 4096ul + (ulong)(kvh * 128u + d);
         ulong voff = 4096ul + 256ul + (ulong)(kvh * 128u + d);
@@ -118,16 +115,18 @@ __kernel void gl_qk_norm_rope_kv(
         float k_out = kn;
         if (is_swa != 0u) {
             uint half_d = d & 63u;
-            float inv_freq = exp(-(float)(2u * half_d) * rope_inv_step);
-            float ang = (float)pos * inv_freq;
-            float sn = sin(ang);
-            float cs = cos(ang);
+            float inv_freq = native_exp(-(float)(2u * half_d) * rope_inv_step);
+            float turns = (float)pos * inv_freq * 0.15915494309189533577f;
+            float ang = (turns - rint(turns)) * 6.2831853071795864769f;
+            float sn = native_sin(ang);
+            float cs = native_cos(ang);
             float x0 = s_vec[half_d];
             float x1 = s_vec[half_d + 64u];
             k_out = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
         }
 
-        uint cache_pos = (is_swa != 0u) ? (pos & (swa_window - 1u)) : pos;
+        uint ring_mask = (swa_window << 1) - 1u;
+        uint cache_pos = (is_swa != 0u) ? (pos & ring_mask) : pos;
         __global ushort *kv_dst = kv_layer + (ulong)cache_pos * 512ul;
         kv_dst[kvh * 128u + d]        = f32_to_bf16(k_out);
         kv_dst[256u + kvh * 128u + d] = f32_to_bf16(vval);

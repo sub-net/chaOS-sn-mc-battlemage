@@ -1,9 +1,11 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined XMX FP16 DPAS Q=16 Causal GQA FlashAttention-2.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined XMX FP16 DPAS Q=16 Causal GQA FlashAttention-2 + Split-K.
  *
- * Cuts WG barriers in HALF (`4 -> 2` per 16 tokens) and overlaps K+V loads behind XMX DPAS + softmax via
- * double-buffered `s_v[2][8*128]` (`21,216 B` total SLM <= 32 KiB, `128-GRF`, `0 B` spill, `DPAS=True`)!
+ * Cuts WG barriers in HALF (`4 -> 2` per 16 tokens), overlaps K+V loads behind XMX DPAS + softmax via
+ * double-buffered `s_v[2][8*128]` (`21,216 B` total SLM <= 32 KiB, `128-GRF`, `0 B` spill, `DPAS=True`),
+ * uses a `2 * swa_window` (`4096`) physical SWA ring for alias-free `B > 1` batches, and supports optional
+ * `n_splits > 1` (`desc[6] >> 32`, `groups_z = n_splits`) for 3-4x faster long-context `B <= 16` decode!
  *
- * Launch grid: groups_x = 32, groups_y = ceil(B / 16), groups_z = 1, local = (128, 1, 1).
+ * Launch grid: groups_x = 32, groups_y = ceil(B / 16), groups_z = n_splits, local = (128, 1, 1).
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -37,12 +39,15 @@ __kernel void gl_gqa_m16_xmx(
     uint swa_window                 = (uint)(desc[5] & 0xFFFFFFFFul);
     float attn_scale_log2e          = as_float((uint)(desc[5] >> 32));
     uint B                          = (uint)(desc[6] & 0xFFFFFFFFul);
+    uint n_splits_raw               = (uint)(desc[6] >> 32);
+    uint n_splits                   = (n_splits_raw > 1u) ? n_splits_raw : 1u;
 
     uint is_swa     = flags & 1u;
     uint out_is_f16 = (flags >> 1) & 1u;
 
     uint qh   = get_group_id(0);          // 0..31
     uint r0   = get_group_id(1) * 16u;    // 0, 16, ...
+    uint sp   = get_group_id(2);          // 0..n_splits-1
     uint sg   = get_sub_group_id();       // 0..7
     uint lane = get_sub_group_local_id(); // 0..15
     if (r0 >= B) return;
@@ -50,7 +55,7 @@ __kernel void gl_gqa_m16_xmx(
     uint m_blk = min(16u, B - r0);
     uint kvh   = qh >> 4;                 // 0..1
     uint d     = sg * 16u + lane;         // 0..127
-    uint mask  = swa_window - 1u;
+    uint mask  = (swa_window << 1) - 1u;  // 4096-slot physical ring for 2048-token logical SWA window
 
     ushort q0_arr[8], q1_arr[8];
     #pragma unroll
@@ -127,15 +132,19 @@ __kernel void gl_gqa_m16_xmx(
         _sv[112u + lane] = (uint)_vu0.s7 | ((uint)_vu1.s7 << 16); \
     } while (0)
 
-    if (n_tiles > 0u) {
-        LOAD_KV_TILE(min_start_t, 0u);
+    uint tiles_per_sp = (n_tiles + n_splits - 1u) / n_splits;
+    uint ti_start     = (n_splits > 1u) ? (sp * tiles_per_sp) : 0u;
+    uint ti_end       = (n_splits > 1u) ? min(ti_start + tiles_per_sp, n_tiles) : n_tiles;
+
+    if (ti_start < ti_end) {
+        LOAD_KV_TILE(min_start_t + ti_start * 16u, 0u);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     __attribute__((opencl_unroll_hint(1)))
-    for (uint ti = 0u; ti < n_tiles; ++ti) {
+    for (uint ti = ti_start; ti < ti_end; ++ti) {
         uint t0   = min_start_t + ti * 16u;
-        uint buf  = ti & 1u;
+        uint buf  = (ti - ti_start) & 1u;
         uint nbuf = buf ^ 1u;
 
         // Phase A: XMX FP16 DPAS `S = Q @ K^T` -> `s_red` (reads `s_k`).
@@ -199,7 +208,7 @@ __kernel void gl_gqa_m16_xmx(
             if (lane == 0u) s_corr[r_b] = corr;
         }
 
-        if (ti + 1u < n_tiles) {
+        if (ti + 1u < ti_end) {
             LOAD_KV_TILE(t0 + 16u, nbuf);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -228,21 +237,49 @@ __kernel void gl_gqa_m16_xmx(
     }
     #undef LOAD_KV_TILE
 
+    // Reuse `s_red[0..16*128)` (8,192 B, dead after K-loop) per-lane (`d`) to avoid unroll ISA bloat & scratch!
+    s_red[ 0u * 128u + d] = o0.s0; s_red[ 1u * 128u + d] = o0.s1;
+    s_red[ 2u * 128u + d] = o0.s2; s_red[ 3u * 128u + d] = o0.s3;
+    s_red[ 4u * 128u + d] = o0.s4; s_red[ 5u * 128u + d] = o0.s5;
+    s_red[ 6u * 128u + d] = o0.s6; s_red[ 7u * 128u + d] = o0.s7;
+    s_red[ 8u * 128u + d] = o1.s0; s_red[ 9u * 128u + d] = o1.s1;
+    s_red[10u * 128u + d] = o1.s2; s_red[11u * 128u + d] = o1.s3;
+    s_red[12u * 128u + d] = o1.s4; s_red[13u * 128u + d] = o1.s5;
+    s_red[14u * 128u + d] = o1.s6; s_red[15u * 128u + d] = o1.s7;
+
+    if (n_splits > 1u) {
+        if (lane == 0u) {
+            s_corr[r_a]  = m_a;
+            s_corr[r_b]  = m_b;
+            s_inv_l[r_a] = l_a;
+            s_inv_l[r_b] = l_b;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        ulong ms_base = (ulong)n_splits * (ulong)B * 32ul * 128ul;
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint rr = 0u; rr < m_blk; ++rr) {
+            uint row = r0 + rr;
+            ulong idx = ((ulong)sp * (ulong)B + (ulong)row) * 32ul + (ulong)qh;
+            attn_out[idx * 128ul + (ulong)d] = s_red[rr * 128u + d];
+            if (d == 0u) {
+                attn_out[ms_base + idx * 2ul + 0ul] = s_corr[rr];
+                attn_out[ms_base + idx * 2ul + 1ul] = s_inv_l[rr];
+            }
+        }
+        return;
+    }
+
     if (lane == 0u) {
         s_inv_l[r_a] = (l_a > 0.0f) ? (1.0f / l_a) : 0.0f;
         s_inv_l[r_b] = (l_b > 0.0f) ? (1.0f / l_b) : 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    float o_arr[16] = {
-        o0.s0, o0.s1, o0.s2, o0.s3, o0.s4, o0.s5, o0.s6, o0.s7,
-        o1.s0, o1.s1, o1.s2, o1.s3, o1.s4, o1.s5, o1.s6, o1.s7
-    };
-
     __attribute__((opencl_unroll_hint(1)))
     for (uint rr = 0u; rr < m_blk; ++rr) {
         uint row = r0 + rr;
-        float ov = o_arr[rr] * s_inv_l[rr];
+        float ov = s_red[rr * 128u + d] * s_inv_l[rr];
         float g  = qkvg_in[(ulong)row * 8704ul + 4608ul + (ulong)(qh * 128u + d)];
         float out_v = ov / (1.0f + native_exp(-g));
         ulong out_off = (ulong)row * 4096ul + (ulong)(qh * 128u + d);

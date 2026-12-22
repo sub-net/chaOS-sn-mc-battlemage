@@ -21,7 +21,7 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use glimmer_proto::{
-    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, CMD_TRUNCATE,
     DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES, GLIMMER_BULK_MAX,
     GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE,
     GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, SCRATCH_ARENA_BYTES, SWA_KV_BYTES,
@@ -381,9 +381,9 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 l1_uncached: false,
                 slm_bytes: 3328,
                 num_barriers_enc: 1,
-                threads_per_tg: 16,
+                threads_per_tg: 32,
                 max_threads: 2047,
-                local_size: [256, 1, 1],
+                local_size: [512, 1, 1],
             },
         ),
         (
@@ -593,7 +593,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.14.0-muse-glimmer-splitk";
+    const VERSION: &'static str = "0.15.0-muse-glimmer-prefix-splitk";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -819,7 +819,7 @@ impl Module for B70GlimmerModule {
         rt.map_vram_region(GPU_VA_KV_BASE, VRAM_KV_BASE, kv_map_bytes, true)
             .expect("map KV");
         kprintln!(
-            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB (incl 40MiB DF2 ring, max_seq={} tok, pt_pages={})",
+            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB (incl 160MiB SWA + 80MiB DF2 4096-rings, max_seq={} tok, pt_pages={})",
             kv_map_bytes / (1024 * 1024),
             max_seq_len,
             rt.pt_pages_used()
@@ -854,6 +854,7 @@ impl Module for B70GlimmerModule {
 
         let mut weights_mapped_bytes: u64 = 0;
         let mut seq_pos: u32 = 0;
+        let mut max_kv_written: u32 = 0;
         let mut tokens_generated: u64 = 0;
         let mut last_step_us: u32 = 0;
         let mut gpu = GpuExec::new(&mut rt);
@@ -896,6 +897,7 @@ impl Module for B70GlimmerModule {
                             Ok(()) => {
                                 weights_mapped_bytes = aligned as u64;
                                 seq_pos = 0;
+                                max_kv_written = 0;
                                 unsafe { *(&raw mut MODEL_HDR) = None };
                                 Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
@@ -937,6 +939,7 @@ impl Module for B70GlimmerModule {
                                 let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
                                 unsafe { *(&raw mut MODEL_HDR) = Some(h) };
                                 seq_pos = 0;
+                                max_kv_written = 0;
                                 kprintln!(
                                     "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB (Tile16x32 repack={}ms)",
                                     h.version,
@@ -980,7 +983,30 @@ impl Module for B70GlimmerModule {
                         (CMD_RESET, _) => {
                             let _ = gpu.flush();
                             seq_pos = 0;
+                            max_kv_written = 0;
                             Message::new(MsgType::ModelAck, msg.seq, &[])
+                        }
+                        (CMD_TRUNCATE, _) => {
+                            let _ = gpu.flush();
+                            let new_pos = rd_u32(&msg.payload, 4);
+                            // Exact lossless 4096-slot ring safety check for SWA-2048 + DFlash-2:
+                            // if `max_kv_written <= 4096` no slot ever wrapped; otherwise `[new_pos-2048 .. new_pos)`
+                            // is untouched iff `max_kv_written - new_pos <= 2048`.
+                            let safe = new_pos <= seq_pos
+                                && (max_kv_written <= 4096
+                                    || max_kv_written.saturating_sub(new_pos) <= 2048);
+                            let mut p = [0u8; 8];
+                            if safe {
+                                seq_pos = new_pos;
+                                wr_u32(&mut p, 0, 1);
+                                wr_u32(&mut p, 4, seq_pos);
+                            } else {
+                                seq_pos = 0;
+                                max_kv_written = 0;
+                                wr_u32(&mut p, 0, 0);
+                                wr_u32(&mut p, 4, 0);
+                            }
+                            Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
                         (CMD_PREFILL, Some(hdr)) => {
                             let count = rd_u32(&msg.payload, 4) as usize;
@@ -997,7 +1023,14 @@ impl Module for B70GlimmerModule {
                                 let mut err_code = 0u8;
                                 let mut chunk_buf = [0u32; MAX_PREFILL_BATCH];
                                 while done < count {
-                                    let n = (count - done).min(MAX_PREFILL_BATCH);
+                                    let rem = count - done;
+                                    // `17..=32` tokens run 2x faster as `16 + tail` on the 33ms M=16 path
+                                    // than launching a 125ms `M=128` 256-GRF prefill tile!
+                                    let n = if rem > 16 && rem <= 32 {
+                                        16
+                                    } else {
+                                        rem.min(MAX_PREFILL_BATCH)
+                                    };
                                     for i in 0..n {
                                         let o = (done + i) * 4;
                                         chunk_buf[i] = rd_u32(raw, o);
@@ -1016,6 +1049,7 @@ impl Module for B70GlimmerModule {
                                     ) {
                                         Ok(tok) => {
                                             seq_pos = seq_pos.saturating_add(n as u32);
+                                            max_kv_written = max_kv_written.max(seq_pos);
                                             if let Some(t) = tok {
                                                 sampled = t;
                                                 tokens_generated += 1;
@@ -1067,6 +1101,7 @@ impl Module for B70GlimmerModule {
                             ) {
                                 Ok(Some(next_tok)) => {
                                     seq_pos = seq_pos.saturating_add(1);
+                                    max_kv_written = max_kv_written.max(seq_pos);
                                     tokens_generated += 1;
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;
                                     last_step_us = dt_us;
@@ -1101,6 +1136,9 @@ impl Module for B70GlimmerModule {
                                 rng_seed,
                             ) {
                                 Ok((acc, emitted)) => {
+                                    let b_ver = (glimmer_proto::DF_BLOCK_SIZE as u32)
+                                        .min(max_seq_len.saturating_sub(seq_pos));
+                                    max_kv_written = max_kv_written.max(seq_pos.saturating_add(b_ver));
                                     seq_pos = seq_pos.saturating_add(acc as u32);
                                     tokens_generated += acc as u64;
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;

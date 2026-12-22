@@ -7,7 +7,7 @@
  *                      `+ (r > 0 ? (bf16(base[1, c]) + coeff[r, 1, g]) * x[r - 1, c] : 0)`
  *    Bit 31 of `split_k` (`desc[5] >> 32`) writes direct FP16 output (eliminating 10 `F32_TO_F16` launches!).
  *
- * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
+ * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (512, 1, 1) (128-GRF, 0 B spill).
  * Descriptor (`__global const ulong *desc`, 6 x u64):
  *   desc[0]: conv_out_ptr   (ushort [16, 6656] if out_is_f16 else float [16, 6656])
  *   desc[1]: coeff_out_ptr  (float [16, 1664])
@@ -24,7 +24,7 @@ static inline float bf16_to_f32(ushort h) {
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
 __kernel void gl_df_conv2_apply(
     __global const ulong * restrict desc
 ) {
@@ -51,7 +51,7 @@ __kernel void gl_df_conv2_apply(
 
     __global float *co = coeff_out + (ulong)r * (ulong)pdim;
     __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < pdim; i += 256u) {
+    for (uint i = tid; i < pdim; i += 512u) {
         float sum = coeff_part[(ulong)r * (ulong)pdim + (ulong)i];
         for (uint s = 1u; s < split_k; ++s) {
             sum += coeff_part[(ulong)s * (ulong)pstr + (ulong)r * (ulong)pdim + (ulong)i];
@@ -71,7 +71,7 @@ __kernel void gl_df_conv2_apply(
 
     uint n4 = hidden_size >> 2;
     __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < n4; i += 256u) {
+    for (uint i = tid; i < n4; i += 512u) {
         uint c0 = i << 2;
         uint g  = c0 >> 4; // 4 contiguous elements share the same group-16!
         float sc0 = s_c0[g];

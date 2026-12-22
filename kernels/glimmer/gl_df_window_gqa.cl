@@ -90,13 +90,13 @@ __kernel void gl_df_window_gqa(
         ushort8 _vu0 = (ushort8)(0u), _vu1 = (ushort8)(0u); \
         if (!_is_blk) { \
             if (_t0 + tk0 < ctx_len) { \
-                uint _cp0 = (_t0 + tk0) & 2047u; \
+                uint _cp0 = (_t0 + tk0) & 4095u; \
                 __global const ushort *_p0 = ring + (ulong)_cp0 * 2048ul + (ulong)(kvh * 128u); \
                 _ku0 = bf16x8_to_f16u8(intel_sub_group_block_read_us8(_p0)); \
                 _vu0 = bf16x8_to_f16u8(intel_sub_group_block_read_us8(_p0 + 1024ul)); \
             } \
             if (_t0 + tk1 < ctx_len) { \
-                uint _cp1 = (_t0 + tk1) & 2047u; \
+                uint _cp1 = (_t0 + tk1) & 4095u; \
                 __global const ushort *_p1 = ring + (ulong)_cp1 * 2048ul + (ulong)(kvh * 128u); \
                 _ku1 = bf16x8_to_f16u8(intel_sub_group_block_read_us8(_p1)); \
                 _vu1 = bf16x8_to_f16u8(intel_sub_group_block_read_us8(_p1 + 1024ul)); \

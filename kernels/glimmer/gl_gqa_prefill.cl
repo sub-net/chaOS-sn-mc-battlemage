@@ -50,7 +50,7 @@ __kernel void gl_gqa_prefill(
     float l_sum = 0.0f;
     float8 o_reg = (float8)(0.0f);
 
-    uint mask = swa_window - 1u;
+    uint mask = (swa_window << 1) - 1u;
     uint cpos0 = (is_swa != 0u) ? (start_t & mask) : start_t;
     __global const ushort *kv_k0 = kv_layer + (ulong)cpos0 * 512ul + (ulong)(kvh * 128u);
     ushort8 kr_next = intel_sub_group_block_read_us8(kv_k0);

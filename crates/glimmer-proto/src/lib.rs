@@ -27,6 +27,9 @@ pub const KV_DIM: usize = KV_HEADS * HEAD_DIM; // 256
 pub const QKVG_DIM: usize = Q_DIM + KV_DIM + KV_DIM + Q_DIM; // 8,704
 pub const GATE_UP_DIM: usize = 2 * INTERMEDIATE_SIZE; // 39,936
 pub const SWA_WINDOW: usize = 2048;
+/// Physical ring slots per SWA layer (`4096` = `2 * SWA_WINDOW`), eliminating ring-wrap aliasing
+/// during `B <= 128` prefill/speculative verify AND providing a 2,048-token rollback window for KV prefix caching.
+pub const SWA_RING_SLOTS: usize = 4096;
 
 pub const DF_NUM_LAYERS: usize = 5;
 pub const DF_NUM_TAPS: usize = 5;
@@ -39,9 +42,11 @@ pub const DF_KV_DIM: usize = DF_KV_HEADS * HEAD_DIM; // 1,024
 pub const DF_QKV_DIM: usize = DF_Q_DIM + 2 * DF_KV_DIM; // 6,144
 pub const DF_CONV_GROUPS: usize = HIDDEN_SIZE / 16; // 416
 pub const DF_CONV_PROJ_DIM: usize = DF_CONV_GROUPS * 4; // 1,664
-/// Lossless BF16 DFlash-2 KV ring bytes across 5 layers x 2048 rows x (K[1024]+V[1024]) BF16 (`40 MiB`).
-pub const DF_KV_RING_LAYER_BYTES: u64 = (SWA_WINDOW * 2 * DF_KV_DIM * 2) as u64; // 8 MiB
-pub const DF_KV_RING_BYTES: u64 = (DF_NUM_LAYERS as u64) * DF_KV_RING_LAYER_BYTES; // 40 MiB
+/// Physical DFlash-2 ring slots (`4096` = `2 * SWA_WINDOW`) for alias-free prefix caching.
+pub const DF_KV_RING_SLOTS: usize = 4096;
+/// Lossless BF16 DFlash-2 KV ring bytes across 5 layers x 4096 rows x (K[1024]+V[1024]) BF16 (`80 MiB`).
+pub const DF_KV_RING_LAYER_BYTES: u64 = (DF_KV_RING_SLOTS * 2 * DF_KV_DIM * 2) as u64; // 16 MiB
+pub const DF_KV_RING_BYTES: u64 = (DF_NUM_LAYERS as u64) * DF_KV_RING_LAYER_BYTES; // 80 MiB
 
 pub const LAYER_KIND_SWA: u32 = 0;
 pub const LAYER_KIND_GLOBAL: u32 = 1;
@@ -71,8 +76,8 @@ pub const MAX_PREFILL_BATCH: usize = 128;
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
 /// Per-token lossless BF16 KV row bytes (`K[256] + V[256]` BF16 = `1,024 B`).
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2;
-/// Total SWA-2048 BF16 KV bytes across all 39 SWA layers (`78.0 MiB`, rounded up to `80 MiB`).
-pub const SWA_KV_BYTES: u64 = 80 * 1024 * 1024;
+/// Total SWA-2048 BF16 KV bytes across all 39 SWA layers x 4096 ring slots (`156.0 MiB`, rounded up to `160 MiB`).
+pub const SWA_KV_BYTES: u64 = 160 * 1024 * 1024;
 /// Stage-1 LM head grid size (`256` WGs x `16` SGs x `4` rows = `16,384` rows/iter over 202,048 vocab).
 pub const LM_HEAD_GRID: u32 = 256;
 
@@ -241,6 +246,11 @@ pub const CMD_BENCH: u32 = 4;
 /// Reply `ModelAck`: `payload[0..4] = accept_cnt (1..=16)`, `payload[4..8] = new_pos`,
 /// `payload[8..12] = dt_us`; emitted token IDs (`u32[accept_cnt]`) written to `ivshmem` bulk buffer!
 pub const CMD_DECODE_SPEC: u32 = 5;
+/// Rewind sequence position to `new_pos` (`payload[4..8]`) for lossless KV prefix caching.
+/// Unikernel verifies SWA-2048 + DFlash-2 4096-slot ring integrity; if safe, sets `seq_pos = new_pos`
+/// and replies `ModelAck` with `payload[0..4] = 1`, `payload[4..8] = new_pos`. Otherwise falls back
+/// to a full reset (`seq_pos = 0`) and replies `payload[0..4] = 0`, `payload[4..8] = 0`.
+pub const CMD_TRUNCATE: u32 = 6;
 
 // ---------------------------------------------------------------------------
 // Exact `CHGL4NV4` v1 binary header (`7,288` bytes at file offset `0`)

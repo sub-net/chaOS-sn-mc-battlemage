@@ -49,9 +49,11 @@ __kernel void gl_df_qk_rope_ring(
     __local float s_sg[8];
 
     uint half_d = d & 63u;
-    float angle = (float)pos * native_exp(-(float)(2u * half_d) * rope_inv_step);
-    float cs    = native_cos(angle);
-    float sn    = native_sin(angle);
+    float inv_freq = native_exp(-(float)(2u * half_d) * rope_inv_step);
+    float turns    = (float)pos * inv_freq * 0.15915494309189533577f;
+    float angle    = (turns - rint(turns)) * 6.2831853071795864769f;
+    float cs       = native_cos(angle);
+    float sn       = native_sin(angle);
 
     if (commit_only == 0u && h < 32u) {
         ulong off = (ulong)(h * 128u + d);
@@ -103,7 +105,7 @@ __kernel void gl_df_qk_rope_ring(
             k_blk_out[(ulong)r * 1024ul + (ulong)(kvh * 128u + d)] = k_rot;
             v_blk_out[(ulong)r * 1024ul + (ulong)(kvh * 128u + d)] = vval;
         } else {
-            uint cpos = pos & 2047u;
+            uint cpos = pos & 4095u;
             __global ushort *dst = ring_layer + (ulong)cpos * 2048ul;
             dst[kvh * 128u + d]         = f32_to_bf16(k_rot);
             dst[1024u + kvh * 128u + d] = f32_to_bf16(vval);
