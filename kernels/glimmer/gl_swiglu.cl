@@ -16,7 +16,11 @@ __kernel void gl_swiglu(
     __global ushort *out_f16        = (__global ushort *)desc[0];
     __global const float *gate_up   = (__global const float *)desc[1];
     uint inter                      = (uint)(desc[2] & 0xFFFFFFFFul);
-    uint out_is_f16                 = (uint)(desc[2] >> 32);
+    uint flags                      = (uint)(desc[2] >> 32);
+    uint out_is_f16                 = flags & 1u;
+    uint split_k                    = flags >> 16;
+    uint sk                         = (split_k > 1u) ? split_k : 1u;
+    ulong split_stride              = (sk > 1u) ? desc[3] : 0ul;
 
     uint tid = get_sub_group_id() * 16u + get_sub_group_local_id();
     uint idx = get_group_id(0) * 256u + tid;
@@ -26,6 +30,11 @@ __kernel void gl_swiglu(
     __global const float *gr = gate_up + (ulong)r * (ulong)(2u * inter);
     float g = gr[idx];
     float u = gr[inter + idx];
+    for (uint s = 1u; s < sk; ++s) {
+        __global const float *gs = gr + (ulong)s * split_stride;
+        g += gs[idx];
+        u += gs[inter + idx];
+    }
     float y = (g / (1.0f + native_exp(-g))) * u;
     ulong oidx = (ulong)r * (ulong)inter + (ulong)idx;
     if (out_is_f16 != 0u) {

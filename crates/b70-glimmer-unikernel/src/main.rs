@@ -22,17 +22,52 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use glimmer_proto::{
-    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, CMD_TRUNCATE,
-    DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES, GLIMMER_BULK_MAX,
-    GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE,
-    GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES,
-    SWA_KV_BYTES, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
-    WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes, kslot, rco_qtype,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
+    CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES,
+    GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE,
+    GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader,
+    SCRATCH_ARENA_BYTES, SWA_KV_BYTES, SamplingConfig, VOCAB_SIZE, VRAM_DESC_RING_BASE,
+    VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes,
+    kslot, rco_qtype, scratch,
 };
 
 use crate::gpu_exec::GpuExec;
 
 const HDR_BUF_MAX: usize = 16384;
+
+static mut GEN_COUNTS: [u8; VOCAB_SIZE] = [0u8; VOCAB_SIZE];
+
+fn clear_token_counts(gpu: &mut GpuExec<'_>) {
+    let counts = unsafe { &mut *(&raw mut GEN_COUNTS) };
+    counts.fill(0);
+    let zeros = [0u8; 4096];
+    let mut off = 0usize;
+    while off < VOCAB_SIZE {
+        let len = (VOCAB_SIZE - off).min(zeros.len());
+        let _ = gpu
+            .rt
+            .write_vram_bytes(VRAM_SCRATCH_BASE + scratch::TOKEN_COUNTS + off as u64, &zeros[..len]);
+        off += len;
+    }
+}
+
+fn record_generated_token(gpu: &mut GpuExec<'_>, tok: u32, sampling: SamplingConfig) {
+    if !sampling.has_penalties() {
+        return;
+    }
+    let idx = tok as usize;
+    if idx >= VOCAB_SIZE {
+        return;
+    }
+    let counts = unsafe { &mut *(&raw mut GEN_COUNTS) };
+    counts[idx] = counts[idx].saturating_add(1);
+    let base = idx & !3usize;
+    let end = (base + 4).min(VOCAB_SIZE);
+    let _ = gpu.rt.write_vram_bytes(
+        VRAM_SCRATCH_BASE + scratch::TOKEN_COUNTS + base as u64,
+        &counts[base..end],
+    );
+}
 
 #[repr(C, align(8))]
 struct HeaderBuf([u8; HDR_BUF_MAX]);
@@ -464,8 +499,8 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 large_grf: false,
                 systolic: false,
                 l1_uncached: false,
-                slm_bytes: 0,
-                num_barriers_enc: 0,
+                slm_bytes: 768,
+                num_barriers_enc: 1,
                 threads_per_tg: 1,
                 max_threads: 2047,
                 local_size: [16, 1, 1],
@@ -615,11 +650,8 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
     }
 
     // Optional `CHGL3RCO` (GSQ-RCO mixed-precision GGML) kernels (`slots 32..74`).
-    // All IQ formats now read pre-expanded FP16 LUTs from L1-cached VRAM (`SLM = 0`, zero barrier);
-    // only `IQ4_XS` keeps its 64 B inline float table in SLM.
-    let rco_slm = |qt: u32| -> u32 {
-        if qt == rco_qtype::IQ4_XS { 64 } else { 0 }
-    };
+    // All 13 quant formats use zero SLM and zero barriers (L1-cached FP16 LUTs + register-shuffle IQ4_XS)
+    // with `local = (256, 1, 1)` (`16` SGs/WG = `256N/WG` sharing L1 `x_f16` across 16 SGs on one Xe-Core).
     const MATVEC_NAMES: [&str; rco_qtype::COUNT] = [
         "gl_ggml_matvec_q0.bin",  "gl_ggml_matvec_q1.bin",  "gl_ggml_matvec_q2.bin",
         "gl_ggml_matvec_q3.bin",  "gl_ggml_matvec_q4.bin",  "gl_ggml_matvec_q5.bin",
@@ -656,7 +688,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
         let isa = rt.load_kernel(kslot::RCO_EMBED_BF16, blob, cfg).map_err(|_| "gl_embed_bf16.bin")?;
         kprintln!("[kld]  slot {:02} {:<26} isa={:5}B OK", kslot::RCO_EMBED_BF16, "gl_embed_bf16.bin", isa);
         for qt in 0..rco_qtype::COUNT {
-            let slm = rco_slm(qt as u32);
+            let slm = if qt as u32 == rco_qtype::IQ4_XS { 32 } else { 0 };
             let nbar = if slm > 0 { 1 } else { 0 };
             let mv_name = MATVEC_NAMES[qt];
             let mv_blob = find_tar_entry(initrd, mv_name).ok_or(mv_name)?;
@@ -707,7 +739,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
             large_grf: false,
             systolic: false,
             l1_uncached: false,
-            slm_bytes: 192,
+            slm_bytes: 160,
             num_barriers_enc: 1,
             threads_per_tg: 16,
             max_threads: 2047,
@@ -720,7 +752,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
             large_grf: false,
             systolic: true,
             l1_uncached: false,
-            slm_bytes: 4160,
+            slm_bytes: 4128,
             num_barriers_enc: 1,
             threads_per_tg: 16,
             max_threads: 2047,
@@ -734,7 +766,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.21.0-muse-glimmer-256n-pc";
+    const VERSION: &'static str = "0.23.0-muse-glimmer-rco";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -998,6 +1030,8 @@ impl Module for B70GlimmerModule {
         let mut max_kv_written: u32 = 0;
         let mut tokens_generated: u64 = 0;
         let mut last_step_us: u32 = 0;
+        let mut sampling_cfg = SamplingConfig::GREEDY;
+        let mut counts_initialized = false;
         let mut gpu = GpuExec::new(&mut rt);
 
         loop {
@@ -1149,6 +1183,28 @@ impl Module for B70GlimmerModule {
                             let _ = gpu.flush();
                             seq_pos = 0;
                             max_kv_written = 0;
+                            if sampling_cfg.has_penalties() || counts_initialized {
+                                clear_token_counts(&mut gpu);
+                                counts_initialized = true;
+                            }
+                            Message::new(MsgType::ModelAck, msg.seq, &[])
+                        }
+                        (CMD_SET_SAMPLING, _) => {
+                            let _ = gpu.flush();
+                            sampling_cfg = SamplingConfig {
+                                top_k: rd_u32(&msg.payload, 4),
+                                top_p: f32::from_bits(rd_u32(&msg.payload, 8)),
+                                min_p: f32::from_bits(rd_u32(&msg.payload, 12)),
+                                presence_penalty: f32::from_bits(rd_u32(&msg.payload, 16)),
+                                frequency_penalty: f32::from_bits(rd_u32(&msg.payload, 20)),
+                            };
+                            let reset_counts = rd_u32(&msg.payload, 24) != 0;
+                            if (reset_counts && sampling_cfg.has_penalties())
+                                || (sampling_cfg.has_penalties() && !counts_initialized)
+                            {
+                                clear_token_counts(&mut gpu);
+                                counts_initialized = true;
+                            }
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
                         (CMD_TRUNCATE, _) => {
@@ -1204,11 +1260,11 @@ impl Module for B70GlimmerModule {
                                     let res = match hdr {
                                         LoadedModel::Nvfp4(h) => engine::forward_chunk(
                                             &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
-                                            sample_last && is_last, true, inv_temp, rng_seed,
+                                            sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                         LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
                                             &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
-                                            sample_last && is_last, true, inv_temp, rng_seed,
+                                            sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                     };
                                     match res {
@@ -1218,6 +1274,7 @@ impl Module for B70GlimmerModule {
                                             if let Some(t) = tok {
                                                 sampled = t;
                                                 tokens_generated += 1;
+                                                record_generated_token(&mut gpu, t, sampling_cfg);
                                             }
                                             done += n;
                                         }
@@ -1255,10 +1312,10 @@ impl Module for B70GlimmerModule {
                             let t0 = time::now_us();
                             let res = match hdr {
                                 LoadedModel::Nvfp4(h) => engine::forward_chunk(
-                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, rng_seed,
+                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
                                 ),
                                 LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
-                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, rng_seed,
+                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
                                 ),
                             };
                             match res {
@@ -1266,6 +1323,7 @@ impl Module for B70GlimmerModule {
                                     seq_pos = seq_pos.saturating_add(1);
                                     max_kv_written = max_kv_written.max(seq_pos);
                                     tokens_generated += 1;
+                                    record_generated_token(&mut gpu, next_tok, sampling_cfg);
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;
                                     last_step_us = dt_us;
                                     let mut p = [0u8; 16];
@@ -1289,10 +1347,10 @@ impl Module for B70GlimmerModule {
                             let t0 = time::now_us();
                             let res = match hdr {
                                 LoadedModel::Nvfp4(h) => engine::speculative_step(
-                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, rng_seed,
+                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
                                 ),
                                 LoadedModel::Rco(h) => rco_engine::speculative_step_rco(
-                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, rng_seed,
+                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
                                 ),
                             };
                             match res {
@@ -1302,6 +1360,9 @@ impl Module for B70GlimmerModule {
                                     max_kv_written = max_kv_written.max(seq_pos.saturating_add(b_ver));
                                     seq_pos = seq_pos.saturating_add(acc as u32);
                                     tokens_generated += acc as u64;
+                                    for &et in &emitted[..acc] {
+                                        record_generated_token(&mut gpu, et, sampling_cfg);
+                                    }
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;
                                     last_step_us = dt_us;
                                     let bulk = unsafe {

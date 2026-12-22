@@ -288,6 +288,8 @@ pub mod scratch {
     pub const DF_VERIFY_TOKS: u64 = 0x06F5_0000;
     /// Pre-expanded FP16 GGML codebook LUTs (`66 KiB`, `0x06F6_0000 .. 0x06F7_0800`) for zero-SLM L1 reads.
     pub const RCO_TABLES_FP16: u64 = 0x06F6_0000;
+    /// Per-vocab generated token counts `u8[202048]` (`256 KiB` slot, `0x06F8_0000 .. 0x06FC_0000`) for presence/frequency penalties.
+    pub const TOKEN_COUNTS: u64 = 0x06F8_0000;
     /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x0800_0000` = `16 MiB`).
     pub const X_F16: u64 = 0x0700_0000;
 }
@@ -319,6 +321,34 @@ pub const CMD_DECODE_SPEC: u32 = 5;
 /// and replies `ModelAck` with `payload[0..4] = 1`, `payload[4..8] = new_pos`. Otherwise falls back
 /// to a full reset (`seq_pos = 0`) and replies `payload[0..4] = 0`, `payload[4..8] = 0`.
 pub const CMD_TRUNCATE: u32 = 6;
+/// Configure GPU Stage-2 sampling (`top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`)
+/// and optionally zero `TOKEN_COUNTS` (`reset_counts = 1`) for a new generation.
+pub const CMD_SET_SAMPLING: u32 = 7;
+
+/// GPU Stage-2 sampling configuration shared across `CHGL4NV4` and `CHGL3RCO`.
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingConfig {
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl SamplingConfig {
+    pub const GREEDY: Self = Self {
+        top_k: 64,
+        top_p: 0.95,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+    };
+
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Exact `CHGL4NV4` v1 binary header (`7,288` bytes at file offset `0`)

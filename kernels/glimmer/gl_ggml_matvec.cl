@@ -40,11 +40,10 @@ __kernel void gl_ggml_matvec(
     uint r    = get_group_id(1);
     uint sk   = get_group_id(2);
     uint sg   = get_sub_group_id();       // 0..7
-    uint lane = get_sub_group_local_id(); // 0..15
-    uint tid  = sg * 16u + lane;          // 0..127
-
-    __local uint s_lut[SLM_LUT_WORDS];
-    ggml_load_lut(tid, 128u, tables_u32, s_lut);
+#if QTYPE == QT_IQ4_XS
+    __local half s_kv[16];
+    ggml_load_iq4xs_lut(sg * 16u + get_sub_group_local_id(), s_kv);
+#endif
 
     uint nb_tot   = K >> 8;
     uint nb_start = (sk * nb_tot) / split_k;
@@ -65,7 +64,12 @@ __kernel void gl_ggml_matvec(
         float acc = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
         for (uint nb = nb_start; nb < nb_end; ++nb) {
-            acc += ggml_dot_tile256(wt + (ulong)nb * TILE_BYTES, xr + (ulong)(nb << 7), tables_u32, s_lut);
+            acc += ggml_dot_tile256(
+                wt + (ulong)nb * TILE_BYTES, xr + (ulong)(nb << 7), tables_u32
+#if QTYPE == QT_IQ4_XS
+                , s_kv
+#endif
+            );
         }
         intel_sub_group_block_write(orow + nt * 16u, as_uint(acc));
     }

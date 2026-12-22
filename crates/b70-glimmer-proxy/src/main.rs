@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaos_ipc::{BULK_OFFSET, GuestState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 use glimmer_proto::{
-    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET, CMD_TRUNCATE,
-    GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
+    CMD_SET_SAMPLING, CMD_TRUNCATE, GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader, SamplingConfig,
 };
 use serde::Deserialize;
 
@@ -31,6 +31,67 @@ const DEFAULT_SHM: &str = "/dev/shm/chaos-b70-glimmer.ivshmem";
 const DEFAULT_BIND: &str = "[::]:8080";
 const UPLOAD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 const MODEL_ID: &str = "muse-glimmer-1.5-30b";
+const DEFAULT_MAX_GEN_TOKENS: usize = 65_536;
+const DEFAULT_MAX_THINKING_TOKENS: usize = 16_384;
+
+fn env_f32(key: &str, default: f32) -> f32 {
+    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn env_u32(key: &str, default: u32) -> u32 {
+    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Lightweight cycle detector + hard token backstop for reasoning (`to=self`) blocks.
+/// Detects exact repeating token cycles (period 1..=3 x12 repeats, or period 4..=64 x4 repeats)
+/// inside reasoning so degenerate loops stop within ~256 tokens without hurting legitimate thinking.
+struct ReasoningLoopGuard {
+    toks: Vec<u32>,
+    max_thinking_tokens: usize,
+}
+
+impl ReasoningLoopGuard {
+    fn new(max_thinking_tokens: usize) -> Self {
+        Self {
+            toks: Vec::new(),
+            max_thinking_tokens,
+        }
+    }
+
+    /// Record one reasoning token and return `Some(reason)` if a loop or thinking cap is hit.
+    fn push(&mut self, tok: u32) -> Option<&'static str> {
+        self.toks.push(tok);
+        let n = self.toks.len();
+        if self.max_thinking_tokens > 0 && n >= self.max_thinking_tokens {
+            return Some("thinking_token_limit");
+        }
+        // Short period (1..=3 tokens) repeating 12x consecutively
+        for p in 1..=3usize {
+            if n >= p * 12 {
+                let tail = &self.toks[n - p * 12..n];
+                let unit = &tail[p * 11..];
+                if tail.chunks_exact(p).all(|c| c == unit) {
+                    return Some("reasoning_short_cycle");
+                }
+            }
+        }
+        // General cycle (4..=64 tokens) repeating 4x consecutively
+        for p in 4..=64usize {
+            if n >= p * 4 {
+                let tail = &self.toks[n - p * 4..n];
+                let unit = &tail[p * 3..];
+                if tail.chunks_exact(p).all(|c| c == unit) {
+                    return Some("reasoning_repeat_cycle");
+                }
+            }
+        }
+        None
+    }
+}
 
 fn gpu_label_from_device_id(did: u32) -> &'static str {
     match did {
@@ -243,6 +304,19 @@ impl MappedShm {
         Ok((reused_len, tok, pos, dt_us))
     }
 
+    fn set_sampling(&mut self, cfg: SamplingConfig, reset_counts: bool) -> Result<(), String> {
+        let mut p = [0u8; 28];
+        p[0..4].copy_from_slice(&CMD_SET_SAMPLING.to_le_bytes());
+        p[4..8].copy_from_slice(&cfg.top_k.to_le_bytes());
+        p[8..12].copy_from_slice(&cfg.top_p.to_bits().to_le_bytes());
+        p[12..16].copy_from_slice(&cfg.min_p.to_bits().to_le_bytes());
+        p[16..20].copy_from_slice(&cfg.presence_penalty.to_bits().to_le_bytes());
+        p[20..24].copy_from_slice(&cfg.frequency_penalty.to_bits().to_le_bytes());
+        p[24..28].copy_from_slice(&(u32::from(reset_counts)).to_le_bytes());
+        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        Ok(())
+    }
+
     fn prefill(
         &mut self,
         tokens: &[u32],
@@ -378,6 +452,16 @@ struct ChatReq {
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
@@ -519,9 +603,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                     return;
                 }
             };
-            let enable_thinking = matches!(
-                req.reasoning_effort.as_deref(),
-                Some("medium") | Some("high") | Some("xhigh")
+            // Official Muse Glimmer 1.5 prompting spec: reasoning is always enabled across
+            // `low` (8), `medium` (32), `high` (256), and `xhigh` (512, default).
+            let default_effort = env::var("CHAOS_DEFAULT_REASONING_EFFORT")
+                .unwrap_or_else(|_| "xhigh".to_string());
+            let effort = req
+                .reasoning_effort
+                .as_deref()
+                .unwrap_or(default_effort.as_str());
+            let enable_thinking = !matches!(
+                effort.to_ascii_lowercase().as_str(),
+                "none" | "off"
             );
             let (prompt_tokens, initial_recipient) = state.tok.encode_chat_full(
                 &req.messages,
@@ -529,12 +621,25 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 req.tool_choice.as_ref(),
                 req.response_format.as_ref(),
                 enable_thinking,
-                req.reasoning_effort.as_deref(),
+                Some(effort),
             );
             let schemas = ToolSchemaIndex::from_tools(req.tools.as_deref());
             let stop_seqs = extract_stop_sequences(req.stop.as_ref());
-            let temp = req.temperature.unwrap_or(0.0);
+            // Official Muse Glimmer 1.5 defaults: temp=1.0, top_p=0.95, top_k=64, presence_penalty=0.0.
+            // Clients can override any field per-request; `temperature: 0.0` forces deterministic greedy.
+            let default_temp = env_f32("CHAOS_DEFAULT_TEMPERATURE", 1.0);
+            let default_top_p = env_f32("CHAOS_DEFAULT_TOP_P", 0.95);
+            let default_top_k = env_u32("CHAOS_DEFAULT_TOP_K", 64);
+            let default_min_p = env_f32("CHAOS_DEFAULT_MIN_P", 0.0);
+            let temp = req.temperature.unwrap_or(default_temp);
             let inv_temp = if temp > 1e-4 { 1.0 / temp } else { 0.0 };
+            let sampling = SamplingConfig {
+                top_k: req.top_k.unwrap_or(default_top_k).min(64),
+                top_p: req.top_p.unwrap_or(default_top_p).clamp(0.0, 1.0),
+                min_p: req.min_p.unwrap_or(default_min_p).clamp(0.0, 1.0),
+                presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+                frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+            };
             let now_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -543,6 +648,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let mut shm = state.shm.lock().unwrap();
             let t_start = Instant::now();
+            if let Err(e) = shm.set_sampling(sampling, true) {
+                send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
+                return;
+            }
             let (cached_len, cur_tok, _, pf_us) = match shm.prefill_cached(&prompt_tokens, inv_temp, base_seed) {
                 Ok(r) => r,
                 Err(e) => {
@@ -556,11 +665,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let cmpl_id = format!("chatcmpl-{created}-{:x}", now_ns & 0xFFFF);
+            let max_gen_cap = env_usize("CHAOS_MAX_GEN_TOKENS", DEFAULT_MAX_GEN_TOKENS).max(1);
             let max_tok = req
                 .max_completion_tokens
                 .or(req.max_tokens)
-                .unwrap_or(4096)
-                .clamp(1, 32_768);
+                .unwrap_or(8192)
+                .clamp(1, max_gen_cap);
+            let max_think_tok = env_usize("CHAOS_MAX_THINKING_TOKENS", DEFAULT_MAX_THINKING_TOKENS);
+            let mut loop_guard = ReasoningLoopGuard::new(max_think_tok);
             let include_usage = req
                 .stream_options
                 .as_ref()
@@ -711,6 +823,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                         let tb = state.tok.token_bytes(t);
                         parser.push_bytes(tb, &mut events);
                     }
+                    let prev_reasoning_len = reasoning_text.len();
                     emit_events(
                         &mut events,
                         &mut content_text,
@@ -720,6 +833,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                         &mut stopped,
                         &mut finish_reason,
                     );
+                    if !stopped && reasoning_text.len() > prev_reasoning_len
+                        && let Some(reason) = loop_guard.push(t)
+                    {
+                        eprintln!(
+                            "[proxy] reasoning loop guard triggered ({reason}) after {} reasoning tokens",
+                            loop_guard.toks.len()
+                        );
+                        finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
                     last_tok = t;
                     gen_count += 1;
                 }
@@ -728,8 +852,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 }
                 let rem = (max_tok - gen_count).min(16);
                 spec_steps += 1;
-                let seed = base_seed.wrapping_add((spec_steps as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                match shm.decode_spec(last_tok, inv_temp, seed, rem) {
+                match shm.decode_spec(last_tok, inv_temp, base_seed, rem) {
                     Ok((toks, _, _)) if !toks.is_empty() => pending = toks,
                     Ok(_) => break,
                     Err(e) => {
@@ -840,6 +963,13 @@ fn main() {
     let mut skip_upload = false;
     let mut no_spec = false;
     let mut bench_m: Option<u32> = None;
+    let mut cli_temp: f32 = 0.0;
+    let mut cli_top_p: f32 = 0.95;
+    let mut cli_top_k: u32 = 64;
+    let mut cli_min_p: f32 = 0.0;
+    let mut cli_pres_pen: f32 = 0.0;
+    let mut cli_freq_pen: f32 = 0.0;
+    let mut cli_seed: u64 = 1;
 
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
@@ -851,6 +981,13 @@ fn main() {
             "--prompt" => prompt = Some(args.next().expect("--prompt value")),
             "--prompt2" => prompt2 = Some(args.next().expect("--prompt2 value")),
             "--max-tokens" => max_tokens = args.next().expect("--max-tokens").parse().unwrap(),
+            "--temp" => cli_temp = args.next().expect("--temp").parse().unwrap(),
+            "--top-p" => cli_top_p = args.next().expect("--top-p").parse().unwrap(),
+            "--top-k" => cli_top_k = args.next().expect("--top-k").parse().unwrap(),
+            "--min-p" => cli_min_p = args.next().expect("--min-p").parse().unwrap(),
+            "--presence-penalty" => cli_pres_pen = args.next().expect("--presence-penalty").parse().unwrap(),
+            "--frequency-penalty" => cli_freq_pen = args.next().expect("--frequency-penalty").parse().unwrap(),
+            "--seed" => cli_seed = args.next().expect("--seed").parse().unwrap(),
             "--skip-upload" => skip_upload = true,
             "--no-spec" => no_spec = true,
             "--bench" => bench_m = Some(args.next().expect("--bench M value").parse().unwrap()),
@@ -887,16 +1024,25 @@ fn main() {
         let mut msgs = vec![("user".to_string(), p_text)];
         let mut turn = 0usize;
         let follow_up = prompt2;
+        let cli_inv_temp = if cli_temp > 1e-4 { 1.0 / cli_temp } else { 0.0 };
+        let cli_sampling = SamplingConfig {
+            top_k: cli_top_k.min(64),
+            top_p: cli_top_p.clamp(0.0, 1.0),
+            min_p: cli_min_p.clamp(0.0, 1.0),
+            presence_penalty: cli_pres_pen.clamp(-2.0, 2.0),
+            frequency_penalty: cli_freq_pen.clamp(-2.0, 2.0),
+        };
         loop {
             turn += 1;
             let ids = tok.encode_chat(&msgs, false, Some("none"));
             let t0 = Instant::now();
+            shm.set_sampling(cli_sampling, true).expect("set_sampling");
             let (cached_len, cur, _, pf_us) = if turn == 1 {
                 shm.reset().expect("reset");
-                let (c, p, u) = shm.prefill(&ids, 0.0, 1).expect("prefill");
+                let (c, p, u) = shm.prefill(&ids, cli_inv_temp, cli_seed).expect("prefill");
                 (0usize, c, p, u)
             } else {
-                shm.prefill_cached(&ids, 0.0, 1).expect("prefill_cached")
+                shm.prefill_cached(&ids, cli_inv_temp, cli_seed).expect("prefill_cached")
             };
             let delta_len = ids.len().saturating_sub(cached_len);
             eprintln!(
@@ -936,11 +1082,11 @@ fn main() {
                 }
                 n_steps += 1;
                 if no_spec {
-                    let (nxt, _, _) = shm.decode_step(last_tok, 0.0, n_steps as u64 + 1).expect("decode");
+                    let (nxt, _, _) = shm.decode_step(last_tok, cli_inv_temp, cli_seed).expect("decode");
                     pending = vec![nxt];
                 } else {
                     let rem = (max_tokens - n_dec).min(16);
-                    let (toks, _, _) = shm.decode_spec(last_tok, 0.0, n_steps as u64 + 1, rem).expect("decode_spec");
+                    let (toks, _, _) = shm.decode_spec(last_tok, cli_inv_temp, cli_seed, rem).expect("decode_spec");
                     pending = toks;
                 }
             }
@@ -979,5 +1125,44 @@ fn main() {
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);
         thread::spawn(move || handle_client(conn, st));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReasoningLoopGuard;
+
+    #[test]
+    fn reasoning_loop_guard_catches_cycles_and_allows_normal_thinking() {
+        let mut normal = ReasoningLoopGuard::new(16_384);
+        for i in 0..1000u32 {
+            assert_eq!(normal.push(i), None);
+        }
+
+        let mut cyc = ReasoningLoopGuard::new(16_384);
+        let phrase = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let mut triggered = None;
+        for rep in 0..5 {
+            for &t in &phrase {
+                if let Some(r) = cyc.push(t) {
+                    triggered = Some((rep, r));
+                    break;
+                }
+            }
+            if triggered.is_some() {
+                break;
+            }
+        }
+        assert_eq!(triggered, Some((3, "reasoning_repeat_cycle")));
+
+        let mut capped = ReasoningLoopGuard::new(32);
+        let mut hit = None;
+        for i in 0..40u32 {
+            if let Some(r) = capped.push(i) {
+                hit = Some((i, r));
+                break;
+            }
+        }
+        assert_eq!(hit, Some((31, "thinking_token_limit")));
     }
 }

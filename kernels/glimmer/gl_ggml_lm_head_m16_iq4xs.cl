@@ -57,9 +57,10 @@ __kernel void gl_ggml_lm_head_m16_iq4xs(
     uint lane = get_sub_group_local_id(); // 0..15
     uint tid  = sg * 16u + lane;
 
-    __local uint  s_lut[SLM_LUT_WORDS];
+    __local half  s_kv[16];
     __local float s_tile[4 * 256];
-    ggml_load_lut(tid, 256u, tables_u32, s_lut);
+    ggml_load_iq4xs_lut(tid, s_kv);
+    (void)tables_u32;
 
     uint v_tiles = vocab_size >> 4;
     uint nb_tot  = K >> 8;
@@ -81,9 +82,63 @@ __kernel void gl_ggml_lm_head_m16_iq4xs(
 
     __attribute__((opencl_unroll_hint(1)))
     for (uint nb = 0u; nb < nb_tot; ++nb) {
-        int kx = (int)(nb << 8);
-        ggml_dpas_tile256(wt0 + (ulong)nb * TILE_BYTES, x_f16, xb, m_i, 0, kx, tables_u32, s_lut, &c00, &c01);
-        ggml_dpas_tile256(wt1 + (ulong)nb * TILE_BYTES, x_f16, xb, m_i, 0, kx, tables_u32, s_lut, &c10, &c11);
+        int kx_base = (int)(nb << 8);
+        __global const uint *wp0 = (__global const uint *)(wt0 + (ulong)nb * TILE_BYTES);
+        __global const uint *wp1 = (__global const uint *)(wt1 + (ulong)nb * TILE_BYTES);
+        uint2 hdr0 = intel_sub_group_block_read2(wp0);
+        uint2 hdr1 = intel_sub_group_block_read2(wp1);
+        float d0 = (float)as_half((ushort)(hdr0.s0 & 0xFFFFu));
+        uint sh0 = hdr0.s0 >> 16, sl0 = hdr0.s1;
+        float d1 = (float)as_half((ushort)(hdr1.s0 & 0xFFFFu));
+        uint sh1 = hdr1.s0 >> 16, sl1 = hdr1.s1;
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            ushort ab0[16], ab1[16];
+            int kx = kx_base + (int)(ib * 32u);
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx, 0), ab0);
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx, 8), ab1);
+            short8 a00 = as_short8(vload8(0, &ab0[0])), a01 = as_short8(vload8(0, &ab0[8]));
+            short8 a10 = as_short8(vload8(0, &ab1[0])), a11 = as_short8(vload8(0, &ab1[8]));
+
+            int ls0 = (int)(((sl0 >> (4u * ib)) & 0xFu) | (((sh0 >> (2u * ib)) & 3u) << 4)) - 32;
+            half dl0 = (half)(d0 * (float)ls0);
+            uint4 qw0 = intel_sub_group_block_read4(wp0 + (2u + ib * 4u) * 16u);
+            uint w0[4] = { qw0.s0, qw0.s1, qw0.s2, qw0.s3 };
+            int b0a[8], b1a[8];
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                uint q = w0[k];
+                b0a[k*2+0] = as_int((half2)(s_kv[ q        & 0xFu] * dl0, s_kv[(q >>  8) & 0xFu] * dl0));
+                b0a[k*2+1] = as_int((half2)(s_kv[(q >> 16) & 0xFu] * dl0, s_kv[(q >> 24) & 0xFu] * dl0));
+                b1a[k*2+0] = as_int((half2)(s_kv[(q >>  4) & 0xFu] * dl0, s_kv[(q >> 12) & 0xFu] * dl0));
+                b1a[k*2+1] = as_int((half2)(s_kv[(q >> 20) & 0xFu] * dl0, s_kv[(q >> 28) & 0xFu] * dl0));
+            }
+            int8 b0_0 = (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]);
+            int8 b1_0 = (int8)(b1a[0], b1a[1], b1a[2], b1a[3], b1a[4], b1a[5], b1a[6], b1a[7]);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a00, b0_0, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a10, b0_0, c01);
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a01, b1_0, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a11, b1_0, c01);
+
+            int ls1 = (int)(((sl1 >> (4u * ib)) & 0xFu) | (((sh1 >> (2u * ib)) & 3u) << 4)) - 32;
+            half dl1 = (half)(d1 * (float)ls1);
+            uint4 qw1 = intel_sub_group_block_read4(wp1 + (2u + ib * 4u) * 16u);
+            uint w1[4] = { qw1.s0, qw1.s1, qw1.s2, qw1.s3 };
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                uint q = w1[k];
+                b0a[k*2+0] = as_int((half2)(s_kv[ q        & 0xFu] * dl1, s_kv[(q >>  8) & 0xFu] * dl1));
+                b0a[k*2+1] = as_int((half2)(s_kv[(q >> 16) & 0xFu] * dl1, s_kv[(q >> 24) & 0xFu] * dl1));
+                b1a[k*2+0] = as_int((half2)(s_kv[(q >>  4) & 0xFu] * dl1, s_kv[(q >> 12) & 0xFu] * dl1));
+                b1a[k*2+1] = as_int((half2)(s_kv[(q >> 20) & 0xFu] * dl1, s_kv[(q >> 28) & 0xFu] * dl1));
+            }
+            int8 b0_1 = (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]);
+            int8 b1_1 = (int8)(b1a[0], b1a[1], b1a[2], b1a[3], b1a[4], b1a[5], b1a[6], b1a[7]);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a00, b0_1, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a10, b0_1, c11);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a01, b1_1, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a11, b1_1, c11);
+        }
     }
 
     uint col0 = n_base + tid;

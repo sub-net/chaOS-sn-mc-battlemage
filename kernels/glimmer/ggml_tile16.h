@@ -83,23 +83,18 @@
   #define TABLE_FP16_U32_OFF  8704u
 #endif
 
-static inline void ggml_load_lut(
-    uint tid, uint n_threads, __global const uint *tables_u32, __local uint *s_lut
-) {
 #if QTYPE == QT_IQ4_XS
+static inline void ggml_load_iq4xs_lut(uint tid, __local half *s_kv) {
     if (tid < 16u) {
         int v = (tid == 0u) ? -127 : (tid == 1u) ? -104 : (tid == 2u) ? -83 : (tid == 3u) ? -65 :
                 (tid == 4u) ?  -49 : (tid == 5u) ?  -35 : (tid == 6u) ? -22 : (tid == 7u) ? -10 :
                 (tid == 8u) ?    1 : (tid == 9u) ?   13 : (tid == 10u) ? 25 : (tid == 11u) ? 38 :
                 (tid == 12u) ?  53 : (tid == 13u) ?  69 : (tid == 14u) ? 89 : 113;
-        s_lut[tid] = as_uint((float)v);
+        s_kv[tid] = (half)v;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    (void)n_threads; (void)tables_u32;
-#else
-    (void)tid; (void)n_threads; (void)tables_u32; (void)s_lut;
-#endif
 }
+#endif
 
 static inline uint ggml_ksign(uint s7) {
     return s7 | ((popcount(s7) & 1u) << 7);
@@ -162,11 +157,13 @@ static inline int4 pack_h8_signed_h2(uint4 w, uint sg, half sc) {
 static inline float ggml_dot_tile256(
     __global const uchar *tile_ptr,
     __global const uint *xp_u32,
-    __global const uint *tables_u32,
-    __local const uint *s_lut
+    __global const uint *tables_u32
+#if QTYPE == QT_IQ4_XS
+    , __local const half *kv
+#endif
 ) {
     __global const uint *wp = (__global const uint *)tile_ptr;
-    (void)tables_u32; (void)s_lut;
+    (void)tables_u32;
     float acc = 0.0f;
 
 #if QTYPE == QT_Q8_0
@@ -179,16 +176,15 @@ static inline float ggml_dot_tile256(
     for (uint ib = 0u; ib < 8u; ++ib) {
         uint8 qw = intel_sub_group_block_read8(wp + (4u + ib * 8u) * 16u);
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
-        float sub = 0.0f;
+        half2 sub = (half2)(0.0h, 0.0h);
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             uint2 xu = vload2(0, xp_u32 + ib * 16u + j * 2u);
-            float2 x0 = f16_u32_to_f32x2(xu.s0);
-            float2 x1 = f16_u32_to_f32x2(xu.s1);
             char4 q4 = as_char4(w[j]);
-            sub = fma((float)q4.s0, x0.s0, fma((float)q4.s1, x0.s1, fma((float)q4.s2, x1.s0, fma((float)q4.s3, x1.s1, sub))));
+            sub = fma((half2)((half)q4.s0, (half)q4.s1), as_half2(xu.s0), sub);
+            sub = fma((half2)((half)q4.s2, (half)q4.s3), as_half2(xu.s1), sub);
         }
-        acc = fma(sub, ds[ib], acc);
+        acc = fma((float)sub.s0 + (float)sub.s1, ds[ib], acc);
     }
 
 #elif QTYPE == QT_Q4_K
@@ -211,22 +207,24 @@ static inline float ggml_dot_tile256(
         float d2 = d * (float)sc1, mm2 = dmin * (float)m1;
         uint8 qw = intel_sub_group_block_read8(wp + (4u + g * 8u) * 16u);
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
-        float sq1 = 0.0f, sx1 = 0.0f, sq2 = 0.0f, sx2 = 0.0f;
+        half2 sq1 = (half2)(0.0h, 0.0h), sx1 = (half2)(0.0h, 0.0h);
+        half2 sq2 = (half2)(0.0h, 0.0h), sx2 = (half2)(0.0h, 0.0h);
         #pragma unroll
         for (uint k = 0u; k < 8u; ++k) {
             uint2 xu1 = vload2(0, xp_u32 + g * 32u + k * 2u);
             uint2 xu2 = vload2(0, xp_u32 + g * 32u + 16u + k * 2u);
-            float2 a0 = f16_u32_to_f32x2(xu1.s0), a1 = f16_u32_to_f32x2(xu1.s1);
-            float2 b0 = f16_u32_to_f32x2(xu2.s0), b1 = f16_u32_to_f32x2(xu2.s1);
+            half2 a0 = as_half2(xu1.s0), a1 = as_half2(xu1.s1);
+            half2 b0 = as_half2(xu2.s0), b1 = as_half2(xu2.s1);
             uint q = w[k];
-            sq1 = fma((float)( q        & 0xFu), a0.s0, fma((float)((q >>  8) & 0xFu), a0.s1,
-                  fma((float)((q >> 16) & 0xFu), a1.s0, fma((float)((q >> 24) & 0xFu), a1.s1, sq1))));
-            sx1 += a0.s0 + a0.s1 + a1.s0 + a1.s1;
-            sq2 = fma((float)((q >>  4) & 0xFu), b0.s0, fma((float)((q >> 12) & 0xFu), b0.s1,
-                  fma((float)((q >> 20) & 0xFu), b1.s0, fma((float)((q >> 28) & 0xFu), b1.s1, sq2))));
-            sx2 += b0.s0 + b0.s1 + b1.s0 + b1.s1;
+            sq1 = fma((half2)((half)( q        & 0xFu), (half)((q >>  8) & 0xFu)), a0, sq1);
+            sq1 = fma((half2)((half)((q >> 16) & 0xFu), (half)((q >> 24) & 0xFu)), a1, sq1);
+            sx1 += a0 + a1;
+            sq2 = fma((half2)((half)((q >>  4) & 0xFu), (half)((q >> 12) & 0xFu)), b0, sq2);
+            sq2 = fma((half2)((half)((q >> 20) & 0xFu), (half)((q >> 28) & 0xFu)), b1, sq2);
+            sx2 += b0 + b1;
         }
-        acc = fma(d1, sq1, fma(-mm1, sx1, fma(d2, sq2, fma(-mm2, sx2, acc))));
+        acc = fma(d1, (float)sq1.s0 + (float)sq1.s1, fma(-mm1, (float)sx1.s0 + (float)sx1.s1,
+              fma(d2, (float)sq2.s0 + (float)sq2.s1, fma(-mm2, (float)sx2.s0 + (float)sx2.s1, acc))));
     }
 
 #elif QTYPE == QT_IQ4_XS
@@ -234,27 +232,24 @@ static inline float ggml_dot_tile256(
     float d = (float)as_half((ushort)(hdr.s0 & 0xFFFFu));
     uint sh = hdr.s0 >> 16;
     uint sl = hdr.s1;
-    __local const float *kv = (__local const float *)s_lut;
     __attribute__((opencl_unroll_hint(1)))
     for (uint ib = 0u; ib < 8u; ++ib) {
         int ls = (int)(((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4)) - 32;
         float dl = d * (float)ls;
         uint4 qw = intel_sub_group_block_read4(wp + (2u + ib * 4u) * 16u);
         uint w[4] = { qw.s0, qw.s1, qw.s2, qw.s3 };
-        float sub = 0.0f;
+        half2 sub = (half2)(0.0h, 0.0h);
         #pragma unroll
         for (uint k = 0u; k < 4u; ++k) {
             uint2 xu1 = vload2(0, xp_u32 + ib * 16u + k * 2u);
             uint2 xu2 = vload2(0, xp_u32 + ib * 16u + 8u + k * 2u);
-            float2 a0 = f16_u32_to_f32x2(xu1.s0), a1 = f16_u32_to_f32x2(xu1.s1);
-            float2 b0 = f16_u32_to_f32x2(xu2.s0), b1 = f16_u32_to_f32x2(xu2.s1);
             uint q = w[k];
-            sub = fma(kv[ q        & 0xFu], a0.s0, fma(kv[(q >>  8) & 0xFu], a0.s1,
-                  fma(kv[(q >> 16) & 0xFu], a1.s0, fma(kv[(q >> 24) & 0xFu], a1.s1, sub))));
-            sub = fma(kv[(q >>  4) & 0xFu], b0.s0, fma(kv[(q >> 12) & 0xFu], b0.s1,
-                  fma(kv[(q >> 20) & 0xFu], b1.s0, fma(kv[(q >> 28) & 0xFu], b1.s1, sub))));
+            sub = fma((half2)(kv[ q        & 0xFu], kv[(q >>  8) & 0xFu]), as_half2(xu1.s0), sub);
+            sub = fma((half2)(kv[(q >> 16) & 0xFu], kv[(q >> 24) & 0xFu]), as_half2(xu1.s1), sub);
+            sub = fma((half2)(kv[(q >>  4) & 0xFu], kv[(q >> 12) & 0xFu]), as_half2(xu2.s0), sub);
+            sub = fma((half2)(kv[(q >> 20) & 0xFu], kv[(q >> 28) & 0xFu]), as_half2(xu2.s1), sub);
         }
-        acc = fma(dl, sub, acc);
+        acc = fma(dl, (float)sub.s0 + (float)sub.s1, acc);
     }
 
 #elif QTYPE == QT_IQ3_S
@@ -300,28 +295,28 @@ static inline float ggml_dot_tile256(
     for (uint n = 0u; n < 2u; ++n) {
         uint8 q_all = intel_sub_group_block_read8(wp + (8u + n * 8u) * 16u);
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
+        #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
             uint shift = j * 2u;
-            uint m = 1u << (n * 4u + j);
+            uint h_shift = n * 4u + j;
+            #pragma unroll
             for (uint half16 = 0u; half16 < 2u; ++half16) {
                 uint is = n * 8u + j * 2u + half16;
                 int sv = (int)((aux[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu) - 32;
                 float dl = d * (float)sv;
-                float sub = 0.0f;
+                half2 sub = (half2)(0.0h, 0.0h);
                 #pragma unroll
                 for (uint w = 0u; w < 4u; ++w) {
-                    uint qv = qw[half16 * 4u + w];
-                    uint hv = hmw[half16 * 4u + w];
+                    uint qs  = (qw[half16 * 4u + w] >> shift) & 0x03030303u;
+                    uint hm4 = (~(hmw[half16 * 4u + w] >> h_shift)) & 0x01010101u;
                     uint2 xu = vload2(0, xp_u32 + (n * 64u + j * 16u + half16 * 8u) + w * 2u);
-                    float2 x0 = f16_u32_to_f32x2(xu.s0);
-                    float2 x1 = f16_u32_to_f32x2(xu.s1);
-                    float v0 = (float)((int)(( qv        >> shift) & 3u) - ((hv & (m <<  0)) ? 0 : 4));
-                    float v1 = (float)((int)(((qv >>  8) >> shift) & 3u) - ((hv & (m <<  8)) ? 0 : 4));
-                    float v2 = (float)((int)(((qv >> 16) >> shift) & 3u) - ((hv & (m << 16)) ? 0 : 4));
-                    float v3 = (float)((int)(((qv >> 24) >> shift) & 3u) - ((hv & (m << 24)) ? 0 : 4));
-                    sub = fma(v0, x0.s0, fma(v1, x0.s1, fma(v2, x1.s0, fma(v3, x1.s1, sub))));
+                    half2 v01 = (half2)((half)((int)( qs        & 3u) - (int)(( hm4        & 1u) << 2)),
+                                        (half)((int)((qs >>  8) & 3u) - (int)(((hm4 >>  8) & 1u) << 2)));
+                    half2 v23 = (half2)((half)((int)((qs >> 16) & 3u) - (int)(((hm4 >> 16) & 1u) << 2)),
+                                        (half)((int)((qs >> 24) & 3u) - (int)(((hm4 >> 24) & 1u) << 2)));
+                    sub = fma(v01, as_half2(xu.s0), fma(v23, as_half2(xu.s1), sub));
                 }
-                acc = fma(dl, sub, acc);
+                acc = fma(dl, (float)sub.s0 + (float)sub.s1, acc);
             }
         }
     }
@@ -360,27 +355,26 @@ static inline float ggml_dot_tile256(
     for (uint n = 0u; n < 2u; ++n) {
         uint8 q_all = intel_sub_group_block_read8(wp + (4u + n * 8u) * 16u);
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
+        #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
             uint shift = j * 2u;
+            #pragma unroll
             for (uint half16 = 0u; half16 < 2u; ++half16) {
                 uint is = n * 8u + j * 2u + half16;
                 uint sc = (scw[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu;
                 float dl = d * (float)(sc & 0xFu);
                 float ml = dmin * (float)(sc >> 4);
-                float sq = 0.0f, sx = 0.0f;
+                half2 sq = (half2)(0.0h, 0.0h), sx = (half2)(0.0h, 0.0h);
                 #pragma unroll
                 for (uint w = 0u; w < 4u; ++w) {
-                    uint qv = qw[half16 * 4u + w];
+                    uint qs = (qw[half16 * 4u + w] >> shift) & 0x03030303u;
                     uint2 xu = vload2(0, xp_u32 + (n * 64u + j * 16u + half16 * 8u) + w * 2u);
-                    float2 x0 = f16_u32_to_f32x2(xu.s0);
-                    float2 x1 = f16_u32_to_f32x2(xu.s1);
-                    sq = fma((float)(( qv        >> shift) & 3u), x0.s0,
-                         fma((float)(((qv >>  8) >> shift) & 3u), x0.s1,
-                         fma((float)(((qv >> 16) >> shift) & 3u), x1.s0,
-                         fma((float)(((qv >> 24) >> shift) & 3u), x1.s1, sq))));
-                    sx += x0.s0 + x0.s1 + x1.s0 + x1.s1;
+                    half2 x0 = as_half2(xu.s0), x1 = as_half2(xu.s1);
+                    sq = fma((half2)((half)( qs        & 3u), (half)((qs >>  8) & 3u)), x0, sq);
+                    sq = fma((half2)((half)((qs >> 16) & 3u), (half)((qs >> 24) & 3u)), x1, sq);
+                    sx += x0 + x1;
                 }
-                acc = fma(dl, sq, fma(-ml, sx, acc));
+                acc = fma(dl, (float)sq.s0 + (float)sq.s1, fma(-ml, (float)sx.s0 + (float)sx.s1, acc));
             }
         }
     }
@@ -451,7 +445,7 @@ static inline float ggml_dot_tile256(
     for (uint ib = 0u; ib < 4u; ++ib) {
         uint4 qw = intel_sub_group_block_read4(wp + (2u + ib * 4u) * 16u);
         uint w[4] = { qw.s0, qw.s1, qw.s2, qw.s3 };
-        float sub = 0.0f;
+        half2 sub = (half2)(0.0h, 0.0h);
         #pragma unroll
         for (uint k = 0u; k < 4u; ++k) {
             uint q = w[k];
@@ -460,13 +454,12 @@ static inline float ggml_dot_tile256(
             uint xu[8] = { u0.s0, u0.s1, u0.s2, u0.s3, u1.s0, u1.s1, u1.s2, u1.s3 };
             #pragma unroll
             for (uint p = 0u; p < 8u; ++p) {
-                float2 x = f16_u32_to_f32x2(xu[p]);
-                float v0 = (float)((int)((q >> (4u * p))      & 3u) - 1);
-                float v1 = (float)((int)((q >> (4u * p + 2u)) & 3u) - 1);
-                sub = fma(v0, x.s0, fma(v1, x.s1, sub));
+                half2 v = (half2)((half)((int)((q >> (4u * p)) & 3u) - 1),
+                                  (half)((int)((q >> (4u * p + 2u)) & 3u) - 1));
+                sub = fma(v, as_half2(xu[p]), sub);
             }
         }
-        acc = fma(ds[ib], sub, acc);
+        acc = fma(ds[ib], (float)sub.s0 + (float)sub.s1, acc);
     }
 
 #elif QTYPE == QT_IQ2_XXS
@@ -614,12 +607,14 @@ static inline void ggml_dpas_tile256(
     __global const ushort *x_f16,
     int xb, int m_i, int m_base, int kx_base,
     __global const uint *tables_u32,
-    __local const uint *s_lut,
+#if QTYPE == QT_IQ4_XS
+    __local const half *kv,
+#endif
     float8 *c0_io, float8 *c1_io, float8 *c2_io, float8 *c3_io,
     float8 *c4_io, float8 *c5_io, float8 *c6_io, float8 *c7_io
 ) {
     __global const uint *wp = (__global const uint *)tile_ptr;
-    (void)tables_u32; (void)s_lut;
+    (void)tables_u32;
     float8 c0 = *c0_io, c1 = *c1_io, c2 = *c2_io, c3 = *c3_io;
     float8 c4 = *c4_io, c5 = *c5_io, c6 = *c6_io, c7 = *c7_io;
 #else
@@ -638,11 +633,13 @@ static inline void ggml_dpas_tile256(
     __global const ushort *x_f16,
     int xb, int m_i, int m_base, int kx_base,
     __global const uint *tables_u32,
-    __local const uint *s_lut,
+#if QTYPE == QT_IQ4_XS
+    __local const half *kv,
+#endif
     float8 *c0_io, float8 *c1_io
 ) {
     __global const uint *wp = (__global const uint *)tile_ptr;
-    (void)tables_u32; (void)s_lut;
+    (void)tables_u32;
     float8 c0 = *c0_io, c1 = *c1_io;
 #endif
 
@@ -715,7 +712,6 @@ static inline void ggml_dpas_tile256(
     float d = (float)as_half((ushort)(hdr.s0 & 0xFFFFu));
     uint sh = hdr.s0 >> 16;
     uint sl = hdr.s1;
-    __local const float *kv = (__local const float *)s_lut;
     __attribute__((opencl_unroll_hint(1)))
     for (uint ib = 0u; ib < 8u; ++ib) {
         int ls = (int)(((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4)) - 32;
@@ -726,10 +722,10 @@ static inline void ggml_dpas_tile256(
         #pragma unroll
         for (uint k = 0u; k < 4u; ++k) {
             uint q = w[k];
-            b0a[k*2+0] = as_int((half2)((half)kv[ q        & 0xFu] * dl, (half)kv[(q >>  8) & 0xFu] * dl));
-            b0a[k*2+1] = as_int((half2)((half)kv[(q >> 16) & 0xFu] * dl, (half)kv[(q >> 24) & 0xFu] * dl));
-            b1a[k*2+0] = as_int((half2)((half)kv[(q >>  4) & 0xFu] * dl, (half)kv[(q >> 12) & 0xFu] * dl));
-            b1a[k*2+1] = as_int((half2)((half)kv[(q >> 20) & 0xFu] * dl, (half)kv[(q >> 28) & 0xFu] * dl));
+            b0a[k*2+0] = as_int((half2)(kv[ q        & 0xFu] * dl, kv[(q >>  8) & 0xFu] * dl));
+            b0a[k*2+1] = as_int((half2)(kv[(q >> 16) & 0xFu] * dl, kv[(q >> 24) & 0xFu] * dl));
+            b1a[k*2+0] = as_int((half2)(kv[(q >>  4) & 0xFu] * dl, kv[(q >> 12) & 0xFu] * dl));
+            b1a[k*2+1] = as_int((half2)(kv[(q >> 20) & 0xFu] * dl, kv[(q >> 28) & 0xFu] * dl));
         }
         DPAS_PAIR32(kx_base + (int)(ib * 32u),
             (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]),
@@ -779,22 +775,25 @@ static inline void ggml_dpas_tile256(
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
         for (uint j = 0u; j < 4u; ++j) {
             uint shift = j * 2u;
-            uint m = 1u << (n * 4u + j);
+            uint h_shift = n * 4u + j;
             uint is0 = n * 8u + j * 2u, is1 = is0 + 1u;
             half dl0 = (half)(d * (float)((int)ggml_u32x4_byte(aux0, aux1, aux2, aux3, is0) - 32));
             half dl1 = (half)(d * (float)((int)ggml_u32x4_byte(aux0, aux1, aux2, aux3, is1) - 32));
             int b0a[8], b1a[8];
             #pragma unroll
             for (uint w = 0u; w < 4u; ++w) {
-                uint q0 = qw[w], h0 = hmw[w], q1 = qw[w + 4u], h1 = hmw[w + 4u];
-                b0a[w*2+0] = as_int((half2)((half)((int)(( q0        >> shift) & 3u) - ((h0 & (m <<  0)) ? 0 : 4)) * dl0,
-                                            (half)((int)(((q0 >>  8) >> shift) & 3u) - ((h0 & (m <<  8)) ? 0 : 4)) * dl0));
-                b0a[w*2+1] = as_int((half2)((half)((int)(((q0 >> 16) >> shift) & 3u) - ((h0 & (m << 16)) ? 0 : 4)) * dl0,
-                                            (half)((int)(((q0 >> 24) >> shift) & 3u) - ((h0 & (m << 24)) ? 0 : 4)) * dl0));
-                b1a[w*2+0] = as_int((half2)((half)((int)(( q1        >> shift) & 3u) - ((h1 & (m <<  0)) ? 0 : 4)) * dl1,
-                                            (half)((int)(((q1 >>  8) >> shift) & 3u) - ((h1 & (m <<  8)) ? 0 : 4)) * dl1));
-                b1a[w*2+1] = as_int((half2)((half)((int)(((q1 >> 16) >> shift) & 3u) - ((h1 & (m << 16)) ? 0 : 4)) * dl1,
-                                            (half)((int)(((q1 >> 24) >> shift) & 3u) - ((h1 & (m << 24)) ? 0 : 4)) * dl1));
+                uint qs0 = (qw[w] >> shift) & 0x03030303u;
+                uint hm0 = (~(hmw[w] >> h_shift)) & 0x01010101u;
+                uint qs1 = (qw[w + 4u] >> shift) & 0x03030303u;
+                uint hm1 = (~(hmw[w + 4u] >> h_shift)) & 0x01010101u;
+                b0a[w*2+0] = as_int((half2)((half)((int)( qs0        & 3u) - (int)(( hm0        & 1u) << 2)) * dl0,
+                                            (half)((int)((qs0 >>  8) & 3u) - (int)(((hm0 >>  8) & 1u) << 2)) * dl0));
+                b0a[w*2+1] = as_int((half2)((half)((int)((qs0 >> 16) & 3u) - (int)(((hm0 >> 16) & 1u) << 2)) * dl0,
+                                            (half)((int)((qs0 >> 24) & 3u) - (int)(((hm0 >> 24) & 1u) << 2)) * dl0));
+                b1a[w*2+0] = as_int((half2)((half)((int)( qs1        & 3u) - (int)(( hm1        & 1u) << 2)) * dl1,
+                                            (half)((int)((qs1 >>  8) & 3u) - (int)(((hm1 >>  8) & 1u) << 2)) * dl1));
+                b1a[w*2+1] = as_int((half2)((half)((int)((qs1 >> 16) & 3u) - (int)(((hm1 >> 16) & 1u) << 2)) * dl1,
+                                            (half)((int)((qs1 >> 24) & 3u) - (int)(((hm1 >> 24) & 1u) << 2)) * dl1));
             }
             DPAS_PAIR32(kx_base + (int)(n * 128u + j * 32u),
                 (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]),

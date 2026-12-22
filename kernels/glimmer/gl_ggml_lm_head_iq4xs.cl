@@ -67,10 +67,10 @@ __kernel void gl_ggml_lm_head_iq4xs(
     uint lane = get_sub_group_local_id(); // 0..15
     uint tid  = sg * 16u + lane;          // 0..255
 
-    __local uint s_lut[SLM_LUT_WORDS];
+    __local half  s_kv[16];
     __local float s_v[16];
     __local uint  s_i[16];
-    ggml_load_lut(tid, 256u, tables_u32, s_lut);
+    ggml_load_iq4xs_lut(tid, s_kv);
 
     uint v_tiles = vocab_size >> 4;
     uint nb_tot  = hidden_size >> 8;
@@ -85,7 +85,7 @@ __kernel void gl_ggml_lm_head_iq4xs(
         float acc = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
         for (uint nb = 0u; nb < nb_tot; ++nb) {
-            acc += ggml_dot_tile256(wt + (ulong)nb * TILE_BYTES, x_u32 + (ulong)(nb << 7), tables_u32, s_lut);
+            acc += ggml_dot_tile256(wt + (ulong)nb * TILE_BYTES, x_u32 + (ulong)(nb << 7), tables_u32, s_kv);
         }
         uint row = nt * 16u + lane;
         float v = (inv_temp == 0.0f) ? acc : score_logit(acc, row, out_mult, softcap, inv_temp, seed);
