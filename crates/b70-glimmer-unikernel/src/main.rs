@@ -246,9 +246,9 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
                 l1_uncached: false,
                 slm_bytes: 0,
                 num_barriers_enc: 0,
-                threads_per_tg: 1,
+                threads_per_tg: 8,
                 max_threads: 2047,
-                local_size: [16, 1, 1],
+                local_size: [128, 1, 1],
             },
         ),
         (
@@ -608,7 +608,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.19.0-muse-glimmer-1shot-chain";
+    const VERSION: &'static str = "0.21.0-muse-glimmer-256n-pc";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");

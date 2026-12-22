@@ -1,20 +1,21 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Multi-Row Split-K GQA Reduce + Fused Sigmoid Gate + Optional FP16 Out.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 8-SG Multi-Row Split-K GQA Reduce + Fused Gate + FP16 Out.
  *
- * Reduces `n_splits` partials from `gl_gqa_splitk_part.cl` (`B=1`, FP32) OR `gl_gqa_m16_xmx.cl` (`B=1..16`, FP16)
- * and multiplies by `sigmoid(qkvg[r, 4608 + qh*128 + d])`.
+ * Packs 8 Q-heads per WG (`local = (128, 1, 1)` -> `64` WGs = 1 single wave on B70 instead of `512` 1-SG WGs!).
+ * Reduces `n_splits` partials from `gl_gqa_splitk_part.cl`, `gl_gqa_m16_xmx.cl`, or `gl_df_window_gqa.cl`
+ * and optionally multiplies by `sigmoid(qkvg[r, 4608 + qh*128 + d])` (skipped when bit 30 `no_gate` is set).
  *
- * Launch grid: groups_x = 32, groups_y = B, groups_z = 1, local = (16, 1, 1) (128-GRF, 0 B spill).
+ * Launch grid: groups_x = 4 (32 Q-heads / 8), groups_y = B, groups_z = 1, local = (128, 1, 1) (128-GRF, 0 B spill).
  * Descriptor (`__global const ulong *desc`, 4 x u64):
  *   desc[0]: attn_out_ptr (float [B, 4096] or ushort [B, 4096] if out_is_f16)
  *   desc[1]: part_in_ptr  (float)
- *   desc[2]: qkvg_in_ptr  (float [B, 8704])
- *   desc[3]: (ulong)(n_splits | (out_is_f16 << 31)) | ((ulong)B << 32)  (B == 0 -> B = 1)
+ *   desc[2]: qkvg_in_ptr  (float [B, 8704], ignored if no_gate)
+ *   desc[3]: (ulong)(n_splits | (no_gate << 30) | (out_is_f16 << 31)) | ((ulong)B << 32)  (B == 0 -> B = 1)
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void gl_gqa_reduce_gate(
     __global const ulong * restrict desc
 ) {
@@ -29,7 +30,7 @@ __kernel void gl_gqa_reduce_gate(
     uint out_is_f16                 = flags >> 31;
     uint B                          = (B_raw > 0u) ? B_raw : 1u;
 
-    uint qh = get_group_id(0);
+    uint qh = get_group_id(0) * 8u + get_sub_group_id(); // 0..31
     uint r  = get_group_id(1);
     if (qh >= 32u || r >= B) return;
 
@@ -64,7 +65,6 @@ __kernel void gl_gqa_reduce_gate(
 
     float8 out_v = norm_o;
     if (no_gate == 0u) {
-        // Fused sigmoid(gate) multiply (`gate` starts at offset 4096 + 512 = 4608 in QKVG).
         uint8 g_raw = intel_sub_group_block_read8(
             (__global const uint *)(qkvg_in + (ulong)r * 8704ul + 4608ul + (ulong)qh * 128ul)
         );

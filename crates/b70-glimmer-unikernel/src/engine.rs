@@ -132,7 +132,7 @@ fn push_linear_f16_sk(
     split_k: u32,
 ) -> Result<(), CcsError> {
     if m <= 2 {
-        let grid_x = ceil_div(n, 128);
+        let grid_x = ceil_div(n, 256);
         let desc = [
             out_va,
             x_f16_va,
@@ -164,7 +164,10 @@ fn push_linear_f16_sk(
         } else {
             gpu.push_op(kslot::NVFP4_GEMM_M16, [ceil_div(n, 128), split_k, 1], &desc)
         }
-    } else if n >= 8_192 && (n % 256) == 0 && (k / split_k) % 64 == 0 {
+    } else if (n >= 8_192 || (n >= 6_656 && k >= 16_384))
+        && (n % 256) == 0
+        && (k / split_k) % 64 == 0
+    {
         let desc = [
             out_va,
             x_f16_va,
@@ -349,7 +352,7 @@ fn push_target_body(
                 )?;
                 gpu.push_op(
                     kslot::GQA_REDUCE_GATE,
-                    [32, 1, 1],
+                    [4, 1, 1],
                     &[
                         scr_va(scratch::X_F16),
                         scr_va(scratch::GQA_PART),
@@ -391,7 +394,7 @@ fn push_target_body(
                 )?;
                 gpu.push_op(
                     kslot::GQA_REDUCE_GATE,
-                    [32, b, 1],
+                    [4, b, 1],
                     &[
                         scr_va(scratch::X_F16),
                         scr_va(scratch::GATE_UP),
@@ -458,7 +461,13 @@ fn push_target_body(
             ],
         )?;
 
-        let down_sk = if b >= 3 && b <= 16 { 6u32 } else { 3u32 };
+        let (down_sk, down_part_va) = if b <= 16 {
+            (6u32, scr_va(scratch::SPLIT_DELTA))
+        } else {
+            // Prefill uses fused `NVFP4_PREFILL_GATE_UP_SWIGLU -> FFN_ACT`, leaving the 20 MiB `GATE_UP`
+            // slot free for 4-way Split-K (`4 * 128 * 6656 * 4 = 13.0 MiB <= 20 MiB`, `104` 256N WGs!).
+            (4u32, scr_va(scratch::GATE_UP))
+        };
         if b <= 2 {
             let gu_grid = ceil_div(inter, 128);
             gpu.push_op(
@@ -475,7 +484,7 @@ fn push_target_body(
             )?;
             push_linear_f16_sk(
                 gpu,
-                scr_va(scratch::SPLIT_DELTA),
+                down_part_va,
                 scr_va(scratch::FFN_ACT),
                 l.w_down_data,
                 l.w_down_scale,
@@ -499,7 +508,7 @@ fn push_target_body(
             )?;
             push_linear_f16_sk(
                 gpu,
-                scr_va(scratch::SPLIT_DELTA),
+                down_part_va,
                 scr_va(scratch::FFN_ACT),
                 l.w_down_data,
                 l.w_down_scale,
@@ -525,7 +534,7 @@ fn push_target_body(
             )?;
             push_linear_f16_sk(
                 gpu,
-                scr_va(scratch::SPLIT_DELTA),
+                down_part_va,
                 scr_va(scratch::FFN_ACT),
                 l.w_down_data,
                 l.w_down_scale,
@@ -556,7 +565,7 @@ fn push_target_body(
             &[
                 scr_va(scratch::RES),
                 pre_dst_va,
-                scr_va(scratch::SPLIT_DELTA),
+                down_part_va,
                 wt_va(l.post_ffn_norm),
                 wt_va(next_norm_off),
                 pack_u32x2(h, write_pre),
@@ -925,7 +934,7 @@ fn push_df_draft_b16(
             )?;
             gpu.push_op(
                 kslot::GQA_REDUCE_GATE,
-                [32, b_df, 1],
+                [4, b_df, 1],
                 &[
                     scr_va(scratch::DF_ATTN_OUT),
                     scr_va(scratch::DF_GATE_UP),
@@ -1344,10 +1353,10 @@ pub fn bench_breakdown(
 
     let nvfp4_bytes = |n: u32, k: u32| -> u64 { ((n as u64) * (k as u64) * 9) / 16 };
 
-    measure(gpu, "dec_qkvg (sk4,8704)", nvfp4_bytes(qkvg_dim, h), 2 * (qkvg_dim as u64) * (h as u64), |g| {
+    measure(gpu, "dec_qkvg (256N,sk4)", nvfp4_bytes(qkvg_dim, h), 2 * (qkvg_dim as u64) * (h as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_qkvg_data, l.w_qkvg_scale, l.w_qkvg_s2, 1, qkvg_dim, h, 4)
     })?;
-    measure(gpu, "dec_wo   (sk4,6656)", nvfp4_bytes(h, q_dim), 2 * (h as u64) * (q_dim as u64), |g| {
+    measure(gpu, "dec_wo   (256N,sk4)", nvfp4_bytes(h, q_dim), 2 * (h as u64) * (q_dim as u64), |g| {
         push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_o_data, l.w_o_scale, l.w_o_s2, 1, h, q_dim, 4)
     })?;
     measure(gpu, "dec_gu_swiglu (39936)", nvfp4_bytes(gu_dim, h), 2 * (gu_dim as u64) * (h as u64), |g| {
@@ -1365,8 +1374,8 @@ pub fn bench_breakdown(
             ],
         )
     })?;
-    measure(gpu, "dec_down (sk3,19968)", nvfp4_bytes(h, inter), 2 * (h as u64) * (inter as u64), |g| {
-        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 1, h, inter, 3)
+    measure(gpu, "dec_down (256N,sk6)", nvfp4_bytes(h, inter), 2 * (h as u64) * (inter as u64), |g| {
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, 1, h, inter, 6)
     })?;
     measure(gpu, "dec_lm_head (202048)", nvfp4_bytes(hdr.vocab_size, h), 2 * (hdr.vocab_size as u64) * (h as u64), |g| {
         g.push_op(
@@ -1499,7 +1508,7 @@ pub fn bench_breakdown(
         )?;
         g.push_op(
             kslot::GQA_REDUCE_GATE,
-            [32, 16, 1],
+            [4, 16, 1],
             &[
                 scr_va(scratch::X_F16),
                 scr_va(scratch::GATE_UP),
@@ -1586,7 +1595,7 @@ pub fn bench_breakdown(
             )?;
             g.push_op(
                 kslot::GQA_REDUCE_GATE,
-                [32, 16, 1],
+                [4, 16, 1],
                 &[
                     scr_va(scratch::DF_ATTN_OUT),
                     scr_va(scratch::DF_GATE_UP),
@@ -1628,8 +1637,8 @@ pub fn bench_breakdown(
             ],
         )
     })?;
-    measure(gpu, "pf_down (sk3,M)", nvfp4_bytes(h, inter), 2 * (pm as u64) * (h as u64) * (inter as u64), |g| {
-        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, pm, h, inter, 3)
+    measure(gpu, "pf_down (256N,sk4)", nvfp4_bytes(h, inter), 2 * (pm as u64) * (h as u64) * (inter as u64), |g| {
+        push_linear_f16_sk(g, scr_va(scratch::GATE_UP), scr_va(scratch::FFN_ACT), l.w_down_data, l.w_down_scale, l.w_down_s2, pm, h, inter, 4)
     })?;
 
     Ok(())
