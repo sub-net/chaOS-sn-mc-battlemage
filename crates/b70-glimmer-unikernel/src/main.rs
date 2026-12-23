@@ -785,7 +785,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.25.0-muse-glimmer-rco-multislot";
+    const VERSION: &'static str = "0.26.0-muse-glimmer-rco-fp16magic";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
