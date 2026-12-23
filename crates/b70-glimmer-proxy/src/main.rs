@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,8 +32,32 @@ const DEFAULT_SHM: &str = "/dev/shm/chaos-b70-glimmer.ivshmem";
 const DEFAULT_BIND: &str = "[::]:8080";
 const UPLOAD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 const MODEL_ID: &str = "muse-glimmer-1.5-30b";
+const DEFAULT_MAX_TOKENS: usize = 16_384;
 const DEFAULT_MAX_GEN_TOKENS: usize = 65_536;
 const DEFAULT_MAX_THINKING_TOKENS: usize = 16_384;
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_seed() -> (u64, u64) {
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    // SplitMix64 mix so rapid back-to-back unseeded requests get distinct, high-entropy seeds.
+    let mut z = now_ns ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (seq, z.max(1))
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => default,
+    }
+}
 
 fn env_f32(key: &str, default: f32) -> f32 {
     env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -47,50 +71,120 @@ fn env_usize(key: &str, default: usize) -> usize {
     env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// Lightweight cycle detector + hard token backstop for reasoning (`to=self`) blocks.
-/// Detects exact repeating token cycles (period 1..=3 x12 repeats, or period 4..=64 x4 repeats)
-/// inside reasoning so degenerate loops stop within ~256 tokens without hurting legitimate thinking.
-struct ReasoningLoopGuard {
-    toks: Vec<u32>,
+/// Lightweight cycle + quasi-periodic loop detector and hard thinking backstop for both
+/// reasoning (`to=self`) and content (`to=user`/`to=commentary`) channels.
+/// Detects exact repeating cycles (period 1..=3 x12, period 4..=64 x4) AND quasi-periodic
+/// numbered/incrementing loops via 5-gram repetition ratio over a 256-token tail window.
+struct OutputLoopGuard {
+    reasoning_toks: Vec<u32>,
+    content_toks: Vec<u32>,
     max_thinking_tokens: usize,
+    detect_loops: bool,
 }
 
-impl ReasoningLoopGuard {
-    fn new(max_thinking_tokens: usize) -> Self {
+impl OutputLoopGuard {
+    fn new(max_thinking_tokens: usize, detect_loops: bool) -> Self {
         Self {
-            toks: Vec::new(),
+            reasoning_toks: Vec::new(),
+            content_toks: Vec::new(),
             max_thinking_tokens,
+            detect_loops,
         }
     }
 
-    /// Record one reasoning token and return `Some(reason)` if a loop or thinking cap is hit.
-    fn push(&mut self, tok: u32) -> Option<&'static str> {
-        self.toks.push(tok);
-        let n = self.toks.len();
-        if self.max_thinking_tokens > 0 && n >= self.max_thinking_tokens {
-            return Some("thinking_token_limit");
-        }
-        // Short period (1..=3 tokens) repeating 12x consecutively
+    fn has_exact_cycle(toks: &[u32], short_tag: &'static str, long_tag: &'static str) -> Option<&'static str> {
+        let n = toks.len();
         for p in 1..=3usize {
             if n >= p * 12 {
-                let tail = &self.toks[n - p * 12..n];
+                let tail = &toks[n - p * 12..n];
                 let unit = &tail[p * 11..];
                 if tail.chunks_exact(p).all(|c| c == unit) {
-                    return Some("reasoning_short_cycle");
+                    return Some(short_tag);
                 }
             }
         }
-        // General cycle (4..=64 tokens) repeating 4x consecutively
         for p in 4..=64usize {
             if n >= p * 4 {
-                let tail = &self.toks[n - p * 4..n];
+                let tail = &toks[n - p * 4..n];
                 let unit = &tail[p * 3..];
                 if tail.chunks_exact(p).all(|c| c == unit) {
-                    return Some("reasoning_repeat_cycle");
+                    return Some(long_tag);
                 }
             }
         }
         None
+    }
+
+    fn has_quasi_periodic_loop(
+        toks: &[u32],
+        win: usize,
+        repeat_pct: usize,
+        uniq_pct: usize,
+        tag: &'static str,
+    ) -> Option<&'static str> {
+        const HIST: usize = 512;
+        const NGRAM: usize = 5;
+        let n = toks.len();
+        if n < HIST + win || (n & 15) != 0 {
+            return None;
+        }
+        let win_start = n - win;
+        let hist_start = win_start - HIST;
+        let mut hist = std::collections::HashSet::with_capacity(HIST);
+        for w in toks[hist_start..win_start].windows(NGRAM) {
+            hist.insert(w);
+        }
+        let total = win - NGRAM + 1;
+        let mut hits = 0usize;
+        let mut uniq = std::collections::HashSet::with_capacity(total);
+        for w in toks[win_start..n].windows(NGRAM) {
+            uniq.insert(w);
+            if hist.contains(w) {
+                hits += 1;
+            }
+        }
+        if hits * 100 >= total * repeat_pct && uniq.len() * 100 <= total * uniq_pct {
+            Some(tag)
+        } else {
+            None
+        }
+    }
+
+    fn push_reasoning(&mut self, tok: u32) -> Option<&'static str> {
+        self.reasoning_toks.push(tok);
+        if self.max_thinking_tokens > 0 && self.reasoning_toks.len() >= self.max_thinking_tokens {
+            return Some("thinking_token_limit");
+        }
+        if !self.detect_loops {
+            return None;
+        }
+        Self::has_exact_cycle(&self.reasoning_toks, "reasoning_short_cycle", "reasoning_repeat_cycle")
+            .or_else(|| {
+                Self::has_quasi_periodic_loop(
+                    &self.reasoning_toks,
+                    256,
+                    65,
+                    40,
+                    "reasoning_quasi_periodic_loop",
+                )
+            })
+    }
+
+    fn push_content(&mut self, tok: u32) -> Option<&'static str> {
+        self.content_toks.push(tok);
+        if !self.detect_loops {
+            return None;
+        }
+        Self::has_exact_cycle(&self.content_toks, "content_short_cycle", "content_repeat_cycle")
+            .or_else(|| {
+                Self::has_quasi_periodic_loop(
+                    &self.content_toks,
+                    384,
+                    68,
+                    38,
+                    "content_quasi_periodic_loop",
+                )
+            })
     }
 }
 
@@ -776,11 +870,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
                 frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
             };
-            let now_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1);
-            let base_seed = req.seed.unwrap_or(now_ns);
+            let (req_seq, auto_seed) = next_request_seed();
+            let base_seed = req.seed.unwrap_or(auto_seed);
 
             let mut shm = state.shm.lock().unwrap();
             let t_start = Instant::now();
@@ -797,15 +888,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let cmpl_id = format!("chatcmpl-{created}-{:x}", now_ns & 0xFFFF);
+            let cmpl_id = format!("chatcmpl-{created}-{req_seq:x}");
             let max_gen_cap = env_usize("CHAOS_MAX_GEN_TOKENS", DEFAULT_MAX_GEN_TOKENS).max(1);
+            let default_max_tok = env_usize("CHAOS_DEFAULT_MAX_TOKENS", DEFAULT_MAX_TOKENS).clamp(1, max_gen_cap);
             let max_tok = req
                 .max_completion_tokens
                 .or(req.max_tokens)
-                .unwrap_or(8192)
+                .unwrap_or(default_max_tok)
                 .clamp(1, max_gen_cap);
             let max_think_tok = env_usize("CHAOS_MAX_THINKING_TOKENS", DEFAULT_MAX_THINKING_TOKENS);
-            let mut loop_guard = ReasoningLoopGuard::new(max_think_tok);
+            let detect_loops = env_bool("CHAOS_THINK_LOOP_GUARD", true);
+            let mut loop_guard = OutputLoopGuard::new(max_think_tok, detect_loops);
             let include_usage = req
                 .stream_options
                 .as_ref()
@@ -819,7 +912,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             let mut parser = GlimmerStreamParser::new(
                 initial_recipient.as_deref(),
                 schemas,
-                format!("{created}_{:x}", now_ns & 0xFFFF),
+                format!("{created}_{req_seq:x}"),
             );
             let mut content_text = String::new();
             let mut reasoning_text = String::new();
@@ -957,6 +1050,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                         parser.push_bytes(tb, &mut events);
                     }
                     let prev_reasoning_len = reasoning_text.len();
+                    let prev_content_len = content_text.len();
                     emit_events(
                         &mut events,
                         &mut content_text,
@@ -966,16 +1060,24 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                         &mut stopped,
                         &mut finish_reason,
                     );
-                    if !stopped && reasoning_text.len() > prev_reasoning_len
-                        && let Some(reason) = loop_guard.push(t)
-                    {
-                        eprintln!(
-                            "[proxy] reasoning loop guard triggered ({reason}) after {} reasoning tokens",
-                            loop_guard.toks.len()
-                        );
-                        finish_reason = "length";
-                        stopped = true;
-                        break;
+                    if !stopped {
+                        let loop_hit = if reasoning_text.len() > prev_reasoning_len {
+                            loop_guard.push_reasoning(t)
+                        } else if content_text.len() > prev_content_len {
+                            loop_guard.push_content(t)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = loop_hit {
+                            eprintln!(
+                                "[proxy] output loop guard triggered ({reason}) after {} reasoning / {} content tokens",
+                                loop_guard.reasoning_toks.len(),
+                                loop_guard.content_toks.len(),
+                            );
+                            finish_reason = "length";
+                            stopped = true;
+                            break;
+                        }
                     }
                     last_tok = t;
                     gen_count += 1;
@@ -1268,7 +1370,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{KvSlotCache, ReasoningLoopGuard, pick_best_kv_slot};
+    use super::{KvSlotCache, OutputLoopGuard, next_request_seed, pick_best_kv_slot};
 
     #[test]
     fn kv_slot_picker_reuses_longest_prefix_and_evicts_lru() {
@@ -1303,18 +1405,19 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_loop_guard_catches_cycles_and_allows_normal_thinking() {
-        let mut normal = ReasoningLoopGuard::new(16_384);
+    fn output_loop_guard_catches_exact_and_quasi_periodic_loops() {
+        let mut normal = OutputLoopGuard::new(16_384, true);
         for i in 0..1000u32 {
-            assert_eq!(normal.push(i), None);
+            assert_eq!(normal.push_reasoning(i), None);
+            assert_eq!(normal.push_content(i + 10_000), None);
         }
 
-        let mut cyc = ReasoningLoopGuard::new(16_384);
+        let mut cyc = OutputLoopGuard::new(16_384, true);
         let phrase = [10u32, 20, 30, 40, 50, 60, 70, 80];
         let mut triggered = None;
         for rep in 0..5 {
             for &t in &phrase {
-                if let Some(r) = cyc.push(t) {
+                if let Some(r) = cyc.push_reasoning(t) {
                     triggered = Some((rep, r));
                     break;
                 }
@@ -1325,14 +1428,35 @@ mod tests {
         }
         assert_eq!(triggered, Some((3, "reasoning_repeat_cycle")));
 
-        let mut capped = ReasoningLoopGuard::new(32);
+        // Quasi-periodic numbered loop in content (e.g. "Step N: check the file again\n")
+        let mut qcyc = OutputLoopGuard::new(16_384, true);
+        let mut qhit = None;
+        'outer: for step in 0..80u32 {
+            let line = [100, 101, 2000 + step, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114];
+            for &t in &line {
+                if let Some(r) = qcyc.push_content(t) {
+                    qhit = Some(r);
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(qhit, Some("content_quasi_periodic_loop"));
+
+        let mut capped = OutputLoopGuard::new(32, true);
         let mut hit = None;
         for i in 0..40u32 {
-            if let Some(r) = capped.push(i) {
+            if let Some(r) = capped.push_reasoning(i) {
                 hit = Some((i, r));
                 break;
             }
         }
         assert_eq!(hit, Some((31, "thinking_token_limit")));
+
+        // Rapid back-to-back unseeded requests get distinct non-zero SplitMix64 seeds.
+        let (s1, seed1) = next_request_seed();
+        let (s2, seed2) = next_request_seed();
+        assert_ne!(s1, s2);
+        assert_ne!(seed1, seed2);
+        assert!(seed1 > 0 && seed2 > 0);
     }
 }
