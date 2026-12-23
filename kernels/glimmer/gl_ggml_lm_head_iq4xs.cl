@@ -79,18 +79,69 @@ __kernel void gl_ggml_lm_head_iq4xs(
     float best_v  = -1.0e30f;
     uint  best_id = 0u;
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint nt = wg * 16u + sg; nt < v_tiles; nt += grid_x * 16u) {
-        __global const uchar *wt = w_soa + (ulong)nt * row_tile_bytes;
-        float acc = 0.0f;
+    // Dual-tile (512N/WG) x_u32-shared + 2x-MLP overlapped weight reads (matches gl_ggml_lm_head_m16_iq4xs).
+    uint n_base  = wg * 512u;
+    uint nt0_raw = (n_base >> 4) + sg;
+    uint nt1_raw = ((n_base + 256u) >> 4) + sg;
+    if (nt0_raw < v_tiles) {
+        bool nt1_ok = (nt1_raw < v_tiles);
+        uint nt1    = nt1_ok ? nt1_raw : nt0_raw;
+        __global const uchar *wt0 = w_soa + (ulong)nt0_raw * row_tile_bytes;
+        __global const uchar *wt1 = w_soa + (ulong)nt1 * row_tile_bytes;
+        float acc0 = 0.0f, acc1 = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
         for (uint nb = 0u; nb < nb_tot; ++nb) {
-            acc += ggml_dot_tile256(wt + (ulong)nb * TILE_BYTES, x_u32 + (ulong)(nb << 7), tables_u32, s_kv);
+            __global const uint *wp0 = (__global const uint *)(wt0 + (ulong)nb * TILE_BYTES);
+            __global const uint *wp1 = (__global const uint *)(wt1 + (ulong)nb * TILE_BYTES);
+            __global const uint *xp  = x_u32 + (ulong)(nb << 7);
+            uint2 hdr0 = intel_sub_group_block_read2(wp0);
+            uint2 hdr1 = intel_sub_group_block_read2(wp1);
+            float d0 = (float)as_half((ushort)(hdr0.s0 & 0xFFFFu));
+            uint sh0 = hdr0.s0 >> 16, sl0 = hdr0.s1;
+            float d1 = (float)as_half((ushort)(hdr1.s0 & 0xFFFFu));
+            uint sh1 = hdr1.s0 >> 16, sl1 = hdr1.s1;
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                uint4 qw0 = intel_sub_group_block_read4(wp0 + (2u + ib * 4u) * 16u);
+                uint4 qw1 = intel_sub_group_block_read4(wp1 + (2u + ib * 4u) * 16u);
+                uint w0[4] = { qw0.s0, qw0.s1, qw0.s2, qw0.s3 };
+                uint w1[4] = { qw1.s0, qw1.s1, qw1.s2, qw1.s3 };
+                half2 s0 = (half2)(0.0h, 0.0h), s1 = (half2)(0.0h, 0.0h);
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint2 xu1 = vload2(0, xp + ib * 16u + k * 2u);
+                    uint2 xu2 = vload2(0, xp + ib * 16u + 8u + k * 2u);
+                    half2 x0 = as_half2(xu1.s0), x1 = as_half2(xu1.s1);
+                    half2 x2 = as_half2(xu2.s0), x3 = as_half2(xu2.s1);
+                    uint q0 = w0[k];
+                    s0 = fma((half2)(s_kv[ q0        & 0xFu], s_kv[(q0 >>  8) & 0xFu]), x0, s0);
+                    s0 = fma((half2)(s_kv[(q0 >> 16) & 0xFu], s_kv[(q0 >> 24) & 0xFu]), x1, s0);
+                    s0 = fma((half2)(s_kv[(q0 >>  4) & 0xFu], s_kv[(q0 >> 12) & 0xFu]), x2, s0);
+                    s0 = fma((half2)(s_kv[(q0 >> 20) & 0xFu], s_kv[(q0 >> 28) & 0xFu]), x3, s0);
+                    uint q1 = w1[k];
+                    s1 = fma((half2)(s_kv[ q1        & 0xFu], s_kv[(q1 >>  8) & 0xFu]), x0, s1);
+                    s1 = fma((half2)(s_kv[(q1 >> 16) & 0xFu], s_kv[(q1 >> 24) & 0xFu]), x1, s1);
+                    s1 = fma((half2)(s_kv[(q1 >>  4) & 0xFu], s_kv[(q1 >> 12) & 0xFu]), x2, s1);
+                    s1 = fma((half2)(s_kv[(q1 >> 20) & 0xFu], s_kv[(q1 >> 28) & 0xFu]), x3, s1);
+                }
+                int ls0 = (int)(((sl0 >> (4u * ib)) & 0xFu) | (((sh0 >> (2u * ib)) & 3u) << 4)) - 32;
+                int ls1 = (int)(((sl1 >> (4u * ib)) & 0xFu) | (((sh1 >> (2u * ib)) & 3u) << 4)) - 32;
+                acc0 = fma(d0 * (float)ls0, (float)s0.s0 + (float)s0.s1, acc0);
+                acc1 = fma(d1 * (float)ls1, (float)s1.s0 + (float)s1.s1, acc1);
+            }
         }
-        uint row = nt * 16u + lane;
-        float v = (inv_temp == 0.0f) ? acc : score_logit(acc, row, out_mult, softcap, inv_temp, seed);
-        if (v > best_v) { best_v = v; best_id = row; }
+        uint row0 = nt0_raw * 16u + lane;
+        float v0 = (inv_temp == 0.0f) ? acc0 : score_logit(acc0, row0, out_mult, softcap, inv_temp, seed);
+        best_v = v0;
+        best_id = row0;
+        if (nt1_ok) {
+            uint row1 = nt1_raw * 16u + lane;
+            float v1 = (inv_temp == 0.0f) ? acc1 : score_logit(acc1, row1, out_mult, softcap, inv_temp, seed);
+            if (v1 > best_v) { best_v = v1; best_id = row1; }
+        }
     }
+    (void)grid_x;
+    (void)tables_u32;
 
     float sg_max = sub_group_reduce_max(best_v);
     uint  sg_win = sub_group_reduce_min((best_v == sg_max) ? best_id : 0xFFFFFFFFu);

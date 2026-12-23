@@ -876,6 +876,9 @@ pub fn bench_breakdown_rco(
         measure(gpu, "rco_dec_down (IQ3_XXS)", mat_bytes(m_iq3x, h, inter), 2 * (h as u64) * (inter as u64), |g| {
             push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), m_iq3x, tables_va, 1, h, inter, 6, 0, h)
         })?;
+        measure(gpu, "rco_m16_down (IQ3_XXS)", mat_bytes(m_iq3x, h, inter), 32 * (h as u64) * (inter as u64), |g| {
+            push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), m_iq3x, tables_va, 16, h, inter, 6, 0, h)
+        })?;
     }
     let lm_bytes = (hdr.vocab_size as u64) * ((h / 256) as u64) * rco_qtype::bytes_per_256(hdr.lm_head_qtype);
     measure(gpu, "rco_dec_lm   (IQ4_XS)", lm_bytes, 2 * (hdr.vocab_size as u64) * (h as u64), |g| {

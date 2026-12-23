@@ -97,12 +97,14 @@ __kernel void gl_ggml_lm_head_m16_iq4xs(
             int kx = kx_base + (int)(ib * 32u);
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx, 0), ab0);
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)x_f16, xb, m_i, xb, (int2)(kx, 8), ab1);
+            // Issue BOTH tile weight reads up front so `qw1` arrives from DRAM while `qw0` dequants & DPAS runs!
+            uint4 qw0 = intel_sub_group_block_read4(wp0 + (2u + ib * 4u) * 16u);
+            uint4 qw1 = intel_sub_group_block_read4(wp1 + (2u + ib * 4u) * 16u);
             short8 a00 = as_short8(vload8(0, &ab0[0])), a01 = as_short8(vload8(0, &ab0[8]));
             short8 a10 = as_short8(vload8(0, &ab1[0])), a11 = as_short8(vload8(0, &ab1[8]));
 
             int ls0 = (int)(((sl0 >> (4u * ib)) & 0xFu) | (((sh0 >> (2u * ib)) & 3u) << 4)) - 32;
             half dl0 = (half)(d0 * (float)ls0);
-            uint4 qw0 = intel_sub_group_block_read4(wp0 + (2u + ib * 4u) * 16u);
             uint w0[4] = { qw0.s0, qw0.s1, qw0.s2, qw0.s3 };
             int b0a[8], b1a[8];
             #pragma unroll
@@ -122,7 +124,6 @@ __kernel void gl_ggml_lm_head_m16_iq4xs(
 
             int ls1 = (int)(((sl1 >> (4u * ib)) & 0xFu) | (((sh1 >> (2u * ib)) & 3u) << 4)) - 32;
             half dl1 = (half)(d1 * (float)ls1);
-            uint4 qw1 = intel_sub_group_block_read4(wp1 + (2u + ib * 4u) * 16u);
             uint w1[4] = { qw1.s0, qw1.s1, qw1.s2, qw1.s3 };
             #pragma unroll
             for (uint k = 0u; k < 4u; ++k) {
