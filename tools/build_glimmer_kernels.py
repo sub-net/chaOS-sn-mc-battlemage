@@ -77,6 +77,10 @@ RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
     ],
     ("gl_ggml_lm_head_iq4xs", "gl_ggml_lm_head_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, False),
     ("gl_ggml_lm_head_m16_iq4xs", "gl_ggml_lm_head_m16_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, True),
+    ("gl_rco_lm_iq4xs_to_q2", "gl_rco_lm_iq4xs_to_q2", f"{LARGE_GRF_OPTS} -DQTYPE=2", 256, False),
+    ("gl_rco_lm_q2_screen_b1", "gl_rco_lm_q2_screen_b1", BASE_OPTS, 128, False),
+    ("gl_rco_lm_q2_screen_m16", "gl_rco_lm_q2_screen_m16", BASE_OPTS, 128, True),
+    ("gl_rco_lm_rescore_iq4xs", "gl_rco_lm_rescore_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, False),
 ]
 
 

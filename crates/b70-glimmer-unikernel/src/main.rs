@@ -779,14 +779,66 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
             local_size: [256, 1, 1],
         };
         let _ = rt.load_kernel(kslot::RCO_LM_HEAD_M16_PART, lm16_blob, lm16_cfg).map_err(|_| "gl_ggml_lm_head_m16_iq4xs.bin")?;
-        kprintln!("[kld]  loaded 42 CHGL3RCO GSQ-RCO GGML kernels (slots 32..73) OK");
+        let q2_pack_blob = find_tar_entry(initrd, "gl_rco_lm_iq4xs_to_q2.bin").ok_or("gl_rco_lm_iq4xs_to_q2.bin")?;
+        let q2_pack_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: true,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 32,
+            num_barriers_enc: 1,
+            threads_per_tg: 8,
+            max_threads: 2047,
+            local_size: [128, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_IQ4XS_TO_Q2, q2_pack_blob, q2_pack_cfg).map_err(|_| "gl_rco_lm_iq4xs_to_q2.bin")?;
+        let q2_b1_blob = find_tar_entry(initrd, "gl_rco_lm_q2_screen_b1.bin").ok_or("gl_rco_lm_q2_screen_b1.bin")?;
+        let q2_b1_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 512,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_Q2_SCREEN_B1, q2_b1_blob, q2_b1_cfg).map_err(|_| "gl_rco_lm_q2_screen_b1.bin")?;
+        let q2_m16_blob = find_tar_entry(initrd, "gl_rco_lm_q2_screen_m16.bin").ok_or("gl_rco_lm_q2_screen_m16.bin")?;
+        let q2_m16_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 4096,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_Q2_SCREEN_M16, q2_m16_blob, q2_m16_cfg).map_err(|_| "gl_rco_lm_q2_screen_m16.bin")?;
+        let q2_res_blob = find_tar_entry(initrd, "gl_rco_lm_rescore_iq4xs.bin").ok_or("gl_rco_lm_rescore_iq4xs.bin")?;
+        let q2_res_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 17696,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::RCO_LM_RESCORE_IQ4XS, q2_res_blob, q2_res_cfg).map_err(|_| "gl_rco_lm_rescore_iq4xs.bin")?;
+        kprintln!("[kld]  loaded 46 CHGL3RCO GSQ-RCO GGML + Q2-LM kernels (slots 32..77) OK");
     }
     Ok(())
 }
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.29.0-muse-glimmer-rco-batch-df2";
+    const VERSION: &'static str = "0.30.0-muse-glimmer-rco-q2lm";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1169,6 +1221,21 @@ impl Module for B70GlimmerModule {
                         }
                     } else if let Some(h) = RcoHeader::from_bytes(hdr_buf) {
                         let t_rp = chaos::time::now_us();
+                        // Reserve 386 MiB inside the 16.5 GiB WEIGHTS arena for the on-GPU Basalt Q2 LM proxy!
+                        let q2_raw = ((h.vocab_size as u64) / 16) * ((h.hidden_size as u64) / 256) * 1280;
+                        let q2_aligned = q2_raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024);
+                        if weights_mapped_bytes + q2_aligned <= WEIGHTS_ARENA_MAX_BYTES {
+                            let q2_va = GPU_VA_WEIGHTS_BASE + weights_mapped_bytes;
+                            let q2_vram = VRAM_WEIGHTS_BASE + weights_mapped_bytes;
+                            if gpu.rt.map_vram_region(q2_va, q2_vram, q2_aligned as usize, true).is_ok() {
+                                rco_engine::set_lm_q2_va(q2_va);
+                                weights_mapped_bytes += q2_aligned;
+                            } else {
+                                rco_engine::set_lm_q2_va(0);
+                            }
+                        } else {
+                            rco_engine::set_lm_q2_va(0);
+                        }
                         if let Err(e) = rco_engine::finalize_rco_weights(&mut gpu, h) {
                             kprintln!("[mdl]  ERROR: CHGL3RCO DFlash-2 repack failed: {:?}", e);
                             Message::new(MsgType::ErrorResponse, msg.seq, &[5])

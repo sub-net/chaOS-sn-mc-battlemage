@@ -63,6 +63,11 @@ pub(crate) fn token_counts_va_for(slot_id: usize) -> u64 {
     scr_va(scratch::token_counts_off(slot_id))
 }
 
+#[inline]
+pub(crate) fn active_token_counts_va() -> u64 {
+    scr_va(ACTIVE_TOKEN_COUNTS_OFF.load(Ordering::Relaxed))
+}
+
 /// One active user slot inside a multi-slot continuous-batching GPU step (`total_b <= 16`).
 #[derive(Clone, Copy)]
 pub struct BatchUserPlan {
@@ -2049,33 +2054,19 @@ pub(crate) fn push_df_selector_tail(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn push_df_selector_tail_at(
+pub(crate) fn push_df_selector_from_cands_at(
     gpu: &mut GpuExec<'_>,
     dfh: &glimmer_proto::GlimmerDFlash2Offsets,
     anchor_tok: u32,
     n_drafts: u32,
-    part_vals_va: u64,
-    part_ids_va: u64,
     x_f16_va: u64,
     draft_ids_out_va: u64,
     out_mult: f32,
     softcap: f32,
     inv_temp: f32,
     rng_seed: u64,
-    lm_grid: u32,
 ) -> Result<(), CcsError> {
     let h = HIDDEN_SIZE as u32;
-    gpu.push_op(
-        kslot::LM_HEAD_M16_REDUCE,
-        [n_drafts, 1, 1],
-        &[
-            scr_va(scratch::DF_CAND_VALS),
-            scr_va(scratch::DF_CAND_IDS),
-            part_vals_va,
-            part_ids_va,
-            pack_u32x2(lm_grid, 1),
-        ],
-    )?;
     let rank = dfh.selector_rank;
     gpu.push_op(
         kslot::DF_HIDDEN_PROJ,
@@ -2116,6 +2107,47 @@ pub(crate) fn push_df_selector_tail_at(
         ],
     )?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_df_selector_tail_at(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    anchor_tok: u32,
+    n_drafts: u32,
+    part_vals_va: u64,
+    part_ids_va: u64,
+    x_f16_va: u64,
+    draft_ids_out_va: u64,
+    out_mult: f32,
+    softcap: f32,
+    inv_temp: f32,
+    rng_seed: u64,
+    lm_grid: u32,
+) -> Result<(), CcsError> {
+    gpu.push_op(
+        kslot::LM_HEAD_M16_REDUCE,
+        [n_drafts, 1, 1],
+        &[
+            scr_va(scratch::DF_CAND_VALS),
+            scr_va(scratch::DF_CAND_IDS),
+            part_vals_va,
+            part_ids_va,
+            pack_u32x2(lm_grid, 1),
+        ],
+    )?;
+    push_df_selector_from_cands_at(
+        gpu,
+        dfh,
+        anchor_tok,
+        n_drafts,
+        x_f16_va,
+        draft_ids_out_va,
+        out_mult,
+        softcap,
+        inv_temp,
+        rng_seed,
+    )
 }
 
 /// Run a full DFlash-2 `B=16` speculative step in ONE GPU sync:

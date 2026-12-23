@@ -1,6 +1,8 @@
 //! 52-layer Meta Muse Glimmer 1.5 30B GSQ-RCO Mixed-Precision GGML (`CHGL3RCO` v1) + DFlash-2 Engine
 //! on Xe2 `CcsRuntime` (Intel Arc Pro B60 24 GiB & B70 32 GiB, with or without ReBAR).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use chaos::bmg::ccs::CcsError;
 use glimmer_proto::{
     BatchSlotResp, DF_BLOCK_SIZE, DF_NUM_DRAFTS, FLAG_HAS_DFLASH2, GATE_UP_DIM, HIDDEN_SIZE,
@@ -14,11 +16,23 @@ use inference::select_gqa_splitk_splits;
 use crate::engine::{
     BatchUserPlan, bench_df2_layer0_ops, df_commit_taps_batch, df_commit_taps_dfh,
     global_layer_va, push_batch_qk_and_gqa, push_df_draft_b16_body, push_df_draft_batch_body,
-    push_df_selector_tail, push_df_selector_tail_at, push_lm_head_m16_sample,
-    push_lm_head_m16_sample_at, repack_dflash2_tile16, scr_va, swa_layer_va, token_counts_va_for,
-    wt_va,
+    push_df_selector_from_cands_at, push_df_selector_tail, push_df_selector_tail_at,
+    push_lm_head_m16_sample, push_lm_head_m16_sample_at, repack_dflash2_tile16, scr_va,
+    swa_layer_va, token_counts_va_for, wt_va,
 };
 use crate::gpu_exec::{GpuExec, ceil_div, pack_u32x2};
+
+static LM_Q2_VA: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_lm_q2_va(va: u64) {
+    LM_Q2_VA.store(va, Ordering::Relaxed);
+}
+
+#[inline]
+fn lm_q2_va() -> u64 {
+    LM_Q2_VA.load(Ordering::Relaxed)
+}
 
 #[inline]
 pub fn has_dflash2_rco(hdr: &RcoHeader) -> bool {
@@ -80,11 +94,68 @@ fn expand_rco_tables_fp16(gpu: &mut GpuExec<'_>, hdr: &RcoHeader) -> Result<(), 
 
 pub fn finalize_rco_weights(gpu: &mut GpuExec<'_>, hdr: &RcoHeader) -> Result<(), CcsError> {
     expand_rco_tables_fp16(gpu, hdr)?;
+    let q2_va = lm_q2_va();
+    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+        let h = HIDDEN_SIZE as u32;
+        gpu.push_op(
+            kslot::RCO_LM_IQ4XS_TO_Q2,
+            [ceil_div(hdr.vocab_size, 128), 1, 1],
+            &[
+                q2_va,
+                wt_va(hdr.lm_head_off),
+                pack_u32x2(hdr.vocab_size, h),
+            ],
+        )?;
+    }
     if has_dflash2_rco(hdr) {
         repack_dflash2_tile16(gpu, &hdr.dflash2)?;
-        gpu.flush()?;
     }
+    gpu.flush()?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rco_lm_rescore_at(
+    gpu: &mut GpuExec<'_>,
+    hdr: &RcoHeader,
+    out_vals_va: u64,
+    out_ids_va: u64,
+    cand_vals_va: u64,
+    cand_ids_va: u64,
+    x_f16_va: u64,
+    lm_grid: u32,
+    m: u32,
+    mode: u32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    tok_counts_va: u64,
+    rng_seed: u64,
+    base_pos: u32,
+    no_barrier: bool,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let desc = [
+        out_vals_va,
+        out_ids_va,
+        cand_vals_va,
+        cand_ids_va,
+        x_f16_va,
+        wt_va(hdr.lm_head_off),
+        pack_u32x2(lm_grid, mode),
+        pack_u32x2(h, hdr.output_multiplier.to_bits()),
+        pack_u32x2(hdr.final_logit_softcapping.to_bits(), inv_temp.to_bits()),
+        pack_u32x2(sampling.top_k, sampling.top_p.to_bits()),
+        pack_u32x2(sampling.min_p.to_bits(), sampling.presence_penalty.to_bits()),
+        sampling.frequency_penalty.to_bits() as u64,
+        tok_counts_va,
+        rng_seed,
+        base_pos as u64,
+    ];
+    if no_barrier {
+        gpu.push_op_nobarrier(kslot::RCO_LM_RESCORE_IQ4XS, [m, 1, 1], &desc)
+    } else {
+        gpu.push_op(kslot::RCO_LM_RESCORE_IQ4XS, [m, 1, 1], &desc)
+    }
 }
 
 fn push_rco_linear_ex(
@@ -237,8 +308,8 @@ fn push_rco_target_body(
     // - FFN Gate+Up (GATE_UP 20 MiB): sk=2 for B<=16 (624 WGs, 26/2=13 exact sb/split), sk=1 prefill
     // - FFN Down (SPLIT_DELTA 11 MiB): sk=13 for B<=2 (676 WGs, 78/13=6 sb/split, L2-hot 338 KiB), sk=6 for M=16, sk=3 prefill
     let qkvg_sk = if b <= 16 { 8u32 } else { 1u32 };
-    let wo_sk = if b <= 16 { 4u32 } else { 2u32 };
-    let ffn_gu_sk = if b <= 16 { 2u32 } else { 1u32 };
+    let wo_sk = if b <= 16 { 8u32 } else { 2u32 };
+    let ffn_gu_sk = if b <= 2 { 4u32 } else if b <= 16 { 2u32 } else { 1u32 };
     let down_sk = if b <= 2 { 13u32 } else if b <= 16 { 6u32 } else { 3u32 };
     let xe_cores = gpu.rt.xe_cores();
 
@@ -522,7 +593,44 @@ pub fn forward_chunk_rco(
     let last_row_va = scr_va(scratch::NORM_OUT) + ((b - 1) as u64) * (h as u64) * 2;
     let lm_grid = ceil_div(hdr.vocab_size, 512);
     let use_stage2_sampler = inv_temp > 0.0 || sampling.has_penalties();
-    if use_stage2_sampler {
+    let q2_va = lm_q2_va();
+    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+        gpu.push_op(
+            kslot::RCO_LM_Q2_SCREEN_B1,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                last_row_va,
+                q2_va,
+                pack_u32x2(hdr.vocab_size, h),
+                lm_grid as u64,
+            ],
+        )?;
+        let counts_va = if sampling.has_penalties() {
+            crate::engine::active_token_counts_va()
+        } else {
+            0u64
+        };
+        push_rco_lm_rescore_at(
+            gpu,
+            hdr,
+            scr_va(scratch::OUT_LOGIT),
+            scr_va(scratch::OUT_TOK),
+            scr_va(scratch::DF_LM_PART_VALS),
+            scr_va(scratch::DF_LM_PART_IDS),
+            last_row_va,
+            lm_grid,
+            1,
+            if use_stage2_sampler { 2 } else { 0 },
+            inv_temp,
+            sampling,
+            counts_va,
+            rng_seed,
+            base_pos + b - 1,
+            false,
+        )?;
+    } else if use_stage2_sampler {
         gpu.push_op(
             kslot::RCO_LM_HEAD_M16_PART,
             [lm_grid, 1, 1],
@@ -650,32 +758,78 @@ pub fn speculative_step_rco(
     push_df_draft_b16_body(gpu, dfh, seq_pos, ctx_len)?;
 
     let lm_grid = ceil_div(hdr.vocab_size, 512);
-    gpu.push_op(
-        kslot::RCO_LM_HEAD_M16_PART,
-        [lm_grid, 1, 1],
-        &[
+    let q2_va = lm_q2_va();
+    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+        gpu.push_op(
+            kslot::RCO_LM_Q2_SCREEN_M16,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                q2_va,
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, n_drafts),
+            ],
+        )?;
+        push_rco_lm_rescore_at(
+            gpu,
+            hdr,
+            scr_va(scratch::DF_CAND_VALS),
+            scr_va(scratch::DF_CAND_IDS),
             scr_va(scratch::DF_LM_PART_VALS),
             scr_va(scratch::DF_LM_PART_IDS),
             scr_va(scratch::X_F16),
-            wt_va(hdr.lm_head_off),
-            wt_va(hdr.tables_off),
-            pack_u32x2(hdr.vocab_size, h),
-            pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
-            pack_u32x2(hdr.final_logit_softcapping.to_bits(), inv_temp.to_bits()),
-            pack_u32x2(n_drafts, 1), // mode 1 = RAW top-16
-            rng_seed,
-        ],
-    )?;
-    push_df_selector_tail(
-        gpu,
-        dfh,
-        anchor_tok,
-        hdr.output_multiplier,
-        hdr.final_logit_softcapping,
-        0.0,
-        0,
-        lm_grid,
-    )?;
+            lm_grid,
+            n_drafts,
+            1, // mode 1 = RAW top-16 for CandidateSelector
+            0.0,
+            SamplingConfig::GREEDY,
+            0,
+            0,
+            0,
+            false,
+        )?;
+        push_df_selector_from_cands_at(
+            gpu,
+            dfh,
+            anchor_tok,
+            n_drafts,
+            scr_va(scratch::X_F16),
+            scr_va(scratch::DF_DRAFT_IDS),
+            hdr.output_multiplier,
+            hdr.final_logit_softcapping,
+            0.0,
+            0,
+        )?;
+    } else {
+        gpu.push_op(
+            kslot::RCO_LM_HEAD_M16_PART,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                wt_va(hdr.lm_head_off),
+                wt_va(hdr.tables_off),
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
+                pack_u32x2(hdr.final_logit_softcapping.to_bits(), inv_temp.to_bits()),
+                pack_u32x2(n_drafts, 1), // mode 1 = RAW top-16
+                rng_seed,
+            ],
+        )?;
+        push_df_selector_tail(
+            gpu,
+            dfh,
+            anchor_tok,
+            hdr.output_multiplier,
+            hdr.final_logit_softcapping,
+            0.0,
+            0,
+            lm_grid,
+        )?;
+    }
 
     // 2. Verify all b_ver (16) tokens in target GSQ-RCO model
     push_rco_target_body(
@@ -692,9 +846,45 @@ pub fn speculative_step_rco(
         true,
     )?;
 
-    // 3. Batched IQ4_XS LM head (greedy mode 0 or exact Stage-2 top-64 sampler mode 1+2)
+    // 3. Batched LM head (Basalt Q2 screen + exact IQ4_XS top-128 rescore, or direct IQ4_XS fallback)
     let use_stage2_sampler = inv_temp > 0.0 || sampling.has_penalties();
-    if use_stage2_sampler {
+    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+        gpu.push_op(
+            kslot::RCO_LM_Q2_SCREEN_M16,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                q2_va,
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, b_ver as u32),
+            ],
+        )?;
+        let counts_va = if sampling.has_penalties() {
+            crate::engine::active_token_counts_va()
+        } else {
+            0u64
+        };
+        push_rco_lm_rescore_at(
+            gpu,
+            hdr,
+            0u64,
+            scr_va(scratch::DF_VERIFY_TOKS),
+            scr_va(scratch::DF_LM_PART_VALS),
+            scr_va(scratch::DF_LM_PART_IDS),
+            scr_va(scratch::X_F16),
+            lm_grid,
+            b_ver as u32,
+            if use_stage2_sampler { 2 } else { 0 },
+            inv_temp,
+            sampling,
+            counts_va,
+            rng_seed,
+            seq_pos,
+            false,
+        )?;
+    } else if use_stage2_sampler {
         gpu.push_op(
             kslot::RCO_LM_HEAD_M16_PART,
             [lm_grid, 1, 1],
@@ -871,46 +1061,101 @@ pub fn decode_batch_rco(
         )?;
         push_df_draft_batch_body(gpu, dfh, plans, &df_blk_offs, &draft_offs)?;
 
-        gpu.push_op(
-            kslot::RCO_LM_HEAD_M16_PART,
-            [lm_grid, 1, 1],
-            &[
-                scr_va(scratch::DF_LM_PART_VALS),
-                scr_va(scratch::DF_LM_PART_IDS),
-                scr_va(scratch::NORM_OUT),
-                wt_va(hdr.lm_head_off),
-                wt_va(hdr.tables_off),
-                pack_u32x2(hdr.vocab_size, h),
-                pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
-                pack_u32x2(hdr.final_logit_softcapping.to_bits(), 0u32),
-                pack_u32x2(total_drafts, 1u32), // mode 1 = RAW top-16
-                0u64,
-            ],
-        )?;
-
-        for (ui, p) in plans.iter().enumerate() {
-            if p.len <= 1 {
-                continue;
-            }
-            let n_d = p.len - 1;
-            let part_off = (draft_offs[ui] as u64) * (lm_grid as u64) * 16 * 4;
-            let x_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
-            let dst_va = scr_va(scratch::DF_DRAFT_IDS) + (p.row_off as u64) * 4;
-            push_df_selector_tail_at(
-                gpu,
-                dfh,
-                p.anchor_tok,
-                n_d,
-                scr_va(scratch::DF_LM_PART_VALS) + part_off,
-                scr_va(scratch::DF_LM_PART_IDS) + part_off,
-                x_va,
-                dst_va,
-                hdr.output_multiplier,
-                hdr.final_logit_softcapping,
-                0.0,
-                0,
-                lm_grid,
+        let q2_va = lm_q2_va();
+        if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+            gpu.push_op(
+                kslot::RCO_LM_Q2_SCREEN_M16,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::NORM_OUT),
+                    q2_va,
+                    pack_u32x2(hdr.vocab_size, h),
+                    pack_u32x2(lm_grid, total_drafts),
+                ],
             )?;
+            for (ui, p) in plans.iter().enumerate() {
+                if p.len <= 1 {
+                    continue;
+                }
+                let n_d = p.len - 1;
+                let cand_off = (draft_offs[ui] as u64) * (lm_grid as u64) * 4 * 4;
+                let x_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
+                let dst_va = scr_va(scratch::DF_DRAFT_IDS) + (p.row_off as u64) * 4;
+                push_rco_lm_rescore_at(
+                    gpu,
+                    hdr,
+                    scr_va(scratch::DF_CAND_VALS),
+                    scr_va(scratch::DF_CAND_IDS),
+                    scr_va(scratch::DF_LM_PART_VALS) + cand_off,
+                    scr_va(scratch::DF_LM_PART_IDS) + cand_off,
+                    x_va,
+                    lm_grid,
+                    n_d,
+                    1,
+                    0.0,
+                    SamplingConfig::GREEDY,
+                    0,
+                    0,
+                    0,
+                    false,
+                )?;
+                push_df_selector_from_cands_at(
+                    gpu,
+                    dfh,
+                    p.anchor_tok,
+                    n_d,
+                    x_va,
+                    dst_va,
+                    hdr.output_multiplier,
+                    hdr.final_logit_softcapping,
+                    0.0,
+                    0,
+                )?;
+            }
+        } else {
+            gpu.push_op(
+                kslot::RCO_LM_HEAD_M16_PART,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::NORM_OUT),
+                    wt_va(hdr.lm_head_off),
+                    wt_va(hdr.tables_off),
+                    pack_u32x2(hdr.vocab_size, h),
+                    pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
+                    pack_u32x2(hdr.final_logit_softcapping.to_bits(), 0u32),
+                    pack_u32x2(total_drafts, 1u32), // mode 1 = RAW top-16
+                    0u64,
+                ],
+            )?;
+
+            for (ui, p) in plans.iter().enumerate() {
+                if p.len <= 1 {
+                    continue;
+                }
+                let n_d = p.len - 1;
+                let part_off = (draft_offs[ui] as u64) * (lm_grid as u64) * 16 * 4;
+                let x_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
+                let dst_va = scr_va(scratch::DF_DRAFT_IDS) + (p.row_off as u64) * 4;
+                push_df_selector_tail_at(
+                    gpu,
+                    dfh,
+                    p.anchor_tok,
+                    n_d,
+                    scr_va(scratch::DF_LM_PART_VALS) + part_off,
+                    scr_va(scratch::DF_LM_PART_IDS) + part_off,
+                    x_va,
+                    dst_va,
+                    hdr.output_multiplier,
+                    hdr.final_logit_softcapping,
+                    0.0,
+                    0,
+                    lm_grid,
+                )?;
+            }
         }
     }
 
@@ -939,8 +1184,8 @@ pub fn decode_batch_rco(
     )?;
 
     let qkvg_sk = 8u32;
-    let wo_sk = 4u32;
-    let ffn_gu_sk = 2u32;
+    let wo_sk = 8u32;
+    let ffn_gu_sk = if total_b <= 2 { 4u32 } else { 2u32 };
     let down_sk = if total_b <= 2 { 13u32 } else { 6u32 };
     let xe_cores = gpu.rt.xe_cores();
 
@@ -1031,48 +1276,93 @@ pub fn decode_batch_rco(
         }
     }
 
-    // 4. ONE shared Stage-1 `RCO_LM_HEAD_M16_PART` (mode=1 unperturbed top-16) + per-user Stage-2 exact sampler!
-    gpu.push_op(
-        kslot::RCO_LM_HEAD_M16_PART,
-        [lm_grid, 1, 1],
-        &[
-            scr_va(scratch::DF_LM_PART_VALS),
-            scr_va(scratch::DF_LM_PART_IDS),
-            scr_va(scratch::X_F16),
-            wt_va(hdr.lm_head_off),
-            wt_va(hdr.tables_off),
-            pack_u32x2(hdr.vocab_size, h),
-            pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
-            pack_u32x2(hdr.final_logit_softcapping.to_bits(), 0u32),
-            pack_u32x2(total_b, 1u32), // mode 1 = RAW top-16/WG
-            0u64,
-        ],
-    )?;
-    for (ui, p) in plans.iter().enumerate() {
-        let part_off = (p.row_off as u64) * (lm_grid as u64) * 16 * 4;
-        let out_va = scr_va(scratch::DF_VERIFY_TOKS) + (p.row_off as u64) * 4;
-        let counts_va = if p.sampling.has_penalties() {
-            token_counts_va_for(p.slot_idx)
-        } else {
-            0u64
-        };
-        push_lm_head_m16_sample_at(
-            gpu,
-            0u64,
-            out_va,
-            scr_va(scratch::DF_LM_PART_VALS) + part_off,
-            scr_va(scratch::DF_LM_PART_IDS) + part_off,
-            counts_va,
-            lm_grid,
-            p.len,
-            hdr.output_multiplier,
-            hdr.final_logit_softcapping,
-            p.inv_temp,
-            p.sampling,
-            p.rng_seed,
-            p.seq_pos,
-            ui + 1 < plans.len(),
+    // 4. ONE shared Stage-1 LM head (Basalt Q2 screener + exact IQ4_XS rescore, or IQ4_XS fallback) + per-user sampler!
+    let q2_va = lm_q2_va();
+    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+        gpu.push_op(
+            kslot::RCO_LM_Q2_SCREEN_M16,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                q2_va,
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, total_b),
+            ],
         )?;
+        for (ui, p) in plans.iter().enumerate() {
+            let cand_off = (p.row_off as u64) * (lm_grid as u64) * 4 * 4;
+            let x_va = scr_va(scratch::X_F16) + (p.row_off as u64) * (h as u64) * 2;
+            let out_va = scr_va(scratch::DF_VERIFY_TOKS) + (p.row_off as u64) * 4;
+            let counts_va = if p.sampling.has_penalties() {
+                token_counts_va_for(p.slot_idx)
+            } else {
+                0u64
+            };
+            let rescore_mode = if p.inv_temp > 0.0 || p.sampling.has_penalties() { 2u32 } else { 0u32 };
+            push_rco_lm_rescore_at(
+                gpu,
+                hdr,
+                0u64,
+                out_va,
+                scr_va(scratch::DF_LM_PART_VALS) + cand_off,
+                scr_va(scratch::DF_LM_PART_IDS) + cand_off,
+                x_va,
+                lm_grid,
+                p.len,
+                rescore_mode,
+                p.inv_temp,
+                p.sampling,
+                counts_va,
+                p.rng_seed,
+                p.seq_pos,
+                ui + 1 < plans.len(),
+            )?;
+        }
+    } else {
+        gpu.push_op(
+            kslot::RCO_LM_HEAD_M16_PART,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                wt_va(hdr.lm_head_off),
+                wt_va(hdr.tables_off),
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, hdr.output_multiplier.to_bits()),
+                pack_u32x2(hdr.final_logit_softcapping.to_bits(), 0u32),
+                pack_u32x2(total_b, 1u32), // mode 1 = RAW top-16/WG
+                0u64,
+            ],
+        )?;
+        for (ui, p) in plans.iter().enumerate() {
+            let part_off = (p.row_off as u64) * (lm_grid as u64) * 16 * 4;
+            let out_va = scr_va(scratch::DF_VERIFY_TOKS) + (p.row_off as u64) * 4;
+            let counts_va = if p.sampling.has_penalties() {
+                token_counts_va_for(p.slot_idx)
+            } else {
+                0u64
+            };
+            push_lm_head_m16_sample_at(
+                gpu,
+                0u64,
+                out_va,
+                scr_va(scratch::DF_LM_PART_VALS) + part_off,
+                scr_va(scratch::DF_LM_PART_IDS) + part_off,
+                counts_va,
+                lm_grid,
+                p.len,
+                hdr.output_multiplier,
+                hdr.final_logit_softcapping,
+                p.inv_temp,
+                p.sampling,
+                p.rng_seed,
+                p.seq_pos,
+                ui + 1 < plans.len(),
+            )?;
+        }
     }
     gpu.flush()?;
 
@@ -1222,6 +1512,102 @@ pub fn bench_breakdown_rco(
             ],
         )
     })?;
+    let q2_va = lm_q2_va();
+    if q2_va != 0 {
+        let q2_bytes = ((hdr.vocab_size as u64) / 16) * ((h as u64) / 256) * 1280;
+        measure(gpu, "rco_q2_b1_scr (only)", q2_bytes, 2 * (hdr.vocab_size as u64) * (h as u64), |g| {
+            g.push_op(
+                kslot::RCO_LM_Q2_SCREEN_B1,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::X_F16),
+                    q2_va,
+                    pack_u32x2(hdr.vocab_size, h),
+                    lm_grid as u64,
+                ],
+            )
+        })?;
+        measure(gpu, "rco_q2_b1_lm (2-stage)", q2_bytes, 2 * (hdr.vocab_size as u64) * (h as u64), |g| {
+            g.push_op(
+                kslot::RCO_LM_Q2_SCREEN_B1,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::X_F16),
+                    q2_va,
+                    pack_u32x2(hdr.vocab_size, h),
+                    lm_grid as u64,
+                ],
+            )?;
+            push_rco_lm_rescore_at(
+                g,
+                hdr,
+                scr_va(scratch::OUT_LOGIT),
+                scr_va(scratch::OUT_TOK),
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                lm_grid,
+                1,
+                0,
+                0.0,
+                SamplingConfig::GREEDY,
+                0,
+                0,
+                0,
+                false,
+            )
+        })?;
+        measure(gpu, "rco_q2_m16_scr(only)", q2_bytes, 32 * (hdr.vocab_size as u64) * (h as u64), |g| {
+            g.push_op(
+                kslot::RCO_LM_Q2_SCREEN_M16,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::X_F16),
+                    q2_va,
+                    pack_u32x2(hdr.vocab_size, h),
+                    pack_u32x2(lm_grid, 16),
+                ],
+            )
+        })?;
+        measure(gpu, "rco_q2_m16_lm(2-stage)", q2_bytes, 32 * (hdr.vocab_size as u64) * (h as u64), |g| {
+            g.push_op(
+                kslot::RCO_LM_Q2_SCREEN_M16,
+                [lm_grid, 1, 1],
+                &[
+                    scr_va(scratch::DF_LM_PART_VALS),
+                    scr_va(scratch::DF_LM_PART_IDS),
+                    scr_va(scratch::X_F16),
+                    q2_va,
+                    pack_u32x2(hdr.vocab_size, h),
+                    pack_u32x2(lm_grid, 16),
+                ],
+            )?;
+            push_rco_lm_rescore_at(
+                g,
+                hdr,
+                0u64,
+                scr_va(scratch::DF_VERIFY_TOKS),
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::X_F16),
+                lm_grid,
+                16,
+                0,
+                0.0,
+                SamplingConfig::GREEDY,
+                0,
+                0,
+                0,
+                false,
+            )
+        })?;
+    }
     measure(gpu, "rco_m16_fgate(sk1)", mat_bytes(l.w_ffn_gate, inter, h), 32 * (inter as u64) * (h as u64), |g| {
         push_rco_linear(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_gate, tables_va, 16, inter, h, 1, 0, gu_dim)
     })?;

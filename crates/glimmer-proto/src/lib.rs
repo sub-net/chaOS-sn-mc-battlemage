@@ -211,7 +211,11 @@ pub mod kslot {
     pub const RCO_LM_HEAD_PART: usize = 59;
     pub const RCO_LM_HEAD_M16_PART: usize = 60;
     pub const RCO_M64_BASE: usize = 61;    // 13 slots: 61..74 (256-GRF M=64 prefill)
-    pub const COUNT: usize = 74;
+    pub const RCO_LM_IQ4XS_TO_Q2: usize = 74;
+    pub const RCO_LM_Q2_SCREEN_B1: usize = 75;
+    pub const RCO_LM_Q2_SCREEN_M16: usize = 76;
+    pub const RCO_LM_RESCORE_IQ4XS: usize = 77;
+    pub const COUNT: usize = 78;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).

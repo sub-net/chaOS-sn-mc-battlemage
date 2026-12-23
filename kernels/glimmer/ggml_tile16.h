@@ -973,6 +973,9 @@ static inline void ggml_dpas_tile256(
 #ifdef GGML_M64
     uint8 q8  = intel_sub_group_block_read8(wp);
     uint8 sg8 = intel_sub_group_block_read8(wp + 8u * 16u);
+#else
+    uint4 q4  = intel_sub_group_block_read4(wp);
+    uint4 sg4 = intel_sub_group_block_read4(wp + 8u * 16u);
 #endif
     __attribute__((opencl_unroll_hint(1)))
     for (uint hh = 0u; hh < 2u; ++hh) {
@@ -980,8 +983,11 @@ static inline void ggml_dpas_tile256(
         uint4 q4  = (hh == 0u) ? q8.lo  : q8.hi;
         uint4 sg4 = (hh == 0u) ? sg8.lo : sg8.hi;
 #else
-        uint4 q4  = intel_sub_group_block_read4(wp + (hh * 4u) * 16u);
-        uint4 sg4 = intel_sub_group_block_read4(wp + (8u + hh * 4u) * 16u);
+        uint4 q4_next, sg4_next;
+        if (hh == 0u) {
+            q4_next  = intel_sub_group_block_read4(wp + 4u * 16u);
+            sg4_next = intel_sub_group_block_read4(wp + 12u * 16u);
+        }
 #endif
         uint qa[4] = { q4.s0, q4.s1, q4.s2, q4.s3 };
         uint sa[4] = { sg4.s0, sg4.s1, sg4.s2, sg4.s3 };
@@ -1006,6 +1012,10 @@ static inline void ggml_dpas_tile256(
             int4 p3 = pack_h8_signed_h2(lut[i3], (sgw >> 24) & 0xFFu, db1);
             DPAS_USE32(kx_base + (int)(ib * 32u), (int8)(p0, p1), (int8)(p2, p3));
         }
+#ifndef GGML_M64
+        q4  = q4_next;
+        sg4 = sg4_next;
+#endif
     }
 
 #elif QTYPE == QT_IQ2_XS
