@@ -23,35 +23,49 @@ use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use glimmer_proto::{
     CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
-    CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES, DF_KV_RING_BYTES,
-    GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE,
-    GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader,
-    SCRATCH_ARENA_BYTES, SWA_KV_BYTES, SamplingConfig, VOCAB_SIZE, VRAM_DESC_RING_BASE,
-    VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, global_kv_bytes,
-    kslot, rco_qtype, scratch,
+    CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES,
+    DF_KV_RING_BYTES, GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE,
+    GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_KV_SLOTS, MAX_PREFILL_BATCH,
+    MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES, SWA_KV_BYTES, SamplingConfig,
+    VOCAB_SIZE, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
+    WEIGHTS_ARENA_MAX_BYTES, kslot, kv_slot_bytes, rco_qtype, scratch,
 };
 
 use crate::gpu_exec::GpuExec;
 
 const HDR_BUF_MAX: usize = 16384;
 
-static mut GEN_COUNTS: [u8; VOCAB_SIZE] = [0u8; VOCAB_SIZE];
+static mut GEN_COUNTS: [[u8; VOCAB_SIZE]; MAX_KV_SLOTS] = [[0u8; VOCAB_SIZE]; MAX_KV_SLOTS];
 
-fn clear_token_counts(gpu: &mut GpuExec<'_>) {
-    let counts = unsafe { &mut *(&raw mut GEN_COUNTS) };
+#[derive(Clone, Copy)]
+struct SlotState {
+    seq_pos: u32,
+    max_kv_written: u32,
+    counts_initialized: bool,
+}
+
+impl SlotState {
+    const EMPTY: Self = Self {
+        seq_pos: 0,
+        max_kv_written: 0,
+        counts_initialized: false,
+    };
+}
+
+fn clear_token_counts(gpu: &mut GpuExec<'_>, slot: usize) {
+    let counts = unsafe { &mut (*(&raw mut GEN_COUNTS))[slot] };
     counts.fill(0);
     let zeros = [0u8; 4096];
+    let base_vram = VRAM_SCRATCH_BASE + scratch::token_counts_off(slot);
     let mut off = 0usize;
     while off < VOCAB_SIZE {
         let len = (VOCAB_SIZE - off).min(zeros.len());
-        let _ = gpu
-            .rt
-            .write_vram_bytes(VRAM_SCRATCH_BASE + scratch::TOKEN_COUNTS + off as u64, &zeros[..len]);
+        let _ = gpu.rt.write_vram_bytes(base_vram + off as u64, &zeros[..len]);
         off += len;
     }
 }
 
-fn record_generated_token(gpu: &mut GpuExec<'_>, tok: u32, sampling: SamplingConfig) {
+fn record_generated_token(gpu: &mut GpuExec<'_>, slot: usize, tok: u32, sampling: SamplingConfig) {
     if !sampling.has_penalties() {
         return;
     }
@@ -59,12 +73,12 @@ fn record_generated_token(gpu: &mut GpuExec<'_>, tok: u32, sampling: SamplingCon
     if idx >= VOCAB_SIZE {
         return;
     }
-    let counts = unsafe { &mut *(&raw mut GEN_COUNTS) };
+    let counts = unsafe { &mut (*(&raw mut GEN_COUNTS))[slot] };
     counts[idx] = counts[idx].saturating_add(1);
     let base = idx & !3usize;
     let end = (base + 4).min(VOCAB_SIZE);
     let _ = gpu.rt.write_vram_bytes(
-        VRAM_SCRATCH_BASE + scratch::TOKEN_COUNTS + base as u64,
+        VRAM_SCRATCH_BASE + scratch::token_counts_off(slot) + base as u64,
         &counts[base..end],
     );
 }
@@ -688,7 +702,12 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
         let isa = rt.load_kernel(kslot::RCO_EMBED_BF16, blob, cfg).map_err(|_| "gl_embed_bf16.bin")?;
         kprintln!("[kld]  slot {:02} {:<26} isa={:5}B OK", kslot::RCO_EMBED_BF16, "gl_embed_bf16.bin", isa);
         for qt in 0..rco_qtype::COUNT {
-            let slm = if qt as u32 == rco_qtype::IQ4_XS { 32 } else { 0 };
+            let slm = match qt as u32 {
+                rco_qtype::IQ4_XS => 32,
+                rco_qtype::IQ3_XXS => 2048,
+                rco_qtype::IQ3_S => 4096,
+                _ => 0,
+            };
             let nbar = if slm > 0 { 1 } else { 0 };
             let mv_name = MATVEC_NAMES[qt];
             let mv_blob = find_tar_entry(initrd, mv_name).ok_or(mv_name)?;
@@ -766,7 +785,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.23.0-muse-glimmer-rco";
+    const VERSION: &'static str = "0.24.0-muse-glimmer-rco-multislot";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -982,18 +1001,28 @@ impl Module for B70GlimmerModule {
         rt.map_vram_region(GPU_VA_SCRATCH_BASE, VRAM_SCRATCH_BASE, SCRATCH_ARENA_BYTES, true)
             .expect("map SCRATCH");
 
-        let kv_avail = vram
-            .usable_bytes
-            .saturating_sub(VRAM_KV_BASE + SWA_KV_BYTES + DF_KV_RING_BYTES);
-        let max_seq_len = DEFAULT_MAX_SEQ_LEN.min(
-            (kv_avail / ((glimmer_proto::NUM_GLOBAL_LAYERS * glimmer_proto::KV_ROW_BYTES) as u64)) as u32,
-        );
-        let kv_map_bytes = (SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(max_seq_len)) as usize;
+        let kv_avail = vram.usable_bytes.saturating_sub(VRAM_KV_BASE);
+        let full_slot_bytes = kv_slot_bytes(DEFAULT_MAX_SEQ_LEN);
+        let (num_kv_slots, max_seq_len) = if kv_avail >= full_slot_bytes {
+            let n = ((kv_avail / full_slot_bytes) as usize).clamp(1, MAX_KV_SLOTS);
+            (n, DEFAULT_MAX_SEQ_LEN)
+        } else {
+            let g_avail = kv_avail.saturating_sub(SWA_KV_BYTES + DF_KV_RING_BYTES);
+            let seq = DEFAULT_MAX_SEQ_LEN.min(
+                (g_avail / ((glimmer_proto::NUM_GLOBAL_LAYERS * glimmer_proto::KV_ROW_BYTES) as u64)) as u32,
+            );
+            (1usize, seq)
+        };
+        let slot_kv_bytes = kv_slot_bytes(max_seq_len);
+        let kv_map_bytes = (slot_kv_bytes as usize) * num_kv_slots;
         rt.map_vram_region(GPU_VA_KV_BASE, VRAM_KV_BASE, kv_map_bytes, true)
             .expect("map KV");
+        engine::set_active_kv_slot(0, slot_kv_bytes);
         kprintln!(
-            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB (incl 160MiB SWA + 80MiB DF2 4096-rings, max_seq={} tok, pt_pages={})",
+            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB ({} slots x {}MiB, max_seq={} tok/slot, pt_pages={})",
             kv_map_bytes / (1024 * 1024),
+            num_kv_slots,
+            slot_kv_bytes / (1024 * 1024),
             max_seq_len,
             rt.pt_pages_used()
         );
@@ -1026,12 +1055,11 @@ impl Module for B70GlimmerModule {
         kprintln!("[ipc]  ivshmem READY (vram={} MiB); entering Muse-Glimmer loop", vram_total_mib);
 
         let mut weights_mapped_bytes: u64 = 0;
-        let mut seq_pos: u32 = 0;
-        let mut max_kv_written: u32 = 0;
+        let mut slots = [SlotState::EMPTY; MAX_KV_SLOTS];
+        let mut active_slot: usize = 0;
         let mut tokens_generated: u64 = 0;
         let mut last_step_us: u32 = 0;
         let mut sampling_cfg = SamplingConfig::GREEDY;
-        let mut counts_initialized = false;
         let mut gpu = GpuExec::new(&mut rt);
 
         loop {
@@ -1052,9 +1080,11 @@ impl Module for B70GlimmerModule {
                     wr_u32(&mut p, 4, vram_total_mib);
                     wr_u32(&mut p, 8, if hdr_ref.is_some() { 1 } else { 0 });
                     wr_u32(&mut p, 12, max_seq_len);
-                    wr_u32(&mut p, 16, seq_pos);
+                    wr_u32(&mut p, 16, slots[active_slot].seq_pos);
                     wr_u32(&mut p, 20, last_step_us);
                     wr_u64(&mut p, 24, tokens_generated);
+                    wr_u32(&mut p, 32, num_kv_slots as u32);
+                    wr_u32(&mut p, 36, active_slot as u32);
                     Message::new(MsgType::InfoResponse, msg.seq, &p)
                 }
                 MsgType::ModelInit => {
@@ -1071,8 +1101,9 @@ impl Module for B70GlimmerModule {
                         match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
                             Ok(()) => {
                                 weights_mapped_bytes = aligned as u64;
-                                seq_pos = 0;
-                                max_kv_written = 0;
+                                slots = [SlotState::EMPTY; MAX_KV_SLOTS];
+                                active_slot = 0;
+                                engine::set_active_kv_slot(0, slot_kv_bytes);
                                 unsafe { *(&raw mut MODEL_HDR) = None };
                                 Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
@@ -1112,15 +1143,18 @@ impl Module for B70GlimmerModule {
                         } else {
                             let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
                             unsafe { *(&raw mut MODEL_HDR) = Some(LoadedModel::Nvfp4(h)) };
-                            seq_pos = 0;
-                            max_kv_written = 0;
+                            slots = [SlotState::EMPTY; MAX_KV_SLOTS];
+                            active_slot = 0;
+                            engine::set_active_kv_slot(0, slot_kv_bytes);
                             kprintln!(
-                                "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB (Tile16x32 repack={}ms)",
+                                "[mdl]  CHGL4NV4 v{} READY: {}L H={} V={} weights={} MiB ({} KV slots x {}K, Tile16x32 repack={}ms)",
                                 h.version,
                                 h.num_layers,
                                 h.hidden_size,
                                 h.vocab_size,
                                 h.vram_total_bytes / (1024 * 1024),
+                                num_kv_slots,
+                                max_seq_len / 1024,
                                 rp_ms
                             );
                             let mut p = [0u8; 16];
@@ -1129,6 +1163,7 @@ impl Module for B70GlimmerModule {
                             wr_u32(&mut p, 0, used_mib);
                             wr_u32(&mut p, 4, vram_total_mib);
                             wr_u32(&mut p, 8, max_seq_len);
+                            wr_u32(&mut p, 12, num_kv_slots as u32);
                             Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
                     } else if let Some(h) = RcoHeader::from_bytes(hdr_buf) {
@@ -1139,15 +1174,18 @@ impl Module for B70GlimmerModule {
                         } else {
                             let rp_ms = chaos::time::now_us().saturating_sub(t_rp) / 1000;
                             unsafe { *(&raw mut MODEL_HDR) = Some(LoadedModel::Rco(h)) };
-                            seq_pos = 0;
-                            max_kv_written = 0;
+                            slots = [SlotState::EMPTY; MAX_KV_SLOTS];
+                            active_slot = 0;
+                            engine::set_active_kv_slot(0, slot_kv_bytes);
                             kprintln!(
-                                "[mdl]  CHGL3RCO v{} READY: {}L H={} V={} weights={} MiB (df2 repack={}ms)",
+                                "[mdl]  CHGL3RCO v{} READY: {}L H={} V={} weights={} MiB ({} KV slots x {}K, df2 repack={}ms)",
                                 h.version,
                                 h.num_layers,
                                 h.hidden_size,
                                 h.vocab_size,
                                 h.vram_total_bytes / (1024 * 1024),
+                                num_kv_slots,
+                                max_seq_len / 1024,
                                 rp_ms
                             );
                             let mut p = [0u8; 16];
@@ -1156,6 +1194,7 @@ impl Module for B70GlimmerModule {
                             wr_u32(&mut p, 0, used_mib);
                             wr_u32(&mut p, 4, vram_total_mib);
                             wr_u32(&mut p, 8, max_seq_len);
+                            wr_u32(&mut p, 12, num_kv_slots as u32);
                             Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
                     } else {
@@ -1174,18 +1213,38 @@ impl Module for B70GlimmerModule {
                             wr_u32(&mut p, 4, vram_total_mib);
                             wr_u32(&mut p, 8, if hdr_ref.is_some() { 1 } else { 0 });
                             wr_u32(&mut p, 12, max_seq_len);
-                            wr_u32(&mut p, 16, seq_pos);
+                            wr_u32(&mut p, 16, slots[active_slot].seq_pos);
                             wr_u32(&mut p, 20, last_step_us);
                             wr_u64(&mut p, 24, tokens_generated);
+                            wr_u32(&mut p, 32, num_kv_slots as u32);
+                            wr_u32(&mut p, 36, active_slot as u32);
                             Message::new(MsgType::InfoResponse, msg.seq, &p)
+                        }
+                        (CMD_SELECT_SLOT, _) => {
+                            // Flush any queued DFlash-2 tap commit into the outgoing slot before switching!
+                            let _ = gpu.flush();
+                            let slot_id = rd_u32(&msg.payload, 4) as usize;
+                            if slot_id >= num_kv_slots {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[16])
+                            } else {
+                                active_slot = slot_id;
+                                engine::set_active_kv_slot(active_slot, slot_kv_bytes);
+                                let mut p = [0u8; 16];
+                                wr_u32(&mut p, 0, active_slot as u32);
+                                wr_u32(&mut p, 4, num_kv_slots as u32);
+                                wr_u32(&mut p, 8, slots[active_slot].seq_pos);
+                                wr_u32(&mut p, 12, max_seq_len);
+                                Message::new(MsgType::ModelAck, msg.seq, &p)
+                            }
                         }
                         (CMD_RESET, _) => {
                             let _ = gpu.flush();
-                            seq_pos = 0;
-                            max_kv_written = 0;
-                            if sampling_cfg.has_penalties() || counts_initialized {
-                                clear_token_counts(&mut gpu);
-                                counts_initialized = true;
+                            let st = &mut slots[active_slot];
+                            st.seq_pos = 0;
+                            st.max_kv_written = 0;
+                            if sampling_cfg.has_penalties() || st.counts_initialized {
+                                clear_token_counts(&mut gpu, active_slot);
+                                st.counts_initialized = true;
                             }
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
@@ -1199,31 +1258,33 @@ impl Module for B70GlimmerModule {
                                 frequency_penalty: f32::from_bits(rd_u32(&msg.payload, 20)),
                             };
                             let reset_counts = rd_u32(&msg.payload, 24) != 0;
+                            let st = &mut slots[active_slot];
                             if (reset_counts && sampling_cfg.has_penalties())
-                                || (sampling_cfg.has_penalties() && !counts_initialized)
+                                || (sampling_cfg.has_penalties() && !st.counts_initialized)
                             {
-                                clear_token_counts(&mut gpu);
-                                counts_initialized = true;
+                                clear_token_counts(&mut gpu, active_slot);
+                                st.counts_initialized = true;
                             }
                             Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
                         (CMD_TRUNCATE, _) => {
                             let _ = gpu.flush();
                             let new_pos = rd_u32(&msg.payload, 4);
+                            let st = &mut slots[active_slot];
                             // Exact lossless 4096-slot ring safety check for SWA-2048 + DFlash-2:
                             // if `max_kv_written <= 4096` no slot ever wrapped; otherwise `[new_pos-2048 .. new_pos)`
                             // is untouched iff `max_kv_written - new_pos <= 2048`.
-                            let safe = new_pos <= seq_pos
-                                && (max_kv_written <= 4096
-                                    || max_kv_written.saturating_sub(new_pos) <= 2048);
+                            let safe = new_pos <= st.seq_pos
+                                && (st.max_kv_written <= 4096
+                                    || st.max_kv_written.saturating_sub(new_pos) <= 2048);
                             let mut p = [0u8; 8];
                             if safe {
-                                seq_pos = new_pos;
+                                st.seq_pos = new_pos;
                                 wr_u32(&mut p, 0, 1);
-                                wr_u32(&mut p, 4, seq_pos);
+                                wr_u32(&mut p, 4, st.seq_pos);
                             } else {
-                                seq_pos = 0;
-                                max_kv_written = 0;
+                                st.seq_pos = 0;
+                                st.max_kv_written = 0;
                                 wr_u32(&mut p, 0, 0);
                                 wr_u32(&mut p, 4, 0);
                             }
@@ -1257,29 +1318,31 @@ impl Module for B70GlimmerModule {
                                         chunk_buf[i] = rd_u32(raw, o);
                                     }
                                     let is_last = done + n == count;
+                                    let cur_pos = slots[active_slot].seq_pos;
                                     let res = match hdr {
                                         LoadedModel::Nvfp4(h) => engine::forward_chunk(
-                                            &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
+                                            &mut gpu, h, &chunk_buf[..n], cur_pos, max_seq_len,
                                             sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                         LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
-                                            &mut gpu, h, &chunk_buf[..n], seq_pos, max_seq_len,
+                                            &mut gpu, h, &chunk_buf[..n], cur_pos, max_seq_len,
                                             sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                     };
                                     match res {
                                         Ok(tok) => {
-                                            seq_pos = seq_pos.saturating_add(n as u32);
-                                            max_kv_written = max_kv_written.max(seq_pos);
+                                            let st = &mut slots[active_slot];
+                                            st.seq_pos = st.seq_pos.saturating_add(n as u32);
+                                            st.max_kv_written = st.max_kv_written.max(st.seq_pos);
                                             if let Some(t) = tok {
                                                 sampled = t;
                                                 tokens_generated += 1;
-                                                record_generated_token(&mut gpu, t, sampling_cfg);
+                                                record_generated_token(&mut gpu, active_slot, t, sampling_cfg);
                                             }
                                             done += n;
                                         }
                                         Err(e) => {
-                                            kprintln!("[pf]   ERROR at pos={}: {:?}", seq_pos, e);
+                                            kprintln!("[pf]   ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
                                             err_code = 11;
                                             break;
                                         }
@@ -1291,15 +1354,16 @@ impl Module for B70GlimmerModule {
                                     Message::new(MsgType::ErrorResponse, msg.seq, &[err_code])
                                 } else {
                                     kprintln!(
-                                        "[pf]   {} tok -> pos={} next={} ({} ms)",
+                                        "[pf]   slot={} {} tok -> pos={} next={} ({} ms)",
+                                        active_slot,
                                         count,
-                                        seq_pos,
+                                        slots[active_slot].seq_pos,
                                         sampled,
                                         dt_us / 1000
                                     );
                                     let mut p = [0u8; 16];
                                     wr_u32(&mut p, 0, sampled);
-                                    wr_u32(&mut p, 4, seq_pos);
+                                    wr_u32(&mut p, 4, slots[active_slot].seq_pos);
                                     wr_u32(&mut p, 8, dt_us);
                                     Message::new(MsgType::ModelAck, msg.seq, &p)
                                 }
@@ -1309,32 +1373,34 @@ impl Module for B70GlimmerModule {
                             let tok_id = rd_u32(&msg.payload, 4);
                             let inv_temp = f32::from_bits(rd_u32(&msg.payload, 8));
                             let rng_seed = rd_u64(&msg.payload, 12);
+                            let cur_pos = slots[active_slot].seq_pos;
                             let t0 = time::now_us();
                             let res = match hdr {
                                 LoadedModel::Nvfp4(h) => engine::forward_chunk(
-                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
+                                    &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
                                 ),
                                 LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
-                                    &mut gpu, h, &[tok_id], seq_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
+                                    &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
                                 ),
                             };
                             match res {
                                 Ok(Some(next_tok)) => {
-                                    seq_pos = seq_pos.saturating_add(1);
-                                    max_kv_written = max_kv_written.max(seq_pos);
+                                    let st = &mut slots[active_slot];
+                                    st.seq_pos = st.seq_pos.saturating_add(1);
+                                    st.max_kv_written = st.max_kv_written.max(st.seq_pos);
                                     tokens_generated += 1;
-                                    record_generated_token(&mut gpu, next_tok, sampling_cfg);
+                                    record_generated_token(&mut gpu, active_slot, next_tok, sampling_cfg);
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;
                                     last_step_us = dt_us;
                                     let mut p = [0u8; 16];
                                     wr_u32(&mut p, 0, next_tok);
-                                    wr_u32(&mut p, 4, seq_pos);
+                                    wr_u32(&mut p, 4, st.seq_pos);
                                     wr_u32(&mut p, 8, dt_us);
                                     Message::new(MsgType::ModelAck, msg.seq, &p)
                                 }
                                 Ok(None) => Message::new(MsgType::ErrorResponse, msg.seq, &[12]),
                                 Err(e) => {
-                                    kprintln!("[dec]  ERROR at pos={}: {:?}", seq_pos, e);
+                                    kprintln!("[dec]  ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
                                     Message::new(MsgType::ErrorResponse, msg.seq, &[13])
                                 }
                             }
@@ -1344,24 +1410,26 @@ impl Module for B70GlimmerModule {
                             let inv_temp = f32::from_bits(rd_u32(&msg.payload, 8));
                             let rng_seed = rd_u64(&msg.payload, 12);
                             let max_emit = (rd_u32(&msg.payload, 20) as usize).clamp(1, 16);
+                            let cur_pos = slots[active_slot].seq_pos;
                             let t0 = time::now_us();
                             let res = match hdr {
                                 LoadedModel::Nvfp4(h) => engine::speculative_step(
-                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
+                                    &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
                                 ),
                                 LoadedModel::Rco(h) => rco_engine::speculative_step_rco(
-                                    &mut gpu, h, anchor_tok, seq_pos, seq_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
+                                    &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
                                 ),
                             };
                             match res {
                                 Ok((acc, emitted)) => {
                                     let b_ver = (glimmer_proto::DF_BLOCK_SIZE as u32)
-                                        .min(max_seq_len.saturating_sub(seq_pos));
-                                    max_kv_written = max_kv_written.max(seq_pos.saturating_add(b_ver));
-                                    seq_pos = seq_pos.saturating_add(acc as u32);
+                                        .min(max_seq_len.saturating_sub(cur_pos));
+                                    let st = &mut slots[active_slot];
+                                    st.max_kv_written = st.max_kv_written.max(cur_pos.saturating_add(b_ver));
+                                    st.seq_pos = st.seq_pos.saturating_add(acc as u32);
                                     tokens_generated += acc as u64;
                                     for &et in &emitted[..acc] {
-                                        record_generated_token(&mut gpu, et, sampling_cfg);
+                                        record_generated_token(&mut gpu, active_slot, et, sampling_cfg);
                                     }
                                     let dt_us = time::now_us().saturating_sub(t0) as u32;
                                     last_step_us = dt_us;
@@ -1374,12 +1442,12 @@ impl Module for B70GlimmerModule {
                                     }
                                     let mut p = [0u8; 16];
                                     wr_u32(&mut p, 0, acc as u32);
-                                    wr_u32(&mut p, 4, seq_pos);
+                                    wr_u32(&mut p, 4, st.seq_pos);
                                     wr_u32(&mut p, 8, dt_us);
                                     Message::new(MsgType::ModelAck, msg.seq, &p)
                                 }
                                 Err(e) => {
-                                    kprintln!("[spec] ERROR at pos={}: {:?}", seq_pos, e);
+                                    kprintln!("[spec] ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
                                     Message::new(MsgType::ErrorResponse, msg.seq, &[15])
                                 }
                             }

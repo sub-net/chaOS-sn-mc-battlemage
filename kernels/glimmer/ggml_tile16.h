@@ -46,40 +46,34 @@
   #define SLM_LUT_WORDS  16u
 #elif QTYPE == QT_IQ3_S
   #define TILE_BYTES     (110ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  512u
+  #define HAS_SLM_LUT2   1
+  #define SLM_LUT_ELEMS  512u
 #elif QTYPE == QT_Q3_K
   #define TILE_BYTES     (110ul * 16ul)
-  #define SLM_LUT_WORDS  1u
 #elif QTYPE == QT_IQ3_XXS
   #define TILE_BYTES     (98ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  0u
+  #define HAS_SLM_LUT2   1
+  #define SLM_LUT_ELEMS  256u
 #elif QTYPE == QT_Q2_K
   #define TILE_BYTES     (84ul * 16ul)
-  #define SLM_LUT_WORDS  1u
 #elif QTYPE == QT_IQ2_S
   #define TILE_BYTES     (82ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  4608u
 #elif QTYPE == QT_IQ2_XS
   #define TILE_BYTES     (74ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  2560u
 #elif QTYPE == QT_Q2_0
   #define TILE_BYTES     (72ul * 16ul)
-  #define SLM_LUT_WORDS  1u
 #elif QTYPE == QT_IQ2_XXS
   #define TILE_BYTES     (66ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  1536u
 #elif QTYPE == QT_IQ1_M
   #define TILE_BYTES     (56ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  8704u
 #elif QTYPE == QT_IQ1_S
   #define TILE_BYTES     (50ul * 16ul)
-  #define SLM_LUT_WORDS  1u
   #define TABLE_FP16_U32_OFF  8704u
 #endif
 
@@ -91,6 +85,16 @@ static inline void ggml_load_iq4xs_lut(uint tid, __local half *s_kv) {
                 (tid == 8u) ?    1 : (tid == 9u) ?   13 : (tid == 10u) ? 25 : (tid == 11u) ? 38 :
                 (tid == 12u) ?  53 : (tid == 13u) ?  69 : (tid == 14u) ? 89 : 113;
         s_kv[tid] = (half)v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+#elif defined(HAS_SLM_LUT2)
+static inline void ggml_load_slm_lut2(uint tid, __global const uint *tables_u32, __local uint2 *s_lut) {
+    __global const uint4 *src = (__global const uint4 *)(tables_u32 + TABLE_FP16_U32_OFF);
+    __local uint4 *dst = (__local uint4 *)s_lut;
+    #pragma unroll
+    for (uint i = tid; i < (SLM_LUT_ELEMS >> 1); i += 128u) {
+        dst[i] = src[i];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 }
@@ -160,6 +164,8 @@ static inline float ggml_dot_tile256(
     __global const uint *tables_u32
 #if QTYPE == QT_IQ4_XS
     , __local const half *kv
+#elif defined(HAS_SLM_LUT2)
+    , __local const uint2 *lut
 #endif
 ) {
     __global const uint *wp = (__global const uint *)tile_ptr;
@@ -253,7 +259,6 @@ static inline float ggml_dot_tile256(
     }
 
 #elif QTYPE == QT_IQ3_S
-    __global const uint2 *lut = (__global const uint2 *)(tables_u32 + TABLE_FP16_U32_OFF);
     float d = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(wp + 27u * 16u)));
     uint2 qhw = intel_sub_group_block_read2(wp + 16u * 16u);
     uint  scw = intel_sub_group_block_read(wp + 26u * 16u);
@@ -322,7 +327,6 @@ static inline float ggml_dot_tile256(
     }
 
 #elif QTYPE == QT_IQ3_XXS
-    __global const uint2 *lut = (__global const uint2 *)(tables_u32 + TABLE_FP16_U32_OFF);
     float d = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(wp + 24u * 16u)));
     __attribute__((opencl_unroll_hint(1)))
     for (uint hh = 0u; hh < 2u; ++hh) {
@@ -609,6 +613,8 @@ static inline void ggml_dpas_tile256(
     __global const uint *tables_u32,
 #if QTYPE == QT_IQ4_XS
     __local const half *kv,
+#elif defined(HAS_SLM_LUT2)
+    __local const uint2 *lut,
 #endif
     float8 *c0_io, float8 *c1_io, float8 *c2_io, float8 *c3_io,
     float8 *c4_io, float8 *c5_io, float8 *c6_io, float8 *c7_io
@@ -635,6 +641,8 @@ static inline void ggml_dpas_tile256(
     __global const uint *tables_u32,
 #if QTYPE == QT_IQ4_XS
     __local const half *kv,
+#elif defined(HAS_SLM_LUT2)
+    __local const uint2 *lut,
 #endif
     float8 *c0_io, float8 *c1_io
 ) {
@@ -733,7 +741,6 @@ static inline void ggml_dpas_tile256(
     }
 
 #elif QTYPE == QT_IQ3_S
-    __global const uint2 *lut = (__global const uint2 *)(tables_u32 + TABLE_FP16_U32_OFF);
     float d = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(wp + 27u * 16u)));
     uint2 qhw = intel_sub_group_block_read2(wp + 16u * 16u);
     uint  scw = intel_sub_group_block_read(wp + 26u * 16u);
@@ -802,7 +809,6 @@ static inline void ggml_dpas_tile256(
     }
 
 #elif QTYPE == QT_IQ3_XXS
-    __global const uint2 *lut = (__global const uint2 *)(tables_u32 + TABLE_FP16_U32_OFF);
     float d = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(wp + 24u * 16u)));
     __attribute__((opencl_unroll_hint(1)))
     for (uint hh = 0u; hh < 2u; ++hh) {

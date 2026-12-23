@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaos_ipc::{BULK_OFFSET, GuestState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 use glimmer_proto::{
     CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
-    CMD_SET_SAMPLING, CMD_TRUNCATE, GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader, SamplingConfig,
+    CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader,
+    SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig,
 };
 use serde::Deserialize;
 
@@ -104,11 +105,95 @@ fn gpu_label_from_device_id(did: u32) -> &'static str {
     }
 }
 
+#[derive(Clone, Default)]
+struct KvSlotCache {
+    tokens: Vec<u32>,
+    max_kv_written: usize,
+    last_used: u64,
+}
+
+/// Choose the best KV cache slot for `prompt_tokens`:
+/// 1. True continuation of an existing conversation (`usable > 0` and rolls back <= 32 tokens from that slot),
+///    picking the longest shared prefix (tie-break by most-recently-used).
+/// 2. First empty slot (`tokens.is_empty()`), so a new session that only shares a system prompt never
+///    cannibalizes another live conversation while idle slots exist.
+/// 3. If all slots are occupied, prefer a substantial prefix match (`usable >= 256` and rolls back <= half
+///    of the slot), otherwise evict the least-recently-used slot (lowest `last_used`).
+fn pick_best_kv_slot(slots: &[KvSlotCache], prompt_tokens: &[u32]) -> (usize, usize) {
+    let max_reuse = prompt_tokens.len().saturating_sub(1);
+    let mut best_cont: Option<(usize, usize, u64)> = None;
+    let mut best_branch: Option<(usize, usize, u64)> = None;
+    for (idx, s) in slots.iter().enumerate() {
+        if s.tokens.is_empty() {
+            continue;
+        }
+        let common = s
+            .tokens
+            .iter()
+            .zip(prompt_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(max_reuse);
+        let safe = s.max_kv_written <= SWA_RING_SLOTS
+            || s.max_kv_written.saturating_sub(common) <= SWA_WINDOW;
+        let usable = if safe { common } else { 0 };
+        if usable == 0 {
+            continue;
+        }
+        let lost = s.tokens.len().saturating_sub(usable);
+        if lost <= 32 {
+            let better = match best_cont {
+                None => true,
+                Some((_, b_len, b_ts)) => usable > b_len || (usable == b_len && s.last_used > b_ts),
+            };
+            if better {
+                best_cont = Some((idx, usable, s.last_used));
+            }
+        } else if usable >= 256 && lost <= usable {
+            let better = match best_branch {
+                None => true,
+                Some((_, b_len, b_ts)) => usable > b_len || (usable == b_len && s.last_used > b_ts),
+            };
+            if better {
+                best_branch = Some((idx, usable, s.last_used));
+            }
+        }
+    }
+    if let Some((idx, usable, _)) = best_cont {
+        return (idx, usable);
+    }
+    if let Some((idx, _)) = slots.iter().enumerate().find(|(_, s)| s.tokens.is_empty()) {
+        return (idx, 0);
+    }
+    if let Some((idx, usable, _)) = best_branch {
+        return (idx, usable);
+    }
+    let lru_idx = slots
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, s)| s.last_used)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let s = &slots[lru_idx];
+    let common = s
+        .tokens
+        .iter()
+        .zip(prompt_tokens.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(max_reuse);
+    let safe = s.max_kv_written <= SWA_RING_SLOTS
+        || s.max_kv_written.saturating_sub(common) <= SWA_WINDOW;
+    (lru_idx, if safe { common } else { 0 })
+}
+
 struct MappedShm {
     ptr: *mut u8,
     len: usize,
     seq: u64,
-    cached_tokens: Vec<u32>,
+    slots: Vec<KvSlotCache>,
+    active_slot: usize,
+    slot_clock: u64,
 }
 
 unsafe impl Send for MappedShm {}
@@ -144,8 +229,41 @@ impl MappedShm {
             ptr: ptr as *mut u8,
             len,
             seq: 1,
-            cached_tokens: Vec::new(),
+            slots: vec![KvSlotCache::default()],
+            active_slot: 0,
+            slot_clock: 0,
         })
+    }
+
+    fn init_slots(&mut self, n: usize) {
+        let count = n.max(1);
+        self.slots = vec![KvSlotCache::default(); count];
+        self.active_slot = 0;
+        self.slot_clock = 0;
+    }
+
+    fn sync_slots_from_guest(&mut self) -> Result<usize, String> {
+        let resp = self.rpc(MsgType::TokenStep, &CMD_HEALTH.to_le_bytes(), Duration::from_secs(5))?;
+        let n = u32::from_le_bytes(resp.payload[32..36].try_into().unwrap()) as usize;
+        let active = u32::from_le_bytes(resp.payload[36..40].try_into().unwrap()) as usize;
+        let count = n.max(1);
+        if self.slots.len() != count {
+            self.slots = vec![KvSlotCache::default(); count];
+        }
+        self.active_slot = active.min(count - 1);
+        Ok(count)
+    }
+
+    fn select_slot(&mut self, slot_id: usize) -> Result<(), String> {
+        if slot_id == self.active_slot {
+            return Ok(());
+        }
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&CMD_SELECT_SLOT.to_le_bytes());
+        p[4..8].copy_from_slice(&(slot_id as u32).to_le_bytes());
+        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        self.active_slot = slot_id;
+        Ok(())
     }
 
     fn layout(&self) -> &ShmLayout {
@@ -245,20 +363,24 @@ impl MappedShm {
         let used_mib = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap());
         let total_mib = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
         let max_seq = u32::from_le_bytes(ack.payload[8..12].try_into().unwrap());
+        let kv_slots = (u32::from_le_bytes(ack.payload[12..16].try_into().unwrap()) as usize).max(1);
         eprintln!(
-            "[proxy] model READY in {:.2}s (VRAM {}/{} MiB, max_seq={})",
+            "[proxy] model READY in {:.2}s (VRAM {}/{} MiB, {} KV slots x {} tok)",
             t0.elapsed().as_secs_f64(),
             used_mib,
             total_mib,
+            kv_slots,
             max_seq
         );
-        self.cached_tokens.clear();
+        self.init_slots(kv_slots);
         Ok((used_mib, total_mib, max_seq))
     }
 
     fn reset(&mut self) -> Result<(), String> {
         self.rpc(MsgType::TokenStep, &CMD_RESET.to_le_bytes(), Duration::from_secs(10))?;
-        self.cached_tokens.clear();
+        let s = &mut self.slots[self.active_slot];
+        s.tokens.clear();
+        s.max_kv_written = 0;
         Ok(())
     }
 
@@ -269,29 +391,29 @@ impl MappedShm {
         let ack = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
         let reused = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap()) != 0;
         let pos = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
+        let s = &mut self.slots[self.active_slot];
         if reused {
-            self.cached_tokens.truncate(pos as usize);
+            s.tokens.truncate(pos as usize);
         } else {
-            self.cached_tokens.clear();
+            s.tokens.clear();
+            s.max_kv_written = 0;
         }
         Ok((reused, pos))
     }
 
-    /// Reuse the longest lossless KV prefix shared with `prompt_tokens` (leaving >= 1 token to sample),
-    /// returning `(reused_prefix_len, sampled_tok, new_pos, pf_us)`.
+    /// Select the best KV slot (longest rollback-safe prefix hit, empty, or LRU), configure sampling
+    /// on that slot, reuse the longest shared KV prefix (leaving >= 1 token to sample), and prefill the delta.
+    /// Returns `(slot_id, reused_prefix_len, sampled_tok, new_pos, pf_us)`.
     fn prefill_cached(
         &mut self,
         prompt_tokens: &[u32],
         inv_temp: f32,
+        sampling: SamplingConfig,
         seed: u64,
-    ) -> Result<(usize, u32, u32, u32), String> {
-        let common = self
-            .cached_tokens
-            .iter()
-            .zip(prompt_tokens.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let want_reuse = common.min(prompt_tokens.len().saturating_sub(1));
+    ) -> Result<(usize, usize, u32, u32, u32), String> {
+        let (best_slot, want_reuse) = pick_best_kv_slot(&self.slots, prompt_tokens);
+        self.select_slot(best_slot)?;
+        self.set_sampling(sampling, true)?;
         let reused_len = if want_reuse > 0 {
             let (ok, pos) = self.truncate(want_reuse)?;
             if ok { pos as usize } else { 0 }
@@ -301,7 +423,9 @@ impl MappedShm {
         };
         let delta = &prompt_tokens[reused_len..];
         let (tok, pos, dt_us) = self.prefill(delta, inv_temp, seed)?;
-        Ok((reused_len, tok, pos, dt_us))
+        self.slot_clock += 1;
+        self.slots[best_slot].last_used = self.slot_clock;
+        Ok((best_slot, reused_len, tok, pos, dt_us))
     }
 
     fn set_sampling(&mut self, cfg: SamplingConfig, reset_counts: bool) -> Result<(), String> {
@@ -343,7 +467,9 @@ impl MappedShm {
         let tok = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap());
         let pos = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
         let dt_us = u32::from_le_bytes(ack.payload[8..12].try_into().unwrap());
-        self.cached_tokens.extend_from_slice(tokens);
+        let s = &mut self.slots[self.active_slot];
+        s.tokens.extend_from_slice(tokens);
+        s.max_kv_written = s.max_kv_written.max(s.tokens.len());
         Ok((tok, pos, dt_us))
     }
 
@@ -362,7 +488,9 @@ impl MappedShm {
         let next = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap());
         let pos = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
         let dt_us = u32::from_le_bytes(ack.payload[8..12].try_into().unwrap());
-        self.cached_tokens.push(tok_id);
+        let s = &mut self.slots[self.active_slot];
+        s.tokens.push(tok_id);
+        s.max_kv_written = s.max_kv_written.max(s.tokens.len());
         Ok((next, pos, dt_us))
     }
 
@@ -388,10 +516,14 @@ impl MappedShm {
         for i in 0..acc {
             toks.push(u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
         }
-        // `speculative_step` commits `anchor_tok` + `toks[0..acc-1]` (`acc` tokens) into KV + DFlash-2 ring.
+        // `speculative_step` commits `anchor_tok` + `toks[0..acc-1]` (`acc` tokens) into KV + DFlash-2 ring,
+        // while verify writes up to `16` positions ahead (`cur_pos + 16`).
         if acc > 0 {
-            self.cached_tokens.push(anchor_tok);
-            self.cached_tokens.extend_from_slice(&toks[..acc - 1]);
+            let s = &mut self.slots[self.active_slot];
+            let pre_len = s.tokens.len();
+            s.tokens.push(anchor_tok);
+            s.tokens.extend_from_slice(&toks[..acc - 1]);
+            s.max_kv_written = s.max_kv_written.max(pre_len + 16);
         }
         Ok((toks, pos, dt_us))
     }
@@ -406,6 +538,8 @@ impl MappedShm {
         let seq_pos = u32::from_le_bytes(resp.payload[16..20].try_into().unwrap());
         let last_step_us = u32::from_le_bytes(resp.payload[20..24].try_into().unwrap());
         let tokens = u64::from_le_bytes(resp.payload[24..32].try_into().unwrap());
+        let kv_slots = (u32::from_le_bytes(resp.payload[32..36].try_into().unwrap()) as usize).max(1);
+        let active_slot = u32::from_le_bytes(resp.payload[36..40].try_into().unwrap()) as usize;
         Ok(serde_json::json!({
             "status": "ok",
             "model": MODEL_ID,
@@ -414,6 +548,8 @@ impl MappedShm {
             "model_loaded": loaded,
             "vram_used_mib": used_mib,
             "vram_total_mib": total_mib,
+            "kv_slots": kv_slots,
+            "active_slot": active_slot,
             "max_seq_len": max_seq,
             "seq_pos": seq_pos,
             "last_step_us": last_step_us,
@@ -648,17 +784,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let mut shm = state.shm.lock().unwrap();
             let t_start = Instant::now();
-            if let Err(e) = shm.set_sampling(sampling, true) {
-                send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
-                return;
-            }
-            let (cached_len, cur_tok, _, pf_us) = match shm.prefill_cached(&prompt_tokens, inv_temp, base_seed) {
+            let (kv_slot, cached_len, cur_tok, _, pf_us) = match shm.prefill_cached(&prompt_tokens, inv_temp, sampling, base_seed) {
                 Ok(r) => r,
                 Err(e) => {
                     send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
                     return;
                 }
             };
+            let _ = kv_slot;
 
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1006,6 +1139,8 @@ fn main() {
     if !skip_upload {
         let mp = model_path.expect("--model /path/to/muse-glimmer.chaosbin is required");
         shm.upload_model(&mp).expect("upload CHGL4NV4 model");
+    } else {
+        let _ = shm.sync_slots_from_guest();
     }
 
     if let Some(pm) = bench_m {
@@ -1036,13 +1171,16 @@ fn main() {
             turn += 1;
             let ids = tok.encode_chat(&msgs, false, Some("none"));
             let t0 = Instant::now();
-            shm.set_sampling(cli_sampling, true).expect("set_sampling");
             let (cached_len, cur, _, pf_us) = if turn == 1 {
+                shm.set_sampling(cli_sampling, true).expect("set_sampling");
                 shm.reset().expect("reset");
                 let (c, p, u) = shm.prefill(&ids, cli_inv_temp, cli_seed).expect("prefill");
                 (0usize, c, p, u)
             } else {
-                shm.prefill_cached(&ids, cli_inv_temp, cli_seed).expect("prefill_cached")
+                let (_, r, c, p, u) = shm
+                    .prefill_cached(&ids, cli_inv_temp, cli_sampling, cli_seed)
+                    .expect("prefill_cached");
+                (r, c, p, u)
             };
             let delta_len = ids.len().saturating_sub(cached_len);
             eprintln!(
@@ -1130,7 +1268,39 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::ReasoningLoopGuard;
+    use super::{KvSlotCache, ReasoningLoopGuard, pick_best_kv_slot};
+
+    #[test]
+    fn kv_slot_picker_reuses_longest_prefix_and_evicts_lru() {
+        let mut slots = vec![KvSlotCache::default(); 3];
+        // Realistic chats sharing a 150-token system prompt!
+        let sys: Vec<u32> = (1..=150).collect();
+        let mut p_a = sys.clone();
+        p_a.extend(1000..1500);
+        let mut p_b = sys.clone();
+        p_b.extend(2000..2500);
+        let mut p_c = sys.clone();
+        p_c.extend(3000..3500);
+
+        // New sessions sharing only the system prompt take empty slots 0, 1, 2 without cannibalizing each other!
+        assert_eq!(pick_best_kv_slot(&slots, &p_a), (0, 0));
+        slots[0] = KvSlotCache { tokens: p_a.clone(), max_kv_written: p_a.len(), last_used: 1 };
+        assert_eq!(pick_best_kv_slot(&slots, &p_b), (1, 0));
+        slots[1] = KvSlotCache { tokens: p_b.clone(), max_kv_written: p_b.len(), last_used: 2 };
+        assert_eq!(pick_best_kv_slot(&slots, &p_c), (2, 0));
+        slots[2] = KvSlotCache { tokens: p_c.clone(), max_kv_written: p_c.len(), last_used: 3 };
+
+        // Follow-up on Session A hits slot 0 with full prefix!
+        let mut p_a2 = p_a.clone();
+        p_a2.extend(9000..9020);
+        assert_eq!(pick_best_kv_slot(&slots, &p_a2), (0, p_a.len()));
+        slots[0] = KvSlotCache { tokens: p_a2.clone(), max_kv_written: p_a2.len(), last_used: 4 };
+
+        // Unrelated Session D (still sharing the 150-tok system prompt) evicts LRU slot 1 and reuses sys!
+        let mut p_d = sys.clone();
+        p_d.extend(4000..4500);
+        assert_eq!(pick_best_kv_slot(&slots, &p_d), (1, 150));
+    }
 
     #[test]
     fn reasoning_loop_guard_catches_cycles_and_allows_normal_thinking() {

@@ -129,7 +129,9 @@ pub const PAD_TOKEN_ID: u32 = 200_018;
 
 /// Maximum tokens processed in one prefill micro-batch (`scratch` sized for `128`).
 pub const MAX_PREFILL_BATCH: usize = 128;
-/// Default lossless BF16 KV context length on 24 GiB B60 (`1.625 GiB` Global + `78 MiB` SWA).
+/// Maximum independent lossless BF16 KV cache slots (`4 x 128K` on 32 GiB B70, `3 x 128K` on 24 GiB B60).
+pub const MAX_KV_SLOTS: usize = 4;
+/// Default lossless BF16 KV context length per slot (`1.86 GiB` per 128K slot).
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
 /// Per-token lossless BF16 KV row bytes (`K[256] + V[256]` BF16 = `1,024 B`).
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2;
@@ -288,10 +290,16 @@ pub mod scratch {
     pub const DF_VERIFY_TOKS: u64 = 0x06F5_0000;
     /// Pre-expanded FP16 GGML codebook LUTs (`66 KiB`, `0x06F6_0000 .. 0x06F7_0800`) for zero-SLM L1 reads.
     pub const RCO_TABLES_FP16: u64 = 0x06F6_0000;
-    /// Per-vocab generated token counts `u8[202048]` (`256 KiB` slot, `0x06F8_0000 .. 0x06FC_0000`) for presence/frequency penalties.
-    pub const TOKEN_COUNTS: u64 = 0x06F8_0000;
-    /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x0800_0000` = `16 MiB`).
+    /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x07E0_0000` = `14 MiB`).
     pub const X_F16: u64 = 0x0700_0000;
+    /// Per-slot generated token counts `u8[202048]` (`256 KiB` stride x `MAX_KV_SLOTS` = `1 MiB`, `0x07E0_0000 .. 0x07F0_0000`).
+    pub const TOKEN_COUNTS: u64 = 0x07E0_0000;
+    pub const TOKEN_COUNTS_STRIDE: u64 = 0x0004_0000;
+
+    #[inline]
+    pub const fn token_counts_off(slot: usize) -> u64 {
+        TOKEN_COUNTS + (slot as u64) * TOKEN_COUNTS_STRIDE
+    }
 }
 
 /// `MsgType::TokenStep` sub-commands in `payload[0..4]`.
@@ -324,6 +332,10 @@ pub const CMD_TRUNCATE: u32 = 6;
 /// Configure GPU Stage-2 sampling (`top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`)
 /// and optionally zero `TOKEN_COUNTS` (`reset_counts = 1`) for a new generation.
 pub const CMD_SET_SAMPLING: u32 = 7;
+/// Switch active KV cache slot (`payload[4..8] = slot_id` in `0..num_kv_slots`) in O(1) with zero DMA.
+/// Reply `ModelAck`: `payload[0..4] = active_slot`, `payload[4..8] = num_kv_slots`,
+/// `payload[8..12] = seq_pos`, `payload[12..16] = max_seq_len`.
+pub const CMD_SELECT_SLOT: u32 = 8;
 
 /// GPU Stage-2 sampling configuration shared across `CHGL4NV4` and `CHGL3RCO`.
 #[derive(Debug, Clone, Copy)]
@@ -498,6 +510,12 @@ pub const fn global_kv_bytes(max_seq_len: u32) -> u64 {
     raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024)
 }
 
+/// Total lossless BF16 KV bytes for one full slot (SWA-2048 4096-ring + DFlash-2 4096-ring + Global `max_seq_len`).
+#[inline]
+pub const fn kv_slot_bytes(max_seq_len: u32) -> u64 {
+    SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(max_seq_len)
+}
+
 // ---------------------------------------------------------------------------
 // Exact `CHGL3RCO` v1 binary header (`9,784` bytes at file offset `0`)
 // ---------------------------------------------------------------------------
@@ -624,10 +642,13 @@ mod tests {
         assert!(VRAM_WEIGHTS_BASE + WEIGHTS_ARENA_MAX_BYTES <= VRAM_SCRATCH_BASE);
         assert!(VRAM_SCRATCH_BASE + SCRATCH_ARENA_BYTES as u64 <= VRAM_KV_BASE);
 
-        // Full 128K lossless BF16 KV + 40 MiB DFlash-2 ring + 16.34 GiB CHGL4NV4 fits well below 24 GiB B60!
-        let kv_end = VRAM_KV_BASE + SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(DEFAULT_MAX_SEQ_LEN);
-        assert!(kv_end <= 20 * GIB);
+        // 3 full 128K lossless BF16 KV slots fit on 24 GiB B60 (24,464 MiB usable); 4 slots fit on 32 GiB B70.
+        let one_slot = kv_slot_bytes(DEFAULT_MAX_SEQ_LEN);
+        assert_eq!(one_slot, 1904 * MIB);
+        assert!(VRAM_KV_BASE + 3 * one_slot <= 24_464 * MIB);
+        assert!(VRAM_KV_BASE + (MAX_KV_SLOTS as u64) * one_slot <= 32_656 * MIB);
         assert!(MIN_USABLE_VRAM_BYTES <= 23 * GIB);
-        assert!(scratch::DF_VERIFY_TOKS + 64 * 1024 <= SCRATCH_ARENA_BYTES as u64);
+        assert!(scratch::X_F16 + (MAX_PREFILL_BATCH as u64) * (5 * HIDDEN_SIZE as u64) * 2 <= scratch::TOKEN_COUNTS);
+        assert!(scratch::token_counts_off(MAX_KV_SLOTS) <= SCRATCH_ARENA_BYTES as u64);
     }
 }

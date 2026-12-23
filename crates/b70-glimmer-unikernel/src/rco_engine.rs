@@ -141,9 +141,9 @@ fn push_rco_linear_ex(
             pack_u32x2(out_col_off, out_row_stride),
         ];
         if no_barrier {
-            gpu.push_op_nobarrier(kslot::RCO_M64_BASE + qt, [ceil_div(n, 128), ceil_div(m, 64), split_k], &desc)
+            gpu.push_op_nobarrier(kslot::RCO_M64_BASE + qt, [ceil_div(m, 64), ceil_div(n, 128), split_k], &desc)
         } else {
-            gpu.push_op(kslot::RCO_M64_BASE + qt, [ceil_div(n, 128), ceil_div(m, 64), split_k], &desc)
+            gpu.push_op(kslot::RCO_M64_BASE + qt, [ceil_div(m, 64), ceil_div(n, 128), split_k], &desc)
         }
     }
 }

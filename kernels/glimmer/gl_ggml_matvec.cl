@@ -40,9 +40,13 @@ __kernel void gl_ggml_matvec(
     uint r    = get_group_id(1);
     uint sk   = get_group_id(2);
     uint sg   = get_sub_group_id();       // 0..7
+    uint tid  = sg * 16u + get_sub_group_local_id();
 #if QTYPE == QT_IQ4_XS
     __local half s_kv[16];
-    ggml_load_iq4xs_lut(sg * 16u + get_sub_group_local_id(), s_kv);
+    ggml_load_iq4xs_lut(tid, s_kv);
+#elif defined(HAS_SLM_LUT2)
+    __local uint2 s_lut[SLM_LUT_ELEMS];
+    ggml_load_slm_lut2(tid, tables_u32, s_lut);
 #endif
 
     uint nb_tot   = K >> 8;
@@ -68,6 +72,8 @@ __kernel void gl_ggml_matvec(
                 wt + (ulong)nb * TILE_BYTES, xr + (ulong)(nb << 7), tables_u32
 #if QTYPE == QT_IQ4_XS
                 , s_kv
+#elif defined(HAS_SLM_LUT2)
+                , s_lut
 #endif
             );
         }

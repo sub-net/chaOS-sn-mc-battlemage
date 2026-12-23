@@ -1,6 +1,8 @@
 //! 52-layer Meta Muse Glimmer 1.5 30B NVFP4 (`CHGL4NV4` v1) + DFlash-2 `B=16` Speculative Engine
 //! on Xe2 `CcsRuntime` (Intel Arc Pro B60 24 GiB `BMG-G21` with or without ReBAR & B70 32 GiB `BMG-G31`).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use chaos::bmg::ccs::CcsError;
 use glimmer_proto::{
     DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_KV_DIM, DF_KV_RING_BYTES, DF_KV_RING_LAYER_BYTES,
@@ -24,19 +26,34 @@ pub(crate) const fn wt_va(off: u64) -> u64 {
     GPU_VA_WEIGHTS_BASE + off
 }
 
+static ACTIVE_KV_BASE_VA: AtomicU64 = AtomicU64::new(GPU_VA_KV_BASE);
+static ACTIVE_TOKEN_COUNTS_OFF: AtomicU64 = AtomicU64::new(scratch::TOKEN_COUNTS);
+
 #[inline]
-pub(crate) const fn swa_layer_va(swa_idx: u32) -> u64 {
-    GPU_VA_KV_BASE + (swa_idx as u64) * ((SWA_RING_SLOTS * KV_ROW_BYTES) as u64)
+pub fn set_active_kv_slot(slot_id: usize, slot_kv_bytes: u64) {
+    ACTIVE_KV_BASE_VA.store(
+        GPU_VA_KV_BASE + (slot_id as u64) * slot_kv_bytes,
+        Ordering::Relaxed,
+    );
+    ACTIVE_TOKEN_COUNTS_OFF.store(scratch::token_counts_off(slot_id), Ordering::Relaxed);
 }
 
 #[inline]
-pub(crate) const fn df_ring_layer_va(dl: u32) -> u64 {
-    GPU_VA_KV_BASE + SWA_KV_BYTES + (dl as u64) * DF_KV_RING_LAYER_BYTES
+pub(crate) fn swa_layer_va(swa_idx: u32) -> u64 {
+    ACTIVE_KV_BASE_VA.load(Ordering::Relaxed)
+        + (swa_idx as u64) * ((SWA_RING_SLOTS * KV_ROW_BYTES) as u64)
 }
 
 #[inline]
-pub(crate) const fn global_layer_va(global_idx: u32, max_seq_len: u32) -> u64 {
-    GPU_VA_KV_BASE
+pub(crate) fn df_ring_layer_va(dl: u32) -> u64 {
+    ACTIVE_KV_BASE_VA.load(Ordering::Relaxed)
+        + SWA_KV_BYTES
+        + (dl as u64) * DF_KV_RING_LAYER_BYTES
+}
+
+#[inline]
+pub(crate) fn global_layer_va(global_idx: u32, max_seq_len: u32) -> u64 {
+    ACTIVE_KV_BASE_VA.load(Ordering::Relaxed)
         + SWA_KV_BYTES
         + DF_KV_RING_BYTES
         + (global_idx as u64) * ((max_seq_len as u64) * (KV_ROW_BYTES as u64))
@@ -742,7 +759,7 @@ pub(crate) fn push_lm_head_m16_sample(
     base_pos: u32,
 ) -> Result<(), CcsError> {
     let tok_counts_va = if sampling.has_penalties() {
-        scr_va(scratch::TOKEN_COUNTS)
+        scr_va(ACTIVE_TOKEN_COUNTS_OFF.load(Ordering::Relaxed))
     } else {
         0u64
     };

@@ -33,13 +33,25 @@ __kernel void gl_ggml_m16(
     uint out_col_off                = (uint)(desc[6] & 0xFFFFFFFFul);
     uint out_row_stride             = (uint)(desc[6] >> 32);
 
+#ifdef GGML_M64
+    // M-inner (`groups_x = ceil(M/64)`), N-outer (`groups_y = ceil(N/128)`):
+    // Keeps all M-tiles for the same N-stripe resident in L2 simultaneously,
+    // cutting prefill DRAM weight reads by ~2x on M=128!
+    uint wg_m = get_group_id(0);
+    uint wg_n = get_group_id(1);
+#else
     uint wg_n = get_group_id(0);
     uint wg_m = get_group_id(1);
+#endif
     uint sk   = get_group_id(2);
     uint sg   = get_sub_group_id();       // 0..7
+    uint tid  = sg * 16u + get_sub_group_local_id();
 #if QTYPE == QT_IQ4_XS
     __local half s_kv[16];
-    ggml_load_iq4xs_lut(sg * 16u + get_sub_group_local_id(), s_kv);
+    ggml_load_iq4xs_lut(tid, s_kv);
+#elif defined(HAS_SLM_LUT2)
+    __local uint2 s_lut[SLM_LUT_ELEMS];
+    ggml_load_slm_lut2(tid, tables_u32, s_lut);
 #endif
 
     uint n_tiles = N >> 4;
@@ -79,6 +91,8 @@ __kernel void gl_ggml_m16(
             tables_u32,
 #if QTYPE == QT_IQ4_XS
             s_kv,
+#elif defined(HAS_SLM_LUT2)
+            s_lut,
 #endif
             &c0, &c1
 #ifdef GGML_M64
