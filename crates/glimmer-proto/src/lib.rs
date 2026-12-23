@@ -334,9 +334,103 @@ pub const CMD_SET_SAMPLING: u32 = 7;
 /// Reply `ModelAck`: `payload[0..4] = active_slot`, `payload[4..8] = num_kv_slots`,
 /// `payload[8..12] = seq_pos`, `payload[12..16] = max_seq_len`.
 pub const CMD_SELECT_SLOT: u32 = 8;
+/// Multi-slot continuous-batching decode / speculative-verify step (`payload[4..8] = n_users` in `1..=MAX_KV_SLOTS`).
+/// Bulk input (`n_users * 64 B`): `[BatchSlotReq; n_users]`.
+/// Reply `ModelAck`: `payload[0..4] = n_users`, `payload[4..8] = dt_us`;
+/// Bulk output (`n_users * 72 B`): `[BatchSlotResp; n_users]`.
+pub const CMD_DECODE_SPEC_BATCH: u32 = 9;
+
+pub const BATCH_SLOT_REQ_BYTES: usize = 64;
+pub const BATCH_SLOT_RESP_BYTES: usize = 72;
+pub const BATCH_FLAG_USE_SPEC: u32 = 1 << 0;
+
+/// Per-user input record for `CMD_DECODE_SPEC_BATCH` (`64` bytes LE).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchSlotReq {
+    pub slot_idx: u32,
+    pub anchor_tok: u32,
+    pub max_emit: u32,
+    pub inv_temp: f32,
+    pub sampling: SamplingConfig,
+    pub flags: u32,
+    pub rng_seed: u64,
+}
+
+impl BatchSlotReq {
+    pub fn to_bytes(&self, out: &mut [u8; BATCH_SLOT_REQ_BYTES]) {
+        out.fill(0);
+        out[0..4].copy_from_slice(&self.slot_idx.to_le_bytes());
+        out[4..8].copy_from_slice(&self.anchor_tok.to_le_bytes());
+        out[8..12].copy_from_slice(&self.max_emit.to_le_bytes());
+        out[12..16].copy_from_slice(&self.inv_temp.to_bits().to_le_bytes());
+        out[16..20].copy_from_slice(&self.sampling.top_k.to_le_bytes());
+        out[20..24].copy_from_slice(&self.sampling.top_p.to_bits().to_le_bytes());
+        out[24..28].copy_from_slice(&self.sampling.min_p.to_bits().to_le_bytes());
+        out[28..32].copy_from_slice(&self.sampling.presence_penalty.to_bits().to_le_bytes());
+        out[32..36].copy_from_slice(&self.sampling.frequency_penalty.to_bits().to_le_bytes());
+        out[36..40].copy_from_slice(&self.flags.to_le_bytes());
+        out[40..48].copy_from_slice(&self.rng_seed.to_le_bytes());
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([
+                raw[o], raw[o + 1], raw[o + 2], raw[o + 3],
+                raw[o + 4], raw[o + 5], raw[o + 6], raw[o + 7],
+            ])
+        };
+        Self {
+            slot_idx: u32_at(0),
+            anchor_tok: u32_at(4),
+            max_emit: u32_at(8),
+            inv_temp: f32::from_bits(u32_at(12)),
+            sampling: SamplingConfig {
+                top_k: u32_at(16),
+                top_p: f32::from_bits(u32_at(20)),
+                min_p: f32::from_bits(u32_at(24)),
+                presence_penalty: f32::from_bits(u32_at(28)),
+                frequency_penalty: f32::from_bits(u32_at(32)),
+            },
+            flags: u32_at(36),
+            rng_seed: u64_at(40),
+        }
+    }
+}
+
+/// Per-user output record for `CMD_DECODE_SPEC_BATCH` (`72` bytes LE).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchSlotResp {
+    pub acc: u32,
+    pub new_pos: u32,
+    pub tokens: [u32; DF_BLOCK_SIZE],
+}
+
+impl BatchSlotResp {
+    pub fn to_bytes(&self, out: &mut [u8; BATCH_SLOT_RESP_BYTES]) {
+        out[0..4].copy_from_slice(&self.acc.to_le_bytes());
+        out[4..8].copy_from_slice(&self.new_pos.to_le_bytes());
+        for i in 0..DF_BLOCK_SIZE {
+            out[8 + i * 4..12 + i * 4].copy_from_slice(&self.tokens[i].to_le_bytes());
+        }
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let mut tokens = [0u32; DF_BLOCK_SIZE];
+        for i in 0..DF_BLOCK_SIZE {
+            tokens[i] = u32_at(8 + i * 4);
+        }
+        Self {
+            acc: u32_at(0),
+            new_pos: u32_at(4),
+            tokens,
+        }
+    }
+}
 
 /// GPU Stage-2 sampling configuration shared across `CHGL4NV4` and `CHGL3RCO`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SamplingConfig {
     pub top_k: u32,
     pub top_p: f32,

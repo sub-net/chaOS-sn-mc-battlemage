@@ -5,12 +5,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use chaos::bmg::ccs::CcsError;
 use glimmer_proto::{
-    DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_KV_DIM, DF_KV_RING_BYTES, DF_KV_RING_LAYER_BYTES,
-    DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_QKV_DIM, GATE_UP_DIM, GPU_VA_KV_BASE,
-    GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, HIDDEN_SIZE, INTERMEDIATE_SIZE,
-    KV_ROW_BYTES, LAYER_KIND_SWA, MAX_PREFILL_BATCH, POST_NORM_EPS, Q_DIM,
-    QK_ATTN_SCALE_LOG2E, QKVG_DIM, RMS_NORM_EPS, ROPE_INV_STEP_500K, SWA_KV_BYTES,
-    SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig, VRAM_SCRATCH_BASE, kslot, scratch,
+    BatchSlotResp, DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_KV_DIM, DF_KV_RING_BYTES,
+    DF_KV_RING_LAYER_BYTES, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_QKV_DIM, GATE_UP_DIM,
+    GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, HIDDEN_SIZE,
+    INTERMEDIATE_SIZE, KV_ROW_BYTES, LAYER_KIND_SWA, MAX_KV_SLOTS, MAX_PREFILL_BATCH,
+    POST_NORM_EPS, Q_DIM, QK_ATTN_SCALE_LOG2E, QKVG_DIM, RMS_NORM_EPS, ROPE_INV_STEP_500K,
+    SWA_KV_BYTES, SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig, VRAM_SCRATCH_BASE, kslot, scratch,
 };
 use inference::select_gqa_splitk_splits;
 
@@ -28,14 +28,54 @@ pub(crate) const fn wt_va(off: u64) -> u64 {
 
 static ACTIVE_KV_BASE_VA: AtomicU64 = AtomicU64::new(GPU_VA_KV_BASE);
 static ACTIVE_TOKEN_COUNTS_OFF: AtomicU64 = AtomicU64::new(scratch::TOKEN_COUNTS);
+static SLOT_KV_BYTES_STORED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn set_active_kv_slot(slot_id: usize, slot_kv_bytes: u64) {
+    SLOT_KV_BYTES_STORED.store(slot_kv_bytes, Ordering::Relaxed);
     ACTIVE_KV_BASE_VA.store(
         GPU_VA_KV_BASE + (slot_id as u64) * slot_kv_bytes,
         Ordering::Relaxed,
     );
     ACTIVE_TOKEN_COUNTS_OFF.store(scratch::token_counts_off(slot_id), Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn slot_kv_base_va(slot_id: usize) -> u64 {
+    GPU_VA_KV_BASE + (slot_id as u64) * SLOT_KV_BYTES_STORED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn swa_layer_va_for(slot_id: usize, swa_idx: u32) -> u64 {
+    slot_kv_base_va(slot_id) + (swa_idx as u64) * ((SWA_RING_SLOTS * KV_ROW_BYTES) as u64)
+}
+
+#[inline]
+pub(crate) fn global_layer_va_for(slot_id: usize, global_idx: u32, max_seq_len: u32) -> u64 {
+    slot_kv_base_va(slot_id)
+        + SWA_KV_BYTES
+        + DF_KV_RING_BYTES
+        + (global_idx as u64) * ((max_seq_len as u64) * (KV_ROW_BYTES as u64))
+}
+
+#[inline]
+pub(crate) fn token_counts_va_for(slot_id: usize) -> u64 {
+    scr_va(scratch::token_counts_off(slot_id))
+}
+
+/// One active user slot inside a multi-slot continuous-batching GPU step (`total_b <= 16`).
+#[derive(Clone, Copy)]
+pub struct BatchUserPlan {
+    pub slot_idx: usize,
+    pub seq_pos: u32,
+    pub anchor_tok: u32,
+    pub row_off: u32,
+    pub len: u32,
+    pub max_emit: usize,
+    pub want_df_taps: bool,
+    pub inv_temp: f32,
+    pub sampling: SamplingConfig,
+    pub rng_seed: u64,
 }
 
 #[inline]
@@ -631,6 +671,24 @@ pub(crate) fn df_commit_taps_dfh(
     count: u32,
     base_pos: u32,
 ) -> Result<(), CcsError> {
+    df_commit_taps_dfh_at(
+        gpu,
+        dfh,
+        ACTIVE_KV_BASE_VA.load(Ordering::Relaxed),
+        scr_va(scratch::DF_TAPS),
+        count,
+        base_pos,
+    )
+}
+
+pub(crate) fn df_commit_taps_dfh_at(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    kv_slot_base_va: u64,
+    taps_in_va: u64,
+    count: u32,
+    base_pos: u32,
+) -> Result<(), CcsError> {
     if count == 0 || dfh.present == 0 {
         return Ok(());
     }
@@ -645,7 +703,7 @@ pub(crate) fn df_commit_taps_dfh(
     // For `count <= 16`, use `sk = 5` with `x_pre = 1/64` so un-normed layer-49 outliers never overflow FP16 DPAS.
     if count > 16 {
         let x_pre = 1.0f32 / 64.0f32;
-        push_f32_to_f16(gpu, scr_va(scratch::X_F16), scr_va(scratch::DF_TAPS), count * taps_k, x_pre)?;
+        push_f32_to_f16(gpu, scr_va(scratch::X_F16), taps_in_va, count * taps_k, x_pre)?;
         let w_s2_eff = dfh.fc_s2 / x_pre;
         gpu.push_op(
             kslot::NVFP4_GEMM_PREFILL,
@@ -676,7 +734,7 @@ pub(crate) fn df_commit_taps_dfh(
         push_linear_m16_pre(
             gpu,
             scr_va(scratch::DF_CTX_SPLIT),
-            scr_va(scratch::DF_TAPS),
+            taps_in_va,
             dfh.fc_data,
             dfh.fc_scale,
             dfh.fc_s2,
@@ -710,7 +768,7 @@ pub(crate) fn df_commit_taps_dfh(
     };
     for dl in 0..DF_NUM_LAYERS {
         let dlo = &dfh.layers[dl];
-        let ring_va = df_ring_layer_va(dl as u32);
+        let ring_va = kv_slot_base_va + SWA_KV_BYTES + (dl as u64) * DF_KV_RING_LAYER_BYTES;
         push_linear_f16_sk(
             gpu,
             scr_va(scratch::DF_QKV),
@@ -763,27 +821,271 @@ pub(crate) fn push_lm_head_m16_sample(
     } else {
         0u64
     };
-    gpu.push_op(
-        kslot::LM_HEAD_M16_REDUCE,
-        [b, 1, 1],
-        &[
-            out_vals_va,
-            out_ids_va,
-            scr_va(scratch::DF_LM_PART_VALS),
-            scr_va(scratch::DF_LM_PART_IDS),
-            pack_u32x2(lm_grid, 2), // mode 2: exact global top-64 + top_k/min_p/top_p + penalties + Gumbel-max
-            pack_u32x2(out_mult.to_bits(), softcap.to_bits()),
-            pack_u32x2(inv_temp.to_bits(), sampling.top_k),
-            pack_u32x2(sampling.top_p.to_bits(), sampling.min_p.to_bits()),
-            pack_u32x2(
-                sampling.presence_penalty.to_bits(),
-                sampling.frequency_penalty.to_bits(),
-            ),
-            tok_counts_va,
-            rng_seed,
-            base_pos as u64,
-        ],
+    push_lm_head_m16_sample_at(
+        gpu,
+        out_vals_va,
+        out_ids_va,
+        scr_va(scratch::DF_LM_PART_VALS),
+        scr_va(scratch::DF_LM_PART_IDS),
+        tok_counts_va,
+        lm_grid,
+        b,
+        out_mult,
+        softcap,
+        inv_temp,
+        sampling,
+        rng_seed,
+        base_pos,
+        false,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_lm_head_m16_sample_at(
+    gpu: &mut GpuExec<'_>,
+    out_vals_va: u64,
+    out_ids_va: u64,
+    part_vals_va: u64,
+    part_ids_va: u64,
+    tok_counts_va: u64,
+    lm_grid: u32,
+    b: u32,
+    out_mult: f32,
+    softcap: f32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    rng_seed: u64,
+    base_pos: u32,
+    no_barrier: bool,
+) -> Result<(), CcsError> {
+    let desc = [
+        out_vals_va,
+        out_ids_va,
+        part_vals_va,
+        part_ids_va,
+        pack_u32x2(lm_grid, 2), // mode 2: exact global top-64 + top_k/min_p/top_p + penalties + Gumbel-max
+        pack_u32x2(out_mult.to_bits(), softcap.to_bits()),
+        pack_u32x2(inv_temp.to_bits(), sampling.top_k),
+        pack_u32x2(sampling.top_p.to_bits(), sampling.min_p.to_bits()),
+        pack_u32x2(
+            sampling.presence_penalty.to_bits(),
+            sampling.frequency_penalty.to_bits(),
+        ),
+        tok_counts_va,
+        rng_seed,
+        base_pos as u64,
+    ];
+    if no_barrier {
+        gpu.push_op_nobarrier(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], &desc)
+    } else {
+        gpu.push_op(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], &desc)
+    }
+}
+
+/// Shared multi-slot QK-Norm/RoPE/KV-Write + GQA Attention across `plans` (`total_b <= 16`).
+/// Launches all `plans.len()` users concurrently via `no_barrier` walkers (ZERO kernel changes!).
+pub(crate) fn push_batch_qk_and_gqa(
+    gpu: &mut GpuExec<'_>,
+    plans: &[BatchUserPlan],
+    total_b: u32,
+    is_swa: u32,
+    kv_layer_idx: u32,
+    max_seq_len: u32,
+    qkvg_sk: u32,
+    xe_cores: u32,
+) -> Result<(), CcsError> {
+    let q_dim = Q_DIM as u32;
+    let qkvg_dim = QKVG_DIM as u32;
+    let n_users = plans.len();
+
+    // 1. Concurrent QK-Norm + RoPE + BF16 KV Write + Gate Reduce across all active users.
+    for (ui, p) in plans.iter().enumerate() {
+        let kv_va = if is_swa != 0 {
+            swa_layer_va_for(p.slot_idx, kv_layer_idx)
+        } else {
+            global_layer_va_for(p.slot_idx, kv_layer_idx, max_seq_len)
+        };
+        let q_rot_va = scr_va(scratch::Q_ROT) + (p.row_off as u64) * (q_dim as u64) * 4;
+        let qkvg_va = scr_va(scratch::QKVG) + (p.row_off as u64) * (qkvg_dim as u64) * 4;
+        let nb = ui + 1 < n_users;
+        if qkvg_sk > 1 {
+            let desc = [
+                q_rot_va,
+                kv_va,
+                qkvg_va,
+                pack_u32x2(p.seq_pos, is_swa),
+                pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                pack_u32x2(RMS_NORM_EPS.to_bits(), qkvg_sk),
+                (total_b * qkvg_dim) as u64,
+            ];
+            if nb {
+                gpu.push_op_nobarrier(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+            } else {
+                gpu.push_op(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+            }
+        } else {
+            let desc = [
+                q_rot_va,
+                kv_va,
+                qkvg_va,
+                pack_u32x2(p.seq_pos, is_swa),
+                pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                RMS_NORM_EPS.to_bits() as u64,
+            ];
+            if nb {
+                gpu.push_op_nobarrier(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+            } else {
+                gpu.push_op(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+            }
+        }
+    }
+
+    // 2. Concurrent GQA Attention Pass 1 (all users in parallel; split-K users use disjoint 4 MiB slices of GATE_UP).
+    let mut split_counts = [1u32; MAX_KV_SLOTS];
+    let mut any_split = false;
+    for (ui, p) in plans.iter().enumerate() {
+        let eff_len = if is_swa != 0 {
+            (p.seq_pos + p.len).min(SWA_WINDOW as u32)
+        } else {
+            p.seq_pos + p.len
+        };
+        let sp = if p.len == 1 {
+            select_gqa_splitk_splits(eff_len, 4, xe_cores).min(32)
+        } else if p.len >= 3 && eff_len >= 512 {
+            if xe_cores <= 24 {
+                if eff_len >= 4096 { 10u32 } else { 5u32 }
+            } else if eff_len >= 2048 {
+                8u32
+            } else {
+                4u32
+            }
+        } else {
+            1u32
+        };
+        split_counts[ui] = sp;
+        if sp > 1 {
+            any_split = true;
+        }
+    }
+
+    const GQA_PART_SLICE_BYTES: u64 = 4 * 1024 * 1024; // 4 x 4 MiB = 16 MiB <= 20 MiB GATE_UP
+    for (ui, p) in plans.iter().enumerate() {
+        let kv_va = if is_swa != 0 {
+            swa_layer_va_for(p.slot_idx, kv_layer_idx)
+        } else {
+            global_layer_va_for(p.slot_idx, kv_layer_idx, max_seq_len)
+        };
+        let out_va = scr_va(scratch::X_F16) + (p.row_off as u64) * (q_dim as u64) * 2;
+        let q_rot_va = scr_va(scratch::Q_ROT) + (p.row_off as u64) * (q_dim as u64) * 4;
+        let qkvg_va = scr_va(scratch::QKVG) + (p.row_off as u64) * (qkvg_dim as u64) * 4;
+        let part_va = scr_va(scratch::GATE_UP) + (ui as u64) * GQA_PART_SLICE_BYTES;
+        let sp = split_counts[ui];
+        let nb = ui + 1 < n_users;
+
+        if p.len == 1 {
+            if sp <= 1 {
+                let desc = [
+                    out_va,
+                    q_rot_va,
+                    kv_va,
+                    qkvg_va,
+                    pack_u32x2(p.seq_pos, is_swa | 2),
+                    pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                ];
+                if nb {
+                    gpu.push_op_nobarrier(kslot::GQA_PREFILL, [4, 1, 1], &desc)?;
+                } else {
+                    gpu.push_op(kslot::GQA_PREFILL, [4, 1, 1], &desc)?;
+                }
+            } else {
+                let desc = [
+                    part_va,
+                    q_rot_va,
+                    kv_va,
+                    pack_u32x2(p.seq_pos, is_swa),
+                    pack_u32x2(SWA_WINDOW as u32, sp),
+                    QK_ATTN_SCALE_LOG2E.to_bits() as u64,
+                ];
+                if nb {
+                    gpu.push_op_nobarrier(kslot::GQA_SPLITK_PART, [sp * 4, 1, 1], &desc)?;
+                } else {
+                    gpu.push_op(kslot::GQA_SPLITK_PART, [sp * 4, 1, 1], &desc)?;
+                }
+            }
+        } else if p.len >= 3 {
+            if sp > 1 {
+                let desc = [
+                    part_va,
+                    q_rot_va,
+                    kv_va,
+                    qkvg_va,
+                    pack_u32x2(p.seq_pos, is_swa | 2),
+                    pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                    pack_u32x2(p.len, sp),
+                ];
+                if nb {
+                    gpu.push_op_nobarrier(kslot::GQA_M16_XMX, [32, 1, sp], &desc)?;
+                } else {
+                    gpu.push_op(kslot::GQA_M16_XMX, [32, 1, sp], &desc)?;
+                }
+            } else {
+                let desc = [
+                    out_va,
+                    q_rot_va,
+                    kv_va,
+                    qkvg_va,
+                    pack_u32x2(p.seq_pos, is_swa | 2),
+                    pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                    p.len as u64,
+                ];
+                if nb {
+                    gpu.push_op_nobarrier(kslot::GQA_M16_XMX, [32, 1, 1], &desc)?;
+                } else {
+                    gpu.push_op(kslot::GQA_M16_XMX, [32, 1, 1], &desc)?;
+                }
+            }
+        } else {
+            let desc = [
+                out_va,
+                q_rot_va,
+                kv_va,
+                qkvg_va,
+                pack_u32x2(p.seq_pos, is_swa | 2),
+                pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+            ];
+            if nb {
+                gpu.push_op_nobarrier(kslot::GQA_PREFILL, [4, p.len, 1], &desc)?;
+            } else {
+                gpu.push_op(kslot::GQA_PREFILL, [4, p.len, 1], &desc)?;
+            }
+        }
+    }
+
+    // 3. Concurrent GQA Split-K Reduce Pass 2 (only for users with `sp > 1`).
+    if any_split {
+        let last_sp_ui = (0..n_users).rev().find(|&i| split_counts[i] > 1).unwrap_or(0);
+        for (ui, p) in plans.iter().enumerate() {
+            let sp = split_counts[ui];
+            if sp <= 1 {
+                continue;
+            }
+            let out_va = scr_va(scratch::X_F16) + (p.row_off as u64) * (q_dim as u64) * 2;
+            let qkvg_va = scr_va(scratch::QKVG) + (p.row_off as u64) * (qkvg_dim as u64) * 4;
+            let part_va = scr_va(scratch::GATE_UP) + (ui as u64) * GQA_PART_SLICE_BYTES;
+            let flags_and_b = if p.len == 1 {
+                (sp | (1u32 << 31)) as u64
+            } else {
+                pack_u32x2(sp | (1u32 << 31), p.len)
+            };
+            let desc = [out_va, part_va, qkvg_va, flags_and_b];
+            if ui < last_sp_ui {
+                gpu.push_op_nobarrier(kslot::GQA_REDUCE_GATE, [4, p.len, 1], &desc)?;
+            } else {
+                gpu.push_op(kslot::GQA_REDUCE_GATE, [4, p.len, 1], &desc)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run `tok_ids` (length `1..=MAX_PREFILL_BATCH`) starting at sequence position `base_pos`.
@@ -1052,6 +1354,24 @@ pub(crate) fn push_df_draft_b16_body(
     seq_pos: u32,
     ctx_len: u32,
 ) -> Result<(), CcsError> {
+    push_df_draft_b16_body_into(
+        gpu,
+        dfh,
+        ACTIVE_KV_BASE_VA.load(Ordering::Relaxed),
+        seq_pos,
+        ctx_len,
+        scr_va(scratch::X_F16),
+    )
+}
+
+pub(crate) fn push_df_draft_b16_body_into(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    kv_slot_base_va: u64,
+    seq_pos: u32,
+    ctx_len: u32,
+    final_f16_out_va: u64,
+) -> Result<(), CcsError> {
     let h = HIDDEN_SIZE as u32;
     let inter = INTERMEDIATE_SIZE as u32;
     let b_df = DF_BLOCK_SIZE as u32;
@@ -1090,7 +1410,7 @@ pub(crate) fn push_df_draft_b16_body(
 
     for dl in 0..DF_NUM_LAYERS {
         let dlo = &dfh.layers[dl];
-        let ring_va = df_ring_layer_va(dl as u32);
+        let ring_va = kv_slot_base_va + SWA_KV_BYTES + (dl as u64) * DF_KV_RING_LAYER_BYTES;
 
         // Attention sublayer
         gpu.push_op(
@@ -1259,10 +1579,10 @@ pub(crate) fn push_df_draft_b16_body(
             inter,
             6,
         )?;
-        let (next_norm, aux_mode) = if dl + 1 < DF_NUM_LAYERS {
-            (dfh.layers[dl + 1].in_norm, 1u32) // BF16 `X_F16` for next layer's conv2 proj
+        let (next_norm, aux_mode, aux_dst_va) = if dl + 1 < DF_NUM_LAYERS {
+            (dfh.layers[dl + 1].in_norm, 1u32, scr_va(scratch::X_F16))
         } else {
-            (dfh.final_norm, 2u32) // FP16 `X_F16` for rows 1..15 -> feeds `LM_HEAD_M16_PART` directly!
+            (dfh.final_norm, 2u32, final_f16_out_va)
         };
         gpu.push_op(
             kslot::DF_CONV2_POST_ADD_NORM,
@@ -1276,7 +1596,7 @@ pub(crate) fn push_df_draft_b16_body(
                 wt_va(next_norm),
                 pack_u32x2(h, RMS_NORM_EPS.to_bits()),
                 pack_u32x2((aux_mode << 30) | 6u32, b_df * h),
-                scr_va(scratch::X_F16),
+                aux_dst_va,
             ],
         )?;
     }
@@ -1293,16 +1613,48 @@ pub(crate) fn push_df_selector_tail(
     rng_seed: u64,
     lm_grid: u32,
 ) -> Result<(), CcsError> {
+    push_df_selector_tail_at(
+        gpu,
+        dfh,
+        anchor_tok,
+        DF_NUM_DRAFTS as u32,
+        scr_va(scratch::DF_LM_PART_VALS),
+        scr_va(scratch::DF_LM_PART_IDS),
+        scr_va(scratch::X_F16),
+        scr_va(scratch::DF_DRAFT_IDS),
+        out_mult,
+        softcap,
+        inv_temp,
+        rng_seed,
+        lm_grid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_df_selector_tail_at(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    anchor_tok: u32,
+    n_drafts: u32,
+    part_vals_va: u64,
+    part_ids_va: u64,
+    x_f16_va: u64,
+    draft_ids_out_va: u64,
+    out_mult: f32,
+    softcap: f32,
+    inv_temp: f32,
+    rng_seed: u64,
+    lm_grid: u32,
+) -> Result<(), CcsError> {
     let h = HIDDEN_SIZE as u32;
-    let n_drafts = DF_NUM_DRAFTS as u32;
     gpu.push_op(
         kslot::LM_HEAD_M16_REDUCE,
         [n_drafts, 1, 1],
         &[
             scr_va(scratch::DF_CAND_VALS),
             scr_va(scratch::DF_CAND_IDS),
-            scr_va(scratch::DF_LM_PART_VALS),
-            scr_va(scratch::DF_LM_PART_IDS),
+            part_vals_va,
+            part_ids_va,
             pack_u32x2(lm_grid, 1),
         ],
     )?;
@@ -1312,7 +1664,7 @@ pub(crate) fn push_df_selector_tail(
         [ceil_div(rank, 2), 1, 1],
         &[
             scr_va(scratch::DF_SEL_H),
-            scr_va(scratch::X_F16),
+            x_f16_va,
             wt_va(dfh.sel_hidden_proj),
             pack_u32x2(n_drafts, h),
             rank as u64,
@@ -1336,7 +1688,7 @@ pub(crate) fn push_df_selector_tail(
         kslot::DF_SELECT_WALK,
         [1, 1, 1],
         &[
-            scr_va(scratch::DF_DRAFT_IDS),
+            draft_ids_out_va,
             scr_va(scratch::DF_PAIR_SCORES),
             scr_va(scratch::DF_CAND_IDS),
             pack_u32x2(anchor_tok, n_drafts),
@@ -1507,6 +1859,369 @@ pub fn speculative_step(
     df_commit_taps(gpu, hdr, acc as u32, seq_pos)?;
 
     Ok((acc, emitted))
+}
+
+/// Multi-slot continuous-batching decode / speculative-verify step for `CHGL4NV4` (`1..=4` users, `total_b <= 16`).
+pub fn decode_batch(
+    gpu: &mut GpuExec<'_>,
+    hdr: &GlimmerHeader,
+    plans: &[BatchUserPlan],
+    max_seq_len: u32,
+) -> Result<[BatchSlotResp; MAX_KV_SLOTS], CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let inter = INTERMEDIATE_SIZE as u32;
+    let q_dim = Q_DIM as u32;
+    let qkvg_dim = QKVG_DIM as u32;
+    let lm_grid = ceil_div(hdr.vocab_size, 512);
+    let n_layers = hdr.num_layers as usize;
+    let has_df = has_dflash2(hdr);
+    let any_df_taps = has_df && plans.iter().any(|p| p.want_df_taps);
+    let dfh = &hdr.dflash2;
+
+    let mut total_b = 0u32;
+    let mut total_drafts = 0u32;
+    let mut draft_offs = [0u32; MAX_KV_SLOTS];
+    for (ui, p) in plans.iter().enumerate() {
+        total_b += p.len;
+        if p.len > 1 && has_df {
+            draft_offs[ui] = total_drafts;
+            total_drafts += p.len - 1;
+        }
+    }
+
+    // 1. Pre-write CPU token IDs: non-drafting users directly into `DF_DRAFT_IDS`, drafting users into
+    //    disjoint 64-byte slices of `TOK_IDS` (`u * 64`) so zero intermediate `gpu.flush()` is needed!
+    for (ui, p) in plans.iter().enumerate() {
+        if p.len > 1 && has_df {
+            let mut init_bytes = [0u8; DF_BLOCK_SIZE * 4];
+            init_bytes[0..4].copy_from_slice(&p.anchor_tok.to_le_bytes());
+            let mask_b = dfh.mask_token_id.to_le_bytes();
+            for i in 1..DF_BLOCK_SIZE {
+                init_bytes[i * 4..i * 4 + 4].copy_from_slice(&mask_b);
+            }
+            gpu.rt.write_vram_bytes(
+                VRAM_SCRATCH_BASE + scratch::TOK_IDS + (ui as u64) * 64,
+                &init_bytes,
+            )?;
+        } else {
+            gpu.rt.write_vram_bytes(
+                VRAM_SCRATCH_BASE + scratch::DF_DRAFT_IDS + (p.row_off as u64) * 4,
+                &p.anchor_tok.to_le_bytes(),
+            )?;
+        }
+    }
+
+    // 2. Phase A: Per-user DFlash-2 5-layer draft into packed `NORM_OUT[0..total_drafts]`, followed by
+    //    ONE shared `LM_HEAD_M16_PART` (saves (N-1) * 1.47 ms!) and per-user `CandidateSelector` walks.
+    if total_drafts > 0 {
+        let b_df = DF_BLOCK_SIZE as u32;
+        for (ui, p) in plans.iter().enumerate() {
+            if p.len <= 1 {
+                continue;
+            }
+            let tok_in_va = scr_va(scratch::TOK_IDS) + (ui as u64) * 64;
+            gpu.push_op(
+                kslot::EMBED_LOOKUP,
+                [b_df, 1, 1],
+                &[
+                    scr_va(scratch::DF_X),
+                    tok_in_va,
+                    wt_va(hdr.embed_data_off),
+                    wt_va(hdr.embed_scale_off),
+                    pack_u32x2(hdr.embed_s2.to_bits(), 0),
+                    pack_u32x2(h, hdr.vocab_size),
+                ],
+            )?;
+            let out_f16_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
+            push_df_draft_b16_body_into(
+                gpu,
+                dfh,
+                slot_kv_base_va(p.slot_idx),
+                p.seq_pos,
+                p.seq_pos,
+                out_f16_va,
+            )?;
+        }
+
+        gpu.push_op(
+            kslot::LM_HEAD_M16_PART,
+            [lm_grid, 1, 1],
+            &[
+                scr_va(scratch::DF_LM_PART_VALS),
+                scr_va(scratch::DF_LM_PART_IDS),
+                scr_va(scratch::NORM_OUT),
+                wt_va(hdr.lm_head_data_off),
+                wt_va(hdr.lm_head_scale_off),
+                pack_u32x2(hdr.vocab_size, h),
+                pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
+                pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
+                pack_u32x2(0u32, total_drafts),
+                0u64,
+                1u64,
+            ],
+        )?;
+
+        for (ui, p) in plans.iter().enumerate() {
+            if p.len <= 1 {
+                continue;
+            }
+            let n_d = p.len - 1;
+            let part_off = (draft_offs[ui] as u64) * (lm_grid as u64) * 16 * 4;
+            let x_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
+            let dst_va = scr_va(scratch::DF_DRAFT_IDS) + (p.row_off as u64) * 4;
+            push_df_selector_tail_at(
+                gpu,
+                dfh,
+                p.anchor_tok,
+                n_d,
+                scr_va(scratch::DF_LM_PART_VALS) + part_off,
+                scr_va(scratch::DF_LM_PART_IDS) + part_off,
+                x_va,
+                dst_va,
+                hdr.output_multiplier,
+                hdr.final_logit_softcapping,
+                0.0,
+                0,
+                lm_grid,
+            )?;
+        }
+    }
+
+    // 3. Phase B: ONE shared 52-layer NVFP4 target forward pass over all `total_b` (`<= 16`) packed tokens!
+    gpu.push_op(
+        kslot::EMBED_LOOKUP,
+        [total_b, 1, 1],
+        &[
+            scr_va(scratch::RES),
+            scr_va(scratch::DF_DRAFT_IDS),
+            wt_va(hdr.embed_data_off),
+            wt_va(hdr.embed_scale_off),
+            pack_u32x2(hdr.embed_s2.to_bits(), 1),
+            pack_u32x2(h, hdr.vocab_size),
+        ],
+    )?;
+    gpu.push_op(
+        kslot::RMS_NORM,
+        [total_b, 1, 1],
+        &[
+            scr_va(scratch::X_F16),
+            scr_va(scratch::RES),
+            wt_va(hdr.layers[0].in_norm),
+            pack_u32x2(h, RMS_NORM_EPS.to_bits()),
+            pack_u32x2((1u32 << 31) | 1u32, 0),
+        ],
+    )?;
+
+    let qkvg_sk = 4u32;
+    let wo_sk = 4u32;
+    let down_sk = 6u32;
+    let xe_cores = gpu.rt.xe_cores();
+
+    for li in 0..n_layers {
+        let l = &hdr.layers[li];
+        let is_swa = if l.layer_kind == LAYER_KIND_SWA { 1u32 } else { 0u32 };
+
+        push_linear_f16_sk(
+            gpu,
+            scr_va(scratch::QKVG),
+            scr_va(scratch::X_F16),
+            l.w_qkvg_data,
+            l.w_qkvg_scale,
+            l.w_qkvg_s2,
+            total_b,
+            qkvg_dim,
+            h,
+            qkvg_sk,
+        )?;
+        push_batch_qk_and_gqa(
+            gpu,
+            plans,
+            total_b,
+            is_swa,
+            l.kv_layer_idx,
+            max_seq_len,
+            qkvg_sk,
+            xe_cores,
+        )?;
+        push_linear_f16_sk(
+            gpu,
+            scr_va(scratch::SPLIT_DELTA),
+            scr_va(scratch::X_F16),
+            l.w_o_data,
+            l.w_o_scale,
+            l.w_o_s2,
+            total_b,
+            h,
+            q_dim,
+            wo_sk,
+        )?;
+        gpu.push_op(
+            kslot::POST_ADD_PRE_NORM,
+            [total_b, 1, 1],
+            &[
+                scr_va(scratch::RES),
+                scr_va(scratch::X_F16),
+                scr_va(scratch::SPLIT_DELTA),
+                wt_va(l.post_attn_norm),
+                wt_va(l.pre_ffn_norm),
+                pack_u32x2(h, 2),
+                pack_u32x2(POST_NORM_EPS.to_bits(), RMS_NORM_EPS.to_bits()),
+                pack_u32x2(wo_sk, total_b * h),
+            ],
+        )?;
+        if total_b <= 2 {
+            let gu_grid = ceil_div(inter, 128);
+            gpu.push_op(
+                kslot::NVFP4_GATE_UP_SWIGLU,
+                [gu_grid, total_b, 1],
+                &[
+                    scr_va(scratch::FFN_ACT),
+                    scr_va(scratch::X_F16),
+                    wt_va(l.w_gu_data),
+                    wt_va(l.w_gu_scale),
+                    pack_u32x2(inter, h),
+                    pack_u32x2(l.w_gu_s2.to_bits(), gu_grid),
+                ],
+            )?;
+        } else {
+            push_m16_gate_up_swiglu_f16(
+                gpu,
+                scr_va(scratch::FFN_ACT),
+                scr_va(scratch::X_F16),
+                l.w_gu_data,
+                l.w_gu_scale,
+                l.w_gu_s2,
+                total_b,
+                inter,
+                h,
+            )?;
+        }
+        push_linear_f16_sk(
+            gpu,
+            scr_va(scratch::SPLIT_DELTA),
+            scr_va(scratch::FFN_ACT),
+            l.w_down_data,
+            l.w_down_scale,
+            l.w_down_s2,
+            total_b,
+            h,
+            inter,
+            down_sk,
+        )?;
+        let next_norm_off = if li + 1 < n_layers {
+            hdr.layers[li + 1].in_norm
+        } else {
+            hdr.final_norm_off
+        };
+        gpu.push_op(
+            kslot::POST_ADD_PRE_NORM,
+            [total_b, 1, 1],
+            &[
+                scr_va(scratch::RES),
+                scr_va(scratch::X_F16),
+                scr_va(scratch::SPLIT_DELTA),
+                wt_va(l.post_ffn_norm),
+                wt_va(next_norm_off),
+                pack_u32x2(h, 2),
+                pack_u32x2(POST_NORM_EPS.to_bits(), RMS_NORM_EPS.to_bits()),
+                pack_u32x2(down_sk, total_b * h),
+            ],
+        )?;
+        if any_df_taps {
+            for (slot_idx, &tap_layer) in dfh.target_layers.iter().enumerate() {
+                if li as u32 == tap_layer {
+                    gpu.push_op(
+                        kslot::DF_TAP_COPY,
+                        [total_b, 1, 1],
+                        &[
+                            scr_va(scratch::DF_TAPS),
+                            scr_va(scratch::RES),
+                            pack_u32x2(slot_idx as u32, h),
+                        ],
+                    )?;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. ONE shared Stage-1 `LM_HEAD_M16_PART` (mode=1 unperturbed top-16) + per-user Stage-2 exact sampler!
+    gpu.push_op(
+        kslot::LM_HEAD_M16_PART,
+        [lm_grid, 1, 1],
+        &[
+            scr_va(scratch::DF_LM_PART_VALS),
+            scr_va(scratch::DF_LM_PART_IDS),
+            scr_va(scratch::X_F16),
+            wt_va(hdr.lm_head_data_off),
+            wt_va(hdr.lm_head_scale_off),
+            pack_u32x2(hdr.vocab_size, h),
+            pack_u32x2(lm_grid, hdr.lm_head_s2.to_bits()),
+            pack_u32x2(hdr.output_multiplier.to_bits(), hdr.final_logit_softcapping.to_bits()),
+            pack_u32x2(0u32, total_b),
+            0u64,
+            1u64,
+        ],
+    )?;
+    for (ui, p) in plans.iter().enumerate() {
+        let part_off = (p.row_off as u64) * (lm_grid as u64) * 16 * 4;
+        let out_va = scr_va(scratch::DF_VERIFY_TOKS) + (p.row_off as u64) * 4;
+        let counts_va = if p.sampling.has_penalties() {
+            token_counts_va_for(p.slot_idx)
+        } else {
+            0u64
+        };
+        push_lm_head_m16_sample_at(
+            gpu,
+            0u64,
+            out_va,
+            scr_va(scratch::DF_LM_PART_VALS) + part_off,
+            scr_va(scratch::DF_LM_PART_IDS) + part_off,
+            counts_va,
+            lm_grid,
+            p.len,
+            hdr.output_multiplier,
+            hdr.final_logit_softcapping,
+            p.inv_temp,
+            p.sampling,
+            p.rng_seed,
+            p.seq_pos,
+            ui + 1 < plans.len(),
+        )?;
+    }
+    gpu.flush()?;
+
+    // 5. Phase C: Verify lossless acceptance per user and queue per-slot DFlash-2 tap commits!
+    let mut raw_draft = [0u8; DF_BLOCK_SIZE * 4];
+    let mut raw_ver = [0u8; DF_BLOCK_SIZE * 4];
+    gpu.rt.read_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_DRAFT_IDS, &mut raw_draft[..(total_b as usize) * 4])?;
+    gpu.rt.read_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_VERIFY_TOKS, &mut raw_ver[..(total_b as usize) * 4])?;
+    let mut out = [BatchSlotResp::default(); MAX_KV_SLOTS];
+    for (ui, p) in plans.iter().enumerate() {
+        let ro = p.row_off as usize;
+        let len = p.len as usize;
+        let mut drafts = [0u32; DF_BLOCK_SIZE];
+        let mut vers = [0u32; DF_BLOCK_SIZE];
+        for i in 0..len {
+            let o = (ro + i) * 4;
+            drafts[i] = u32::from_le_bytes([raw_draft[o], raw_draft[o + 1], raw_draft[o + 2], raw_draft[o + 3]]);
+            vers[i] = u32::from_le_bytes([raw_ver[o], raw_ver[o + 1], raw_ver[o + 2], raw_ver[o + 3]]);
+        }
+        let cap = len.min(p.max_emit).max(1);
+        out[ui].tokens[0] = vers[0];
+        let mut acc = 1usize;
+        while acc < cap && vers[acc - 1] == drafts[acc] {
+            out[ui].tokens[acc] = vers[acc];
+            acc += 1;
+        }
+        out[ui].acc = acc as u32;
+        out[ui].new_pos = p.seq_pos.saturating_add(acc as u32);
+        if has_df && p.want_df_taps {
+            let taps_va = scr_va(scratch::DF_TAPS) + (p.row_off as u64) * ((5 * h) as u64) * 4;
+            df_commit_taps_dfh_at(gpu, dfh, slot_kv_base_va(p.slot_idx), taps_va, acc as u32, p.seq_pos)?;
+        }
+    }
+    Ok(out)
 }
 
 /// Time individual Layer-0 decode (`B=1`), verify (`B=16`), prefill (`B=prefill_m`), and LM head

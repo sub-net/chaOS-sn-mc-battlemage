@@ -4,22 +4,25 @@
 mod tokenizer;
 mod tools;
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaos_ipc::{BULK_OFFSET, GuestState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 use glimmer_proto::{
-    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
-    CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, GLIMMER_BULK_MAX, GlimmerHeader, RcoHeader,
-    SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig,
+    BATCH_FLAG_USE_SPEC, BATCH_SLOT_REQ_BYTES, BATCH_SLOT_RESP_BYTES, BatchSlotReq, BatchSlotResp,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_SPEC_BATCH, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL,
+    CMD_RESET, CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, GLIMMER_BULK_MAX, GlimmerHeader,
+    RcoHeader, SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig,
 };
 use serde::Deserialize;
 
@@ -206,19 +209,25 @@ struct KvSlotCache {
     last_used: u64,
 }
 
-/// Choose the best KV cache slot for `prompt_tokens`:
+/// Choose the best non-busy KV cache slot for `prompt_tokens`, skipping any slot whose bit is set
+/// in `busy_mask` (currently owned by an active continuous-batching request):
 /// 1. True continuation of an existing conversation (`usable > 0` and rolls back <= 32 tokens from that slot),
 ///    picking the longest shared prefix (tie-break by most-recently-used).
 /// 2. First empty slot (`tokens.is_empty()`), so a new session that only shares a system prompt never
 ///    cannibalizes another live conversation while idle slots exist.
-/// 3. If all slots are occupied, prefer a substantial prefix match (`usable >= 256` and rolls back <= half
-///    of the slot), otherwise evict the least-recently-used slot (lowest `last_used`).
-fn pick_best_kv_slot(slots: &[KvSlotCache], prompt_tokens: &[u32]) -> (usize, usize) {
+/// 3. If all free slots are occupied, prefer a substantial prefix match (`usable >= 256` and rolls back <= half
+///    of the slot), otherwise evict the least-recently-used non-busy slot (lowest `last_used`).
+fn pick_best_kv_slot_excluding(
+    slots: &[KvSlotCache],
+    prompt_tokens: &[u32],
+    busy_mask: u32,
+) -> Option<(usize, usize)> {
+    let is_busy = |idx: usize| idx < 32 && (busy_mask & (1u32 << idx)) != 0;
     let max_reuse = prompt_tokens.len().saturating_sub(1);
     let mut best_cont: Option<(usize, usize, u64)> = None;
     let mut best_branch: Option<(usize, usize, u64)> = None;
     for (idx, s) in slots.iter().enumerate() {
-        if s.tokens.is_empty() {
+        if is_busy(idx) || s.tokens.is_empty() {
             continue;
         }
         let common = s
@@ -254,20 +263,24 @@ fn pick_best_kv_slot(slots: &[KvSlotCache], prompt_tokens: &[u32]) -> (usize, us
         }
     }
     if let Some((idx, usable, _)) = best_cont {
-        return (idx, usable);
+        return Some((idx, usable));
     }
-    if let Some((idx, _)) = slots.iter().enumerate().find(|(_, s)| s.tokens.is_empty()) {
-        return (idx, 0);
+    if let Some((idx, _)) = slots
+        .iter()
+        .enumerate()
+        .find(|(idx, s)| !is_busy(*idx) && s.tokens.is_empty())
+    {
+        return Some((idx, 0));
     }
     if let Some((idx, usable, _)) = best_branch {
-        return (idx, usable);
+        return Some((idx, usable));
     }
     let lru_idx = slots
         .iter()
         .enumerate()
+        .filter(|(idx, _)| !is_busy(*idx))
         .min_by_key(|(_, s)| s.last_used)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+        .map(|(i, _)| i)?;
     let s = &slots[lru_idx];
     let common = s
         .tokens
@@ -278,7 +291,12 @@ fn pick_best_kv_slot(slots: &[KvSlotCache], prompt_tokens: &[u32]) -> (usize, us
         .min(max_reuse);
     let safe = s.max_kv_written <= SWA_RING_SLOTS
         || s.max_kv_written.saturating_sub(common) <= SWA_WINDOW;
-    (lru_idx, if safe { common } else { 0 })
+    Some((lru_idx, if safe { common } else { 0 }))
+}
+
+#[cfg(test)]
+fn pick_best_kv_slot(slots: &[KvSlotCache], prompt_tokens: &[u32]) -> (usize, usize) {
+    pick_best_kv_slot_excluding(slots, prompt_tokens, 0).unwrap_or((0, 0))
 }
 
 struct MappedShm {
@@ -288,6 +306,7 @@ struct MappedShm {
     slots: Vec<KvSlotCache>,
     active_slot: usize,
     slot_clock: u64,
+    last_sampling: Option<SamplingConfig>,
 }
 
 unsafe impl Send for MappedShm {}
@@ -326,6 +345,7 @@ impl MappedShm {
             slots: vec![KvSlotCache::default()],
             active_slot: 0,
             slot_clock: 0,
+            last_sampling: None,
         })
     }
 
@@ -495,17 +515,20 @@ impl MappedShm {
         Ok((reused, pos))
     }
 
-    /// Select the best KV slot (longest rollback-safe prefix hit, empty, or LRU), configure sampling
+    /// Select the best non-busy KV slot (longest rollback-safe prefix hit, empty, or LRU), configure sampling
     /// on that slot, reuse the longest shared KV prefix (leaving >= 1 token to sample), and prefill the delta.
     /// Returns `(slot_id, reused_prefix_len, sampled_tok, new_pos, pf_us)`.
-    fn prefill_cached(
+    fn prefill_cached_excluding(
         &mut self,
         prompt_tokens: &[u32],
         inv_temp: f32,
         sampling: SamplingConfig,
         seed: u64,
+        busy_mask: u32,
     ) -> Result<(usize, usize, u32, u32, u32), String> {
-        let (best_slot, want_reuse) = pick_best_kv_slot(&self.slots, prompt_tokens);
+        let (best_slot, want_reuse) =
+            pick_best_kv_slot_excluding(&self.slots, prompt_tokens, busy_mask)
+                .ok_or_else(|| "no free KV slot available".to_string())?;
         self.select_slot(best_slot)?;
         self.set_sampling(sampling, true)?;
         let reused_len = if want_reuse > 0 {
@@ -522,6 +545,31 @@ impl MappedShm {
         Ok((best_slot, reused_len, tok, pos, dt_us))
     }
 
+    fn prefill_cached(
+        &mut self,
+        prompt_tokens: &[u32],
+        inv_temp: f32,
+        sampling: SamplingConfig,
+        seed: u64,
+    ) -> Result<(usize, usize, u32, u32, u32), String> {
+        self.prefill_cached_excluding(prompt_tokens, inv_temp, sampling, seed, 0)
+    }
+
+    fn sampling_eq(a: SamplingConfig, b: SamplingConfig) -> bool {
+        a.top_k == b.top_k
+            && a.top_p.to_bits() == b.top_p.to_bits()
+            && a.min_p.to_bits() == b.min_p.to_bits()
+            && a.presence_penalty.to_bits() == b.presence_penalty.to_bits()
+            && a.frequency_penalty.to_bits() == b.frequency_penalty.to_bits()
+    }
+
+    fn ensure_sampling(&mut self, cfg: SamplingConfig) -> Result<(), String> {
+        if self.last_sampling.is_some_and(|prev| Self::sampling_eq(prev, cfg)) {
+            return Ok(());
+        }
+        self.set_sampling(cfg, false)
+    }
+
     fn set_sampling(&mut self, cfg: SamplingConfig, reset_counts: bool) -> Result<(), String> {
         let mut p = [0u8; 28];
         p[0..4].copy_from_slice(&CMD_SET_SAMPLING.to_le_bytes());
@@ -532,6 +580,7 @@ impl MappedShm {
         p[20..24].copy_from_slice(&cfg.frequency_penalty.to_bits().to_le_bytes());
         p[24..28].copy_from_slice(&(u32::from(reset_counts)).to_le_bytes());
         let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        self.last_sampling = Some(cfg);
         Ok(())
     }
 
@@ -620,6 +669,52 @@ impl MappedShm {
             s.max_kv_written = s.max_kv_written.max(pre_len + 16);
         }
         Ok((toks, pos, dt_us))
+    }
+
+    fn decode_spec_batch(
+        &mut self,
+        reqs: &[BatchSlotReq],
+    ) -> Result<(Vec<BatchSlotResp>, u32), String> {
+        let n = reqs.len();
+        if n == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        {
+            let dst = self.bulk_mut(n * BATCH_SLOT_REQ_BYTES);
+            for (i, r) in reqs.iter().enumerate() {
+                let mut rec = [0u8; BATCH_SLOT_REQ_BYTES];
+                r.to_bytes(&mut rec);
+                dst[i * BATCH_SLOT_REQ_BYTES..(i + 1) * BATCH_SLOT_REQ_BYTES].copy_from_slice(&rec);
+            }
+        }
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&CMD_DECODE_SPEC_BATCH.to_le_bytes());
+        p[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        let ack = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(60))?;
+        let dt_us = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
+        let mut resps = Vec::with_capacity(n);
+        {
+            let raw = self.bulk_mut(n * BATCH_SLOT_RESP_BYTES);
+            for i in 0..n {
+                resps.push(BatchSlotResp::from_bytes(
+                    &raw[i * BATCH_SLOT_RESP_BYTES..(i + 1) * BATCH_SLOT_RESP_BYTES],
+                ));
+            }
+        }
+        self.slot_clock += 1;
+        let clock = self.slot_clock;
+        for (req, resp) in reqs.iter().zip(resps.iter()) {
+            let s = &mut self.slots[req.slot_idx as usize];
+            let acc = (resp.acc as usize).min(16);
+            if acc > 0 {
+                let pre_len = s.tokens.len();
+                s.tokens.push(req.anchor_tok);
+                s.tokens.extend_from_slice(&resp.tokens[..acc - 1]);
+                s.max_kv_written = s.max_kv_written.max(pre_len + 16);
+            }
+            s.last_used = clock;
+        }
+        Ok((resps, dt_us))
     }
 
     fn health(&mut self) -> Result<serde_json::Value, String> {
@@ -748,9 +843,330 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
     Ok(out)
 }
 
+enum JobEvent {
+    Prefilled {
+        kv_slot: usize,
+        cached_len: usize,
+        pf_us: u32,
+        first_tok: u32,
+    },
+    Tokens {
+        toks: Vec<u32>,
+    },
+    Error(String),
+}
+
+struct PendingJob {
+    prompt_tokens: Vec<u32>,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    seed: u64,
+    max_tokens: usize,
+    use_spec: bool,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<JobEvent>,
+}
+
+struct ActiveJob {
+    slot_idx: usize,
+    anchor_tok: u32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    seed: u64,
+    max_tokens: usize,
+    emitted: usize,
+    use_spec: bool,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<JobEvent>,
+}
+
+struct SchedulerInbox {
+    pending: VecDeque<PendingJob>,
+    health: Vec<mpsc::Sender<Result<serde_json::Value, String>>>,
+}
+
+struct BatchEngine {
+    inbox: Mutex<SchedulerInbox>,
+    cv: Condvar,
+}
+
+impl BatchEngine {
+    fn start(mut shm: MappedShm, tok: Arc<GlimmerTokenizer>) -> Arc<Self> {
+        let engine = Arc::new(Self {
+            inbox: Mutex::new(SchedulerInbox {
+                pending: VecDeque::new(),
+                health: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        });
+        let worker_eng = Arc::clone(&engine);
+        thread::Builder::new()
+            .name("glimmer-batch-gpu".into())
+            .spawn(move || {
+                let max_slots = shm.slots.len().max(1);
+                let mut active: Vec<ActiveJob> = Vec::with_capacity(max_slots);
+                let mut busy_mask: u32 = 0;
+
+                loop {
+                    // 1. Drain health probes immediately and wait if completely idle.
+                    let mut health_reqs = Vec::new();
+                    {
+                        let mut guard = worker_eng.inbox.lock().unwrap();
+                        while active.is_empty()
+                            && guard.pending.is_empty()
+                            && guard.health.is_empty()
+                        {
+                            guard = worker_eng.cv.wait(guard).unwrap();
+                        }
+                        std::mem::swap(&mut health_reqs, &mut guard.health);
+                    }
+                    if !health_reqs.is_empty() {
+                        let res = shm.health().map(|mut v| {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("active_batch_size".into(), serde_json::json!(active.len()));
+                            }
+                            v
+                        });
+                        for tx in health_reqs {
+                            let _ = tx.send(res.clone());
+                        }
+                    }
+
+                    // 2. Retire any cancelled active jobs before admitting new work.
+                    active.retain(|j| {
+                        if j.cancel.load(Ordering::Acquire) {
+                            busy_mask &= !(1u32 << j.slot_idx);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+
+                    // 3. Admit as many queued requests as we have free KV slots!
+                    while active.len() < max_slots {
+                        let next_job = {
+                            let mut guard = worker_eng.inbox.lock().unwrap();
+                            guard.pending.pop_front()
+                        };
+                        let Some(job) = next_job else {
+                            break;
+                        };
+                        if job.cancel.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        match shm.prefill_cached_excluding(
+                            &job.prompt_tokens,
+                            job.inv_temp,
+                            job.sampling,
+                            job.seed,
+                            busy_mask,
+                        ) {
+                            Ok((kv_slot, cached_len, first_tok, _, pf_us)) => {
+                                let send_ok = job
+                                    .tx
+                                    .send(JobEvent::Prefilled {
+                                        kv_slot,
+                                        cached_len,
+                                        pf_us,
+                                        first_tok,
+                                    })
+                                    .is_ok();
+                                let done = !send_ok
+                                    || tok.is_stop_token(first_tok)
+                                    || job.max_tokens <= 1
+                                    || job.cancel.load(Ordering::Acquire);
+                                if !done {
+                                    busy_mask |= 1u32 << kv_slot;
+                                    active.push(ActiveJob {
+                                        slot_idx: kv_slot,
+                                        anchor_tok: first_tok,
+                                        inv_temp: job.inv_temp,
+                                        sampling: job.sampling,
+                                        seed: job.seed,
+                                        max_tokens: job.max_tokens,
+                                        emitted: 1,
+                                        use_spec: job.use_spec,
+                                        cancel: job.cancel,
+                                        tx: job.tx,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = job.tx.send(JobEvent::Error(e));
+                            }
+                        }
+                    }
+
+                    if active.is_empty() {
+                        continue;
+                    }
+
+                    // 4. Execute ONE GPU decode step across all active users (`1` = single-slot fast path, `2..=4` = batched M<=16!).
+                    if active.len() == 1 {
+                        let j = &mut active[0];
+                        let rem = j.max_tokens.saturating_sub(j.emitted).min(16);
+                        let step_res = shm
+                            .select_slot(j.slot_idx)
+                            .and_then(|()| shm.ensure_sampling(j.sampling))
+                            .and_then(|()| {
+                                if j.use_spec && rem > 1 {
+                                    shm.decode_spec(j.anchor_tok, j.inv_temp, j.seed, rem)
+                                        .map(|(toks, _, _)| toks)
+                                } else {
+                                    shm.decode_step(j.anchor_tok, j.inv_temp, j.seed)
+                                        .map(|(t, _, _)| vec![t])
+                                }
+                            });
+                        let mut finished = false;
+                        match step_res {
+                            Ok(toks) if !toks.is_empty() => {
+                                let mut stop_hit = false;
+                                let mut last_t = j.anchor_tok;
+                                for &t in &toks {
+                                    if tok.is_stop_token(t) {
+                                        stop_hit = true;
+                                        break;
+                                    }
+                                    last_t = t;
+                                    j.emitted += 1;
+                                    if j.emitted >= j.max_tokens {
+                                        break;
+                                    }
+                                }
+                                j.anchor_tok = last_t;
+                                let send_ok = j.tx.send(JobEvent::Tokens { toks }).is_ok();
+                                if !send_ok
+                                    || stop_hit
+                                    || j.emitted >= j.max_tokens
+                                    || j.cancel.load(Ordering::Acquire)
+                                {
+                                    finished = true;
+                                }
+                            }
+                            Ok(_) => finished = true,
+                            Err(e) => {
+                                let _ = j.tx.send(JobEvent::Error(e));
+                                finished = true;
+                            }
+                        }
+                        if finished {
+                            busy_mask &= !(1u32 << j.slot_idx);
+                            active.clear();
+                        }
+                    } else {
+                        let reqs: Vec<BatchSlotReq> = active
+                            .iter()
+                            .map(|j| {
+                                let rem = j.max_tokens.saturating_sub(j.emitted).min(16) as u32;
+                                BatchSlotReq {
+                                    slot_idx: j.slot_idx as u32,
+                                    anchor_tok: j.anchor_tok,
+                                    max_emit: rem.max(1),
+                                    flags: if j.use_spec {
+                                        BATCH_FLAG_USE_SPEC
+                                    } else {
+                                        0
+                                    },
+                                    inv_temp: j.inv_temp,
+                                    sampling: j.sampling,
+                                    rng_seed: j.seed,
+                                }
+                            })
+                            .collect();
+                        match shm.decode_spec_batch(&reqs) {
+                            Ok((resps, _)) => {
+                                let mut keep = Vec::with_capacity(active.len());
+                                for (mut j, resp) in active.drain(..).zip(resps.into_iter()) {
+                                    let acc = (resp.acc as usize).min(16);
+                                    if acc == 0 {
+                                        busy_mask &= !(1u32 << j.slot_idx);
+                                        continue;
+                                    }
+                                    let toks = resp.tokens[..acc].to_vec();
+                                    let mut stop_hit = false;
+                                    let mut last_t = j.anchor_tok;
+                                    for &t in &toks {
+                                        if tok.is_stop_token(t) {
+                                            stop_hit = true;
+                                            break;
+                                        }
+                                        last_t = t;
+                                        j.emitted += 1;
+                                        if j.emitted >= j.max_tokens {
+                                            break;
+                                        }
+                                    }
+                                    j.anchor_tok = last_t;
+                                    let send_ok = j.tx.send(JobEvent::Tokens { toks }).is_ok();
+                                    if !send_ok
+                                        || stop_hit
+                                        || j.emitted >= j.max_tokens
+                                        || j.cancel.load(Ordering::Acquire)
+                                    {
+                                        busy_mask &= !(1u32 << j.slot_idx);
+                                    } else {
+                                        keep.push(j);
+                                    }
+                                }
+                                active = keep;
+                            }
+                            Err(e) => {
+                                for j in active.drain(..) {
+                                    let _ = j.tx.send(JobEvent::Error(e.clone()));
+                                }
+                                busy_mask = 0;
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn glimmer-batch-gpu worker");
+        engine
+    }
+
+    fn health(&self) -> Result<serde_json::Value, String> {
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut guard = self.inbox.lock().unwrap();
+            guard.health.push(tx);
+            self.cv.notify_one();
+        }
+        rx.recv().map_err(|_| "batch worker exited".to_string())?
+    }
+
+    fn submit(
+        &self,
+        prompt_tokens: Vec<u32>,
+        inv_temp: f32,
+        sampling: SamplingConfig,
+        seed: u64,
+        max_tokens: usize,
+        use_spec: bool,
+    ) -> (mpsc::Receiver<JobEvent>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self.inbox.lock().unwrap();
+            guard.pending.push_back(PendingJob {
+                prompt_tokens,
+                inv_temp,
+                sampling,
+                seed,
+                max_tokens,
+                use_spec,
+                cancel: Arc::clone(&cancel),
+                tx,
+            });
+            self.cv.notify_one();
+        }
+        (rx, cancel)
+    }
+}
+
 struct SharedState {
-    shm: Mutex<MappedShm>,
-    tok: GlimmerTokenizer,
+    engine: Arc<BatchEngine>,
+    tok: Arc<GlimmerTokenizer>,
+    use_spec: bool,
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
@@ -812,7 +1228,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             send_http(&mut stream, "204 No Content", "text/plain", b"");
         }
         ("GET", "/health") | ("GET", "/healthz") => {
-            let res = state.shm.lock().unwrap().health();
+            let res = state.engine.health();
             match res {
                 Ok(v) => send_http(&mut stream, "200 OK", "application/json", v.to_string().as_bytes()),
                 Err(e) => send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes()),
@@ -873,17 +1289,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             let (req_seq, auto_seed) = next_request_seed();
             let base_seed = req.seed.unwrap_or(auto_seed);
 
-            let mut shm = state.shm.lock().unwrap();
-            let t_start = Instant::now();
-            let (kv_slot, cached_len, cur_tok, _, pf_us) = match shm.prefill_cached(&prompt_tokens, inv_temp, sampling, base_seed) {
-                Ok(r) => r,
-                Err(e) => {
-                    send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
-                    return;
-                }
-            };
-            let _ = kv_slot;
-
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -904,9 +1309,44 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 .as_ref()
                 .is_some_and(|o| o.include_usage);
 
+            let prompt_len = prompt_tokens.len();
+            let t_start = Instant::now();
+            let (rx, cancel) = state.engine.submit(
+                prompt_tokens,
+                inv_temp,
+                sampling,
+                base_seed,
+                max_tok,
+                state.use_spec,
+            );
+            let (kv_slot, cached_len, first_tok, pf_us) = match rx.recv() {
+                Ok(JobEvent::Prefilled {
+                    kv_slot,
+                    cached_len,
+                    pf_us,
+                    first_tok,
+                }) => (kv_slot, cached_len, first_tok, pf_us),
+                Ok(JobEvent::Error(e)) => {
+                    send_http(&mut stream, "500 Internal Server Error", "text/plain", e.as_bytes());
+                    return;
+                }
+                _ => {
+                    send_http(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain",
+                        b"gpu batch worker closed",
+                    );
+                    return;
+                }
+            };
+
             if req.stream {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(hdr.as_bytes());
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    return;
+                }
             }
 
             let mut parser = GlimmerStreamParser::new(
@@ -921,7 +1361,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             let mut gen_count = 0usize;
             let mut spec_steps = 0usize;
             let mut finish_reason = "length";
-            let mut pending: Vec<u32> = vec![cur_tok];
+            let mut pending: Vec<u32> = vec![first_tok];
             let mut stopped = false;
 
             let mut emit_events = |events: &mut Vec<StreamEvent>,
@@ -968,8 +1408,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                                     "model": MODEL_ID,
                                     "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
                                 });
-                                let _ = write!(stream, "data: {}\n\n", chunk);
-                                let _ = stream.flush();
+                                if write!(stream, "data: {}\n\n", chunk).is_err() || stream.flush().is_err() {
+                                    *stopped = true;
+                                }
                             }
                             if *stopped {
                                 break;
@@ -991,8 +1432,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                                     "model": MODEL_ID,
                                     "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
                                 });
-                                let _ = write!(stream, "data: {}\n\n", chunk);
-                                let _ = stream.flush();
+                                if write!(stream, "data: {}\n\n", chunk).is_err() || stream.flush().is_err() {
+                                    *stopped = true;
+                                    break;
+                                }
                             }
                         }
                         StreamEvent::ToolCall(tc) => {
@@ -1020,10 +1463,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                                     "model": MODEL_ID,
                                     "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
                                 });
-                                let _ = write!(stream, "data: {}\n\n", chunk);
-                                let _ = stream.flush();
+                                if write!(stream, "data: {}\n\n", chunk).is_err() || stream.flush().is_err() {
+                                    *stopped = true;
+                                }
                             }
                             tool_calls.push(tc);
+                            if *stopped {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1031,7 +1478,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let mut events: Vec<StreamEvent> = Vec::new();
             while gen_count < max_tok && !stopped {
-                let mut last_tok = 0u32;
                 for &t in &pending {
                     if gen_count >= max_tok || stopped {
                         break;
@@ -1079,24 +1525,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                             break;
                         }
                     }
-                    last_tok = t;
                     gen_count += 1;
                 }
                 if stopped || gen_count >= max_tok {
                     break;
                 }
-                let rem = (max_tok - gen_count).min(16);
-                spec_steps += 1;
-                match shm.decode_spec(last_tok, inv_temp, base_seed, rem) {
-                    Ok((toks, _, _)) if !toks.is_empty() => pending = toks,
-                    Ok(_) => break,
-                    Err(e) => {
+                match rx.recv() {
+                    Ok(JobEvent::Tokens { toks }) if !toks.is_empty() => {
+                        spec_steps += 1;
+                        pending = toks;
+                    }
+                    Ok(JobEvent::Tokens { .. }) => break,
+                    Ok(JobEvent::Error(e)) => {
                         eprintln!("[proxy] decode err: {e}");
                         break;
                     }
+                    Ok(JobEvent::Prefilled { .. }) | Err(_) => break,
                 }
             }
-            drop(shm);
+            cancel.store(true, Ordering::Release);
+            drop(rx);
 
             parser.finish(&mut events);
             emit_events(
@@ -1115,10 +1563,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
 
             let total_ms = t_start.elapsed().as_millis();
             eprintln!(
-                "[proxy] prompt={} tok (cached={}, delta={} in {} ms) | gen={} tok ({} spec steps, {} tool_calls) | total={} ms",
-                prompt_tokens.len(),
+                "[proxy] slot={} prompt={} tok (cached={}, delta={} in {} ms) | gen={} tok ({} steps, {} tool_calls) | total={} ms",
+                kv_slot,
+                prompt_len,
                 cached_len,
-                prompt_tokens.len().saturating_sub(cached_len),
+                prompt_len.saturating_sub(cached_len),
                 pf_us / 1000,
                 gen_count,
                 spec_steps,
@@ -1127,9 +1576,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
             );
 
             let usage = serde_json::json!({
-                "prompt_tokens": prompt_tokens.len(),
+                "prompt_tokens": prompt_len,
                 "completion_tokens": gen_count,
-                "total_tokens": prompt_tokens.len() + gen_count
+                "total_tokens": prompt_len + gen_count
             });
 
             if req.stream {
@@ -1356,12 +1805,19 @@ fn main() {
         return;
     }
 
+    let kv_slots = shm.slots.len();
+    let tok = Arc::new(tok);
+    let engine = BatchEngine::start(shm, Arc::clone(&tok));
     let state = Arc::new(SharedState {
-        shm: Mutex::new(shm),
+        engine,
         tok,
+        use_spec: !no_spec,
     });
     let listener = TcpListener::bind(&bind_addr).expect("bind HTTP listener");
-    eprintln!("[proxy] listening on http://{bind_addr} (model={MODEL_ID})");
+    eprintln!(
+        "[proxy] listening on http://{bind_addr} (model={MODEL_ID}, max_batch={kv_slots}, mode={})",
+        if no_spec { "serial" } else { "dflash2" }
+    );
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);
         thread::spawn(move || handle_client(conn, st));
@@ -1370,7 +1826,79 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{KvSlotCache, OutputLoopGuard, next_request_seed, pick_best_kv_slot};
+    use super::{
+        BATCH_FLAG_USE_SPEC, BATCH_SLOT_REQ_BYTES, BATCH_SLOT_RESP_BYTES, BatchSlotReq,
+        BatchSlotResp, KvSlotCache, OutputLoopGuard, SamplingConfig, next_request_seed,
+        pick_best_kv_slot, pick_best_kv_slot_excluding,
+    };
+
+    #[test]
+    fn kv_slot_picker_never_evicts_busy_active_slots() {
+        let mut slots = vec![KvSlotCache::default(); 4];
+        let p0: Vec<u32> = (1..=300).collect();
+        let p1: Vec<u32> = (1001..=1300).collect();
+        slots[0] = KvSlotCache { tokens: p0.clone(), max_kv_written: p0.len(), last_used: 1 };
+        slots[1] = KvSlotCache { tokens: p1.clone(), max_kv_written: p1.len(), last_used: 2 };
+        slots[2] = KvSlotCache { tokens: (2001..=2300).collect(), max_kv_written: 300, last_used: 3 };
+        slots[3] = KvSlotCache { tokens: (3001..=3300).collect(), max_kv_written: 300, last_used: 4 };
+
+        // Even if prompt matches slot 0 (oldest + exact continuation), busy_mask bit 0 forbids touching it!
+        let mut p0_cont = p0.clone();
+        p0_cont.push(999);
+        assert_eq!(pick_best_kv_slot_excluding(&slots, &p0_cont, 1u32 << 0), Some((1, 0)));
+        // When slots 0, 1, 2 are busy, only slot 3 can be picked!
+        assert_eq!(pick_best_kv_slot_excluding(&slots, &p0_cont, 0b0111), Some((3, 0)));
+        // When all 4 slots are busy, returns None.
+        assert_eq!(pick_best_kv_slot_excluding(&slots, &p0_cont, 0b1111), None);
+    }
+
+    #[test]
+    fn batch_slot_req_resp_roundtrip() {
+        let req = BatchSlotReq {
+            slot_idx: 3,
+            anchor_tok: 42_123,
+            max_emit: 4,
+            flags: BATCH_FLAG_USE_SPEC,
+            inv_temp: 1.0,
+            sampling: SamplingConfig {
+                top_k: 64,
+                top_p: 0.95,
+                min_p: 0.05,
+                presence_penalty: 0.2,
+                frequency_penalty: 0.1,
+            },
+            rng_seed: 0xDEAD_BEEF_CAFE_BABE,
+        };
+        let mut buf = [0u8; BATCH_SLOT_REQ_BYTES];
+        req.to_bytes(&mut buf);
+        let dec = BatchSlotReq::from_bytes(&buf);
+        assert_eq!(dec.slot_idx, req.slot_idx);
+        assert_eq!(dec.anchor_tok, req.anchor_tok);
+        assert_eq!(dec.max_emit, req.max_emit);
+        assert_eq!(dec.flags, req.flags);
+        assert_eq!(dec.inv_temp.to_bits(), req.inv_temp.to_bits());
+        assert_eq!(dec.sampling.top_k, req.sampling.top_k);
+        assert_eq!(dec.sampling.top_p.to_bits(), req.sampling.top_p.to_bits());
+        assert_eq!(dec.sampling.min_p.to_bits(), req.sampling.min_p.to_bits());
+        assert_eq!(dec.sampling.presence_penalty.to_bits(), req.sampling.presence_penalty.to_bits());
+        assert_eq!(dec.sampling.frequency_penalty.to_bits(), req.sampling.frequency_penalty.to_bits());
+        assert_eq!(dec.rng_seed, req.rng_seed);
+
+        let mut resp = BatchSlotResp {
+            acc: 3,
+            new_pos: 517,
+            tokens: [0; 16],
+        };
+        resp.tokens[0] = 10;
+        resp.tokens[1] = 20;
+        resp.tokens[2] = 30;
+        let mut rbuf = [0u8; BATCH_SLOT_RESP_BYTES];
+        resp.to_bytes(&mut rbuf);
+        let rdec = BatchSlotResp::from_bytes(&rbuf);
+        assert_eq!(rdec.acc, 3);
+        assert_eq!(rdec.new_pos, 517);
+        assert_eq!(&rdec.tokens[..3], &[10, 20, 30]);
+    }
 
     #[test]
     fn kv_slot_picker_reuses_longest_prefix_and_evicts_lru() {

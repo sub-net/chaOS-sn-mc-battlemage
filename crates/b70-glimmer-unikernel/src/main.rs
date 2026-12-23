@@ -22,13 +22,14 @@ use chaos::pci::MmioRegion;
 use chaos::pci::pci::PciDevice;
 use chaos::{BootContext, Module, kprintln, time};
 use glimmer_proto::{
-    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL, CMD_RESET,
-    CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN, DESC_RING_BYTES,
-    DF_KV_RING_BYTES, GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE,
-    GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_KV_SLOTS, MAX_PREFILL_BATCH,
-    MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES, SWA_KV_BYTES, SamplingConfig,
-    VOCAB_SIZE, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE, VRAM_WEIGHTS_BASE,
-    WEIGHTS_ARENA_MAX_BYTES, kslot, kv_slot_bytes, rco_qtype, scratch,
+    BATCH_FLAG_USE_SPEC, BATCH_SLOT_REQ_BYTES, BATCH_SLOT_RESP_BYTES, BatchSlotReq,
+    CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_SPEC_BATCH, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL,
+    CMD_RESET, CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN,
+    DESC_RING_BYTES, DF_BLOCK_SIZE, DF_KV_RING_BYTES, GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE,
+    GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_KV_SLOTS,
+    MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES, SWA_KV_BYTES,
+    SamplingConfig, VOCAB_SIZE, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE,
+    VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, kslot, kv_slot_bytes, rco_qtype, scratch,
 };
 
 use crate::gpu_exec::GpuExec;
@@ -785,7 +786,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.27.0-muse-glimmer-rco-max";
+    const VERSION: &'static str = "0.28.0-muse-glimmer-rco-batch";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1449,6 +1450,141 @@ impl Module for B70GlimmerModule {
                                 Err(e) => {
                                     kprintln!("[spec] ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
                                     Message::new(MsgType::ErrorResponse, msg.seq, &[15])
+                                }
+                            }
+                        }
+                        (CMD_DECODE_SPEC_BATCH, Some(hdr)) => {
+                            let n_users = rd_u32(&msg.payload, 4) as usize;
+                            if n_users == 0 || n_users > num_kv_slots || n_users > MAX_KV_SLOTS {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[16])
+                            } else {
+                                let t0 = time::now_us();
+                                let raw_in = unsafe {
+                                    core::slice::from_raw_parts(bulk_base, n_users * BATCH_SLOT_REQ_BYTES)
+                                };
+                                let mut reqs = [BatchSlotReq::default(); MAX_KV_SLOTS];
+                                let mut valid = true;
+                                for i in 0..n_users {
+                                    reqs[i] = BatchSlotReq::from_bytes(
+                                        &raw_in[i * BATCH_SLOT_REQ_BYTES..(i + 1) * BATCH_SLOT_REQ_BYTES],
+                                    );
+                                    let sidx = reqs[i].slot_idx as usize;
+                                    if sidx >= num_kv_slots {
+                                        valid = false;
+                                        break;
+                                    }
+                                    for j in 0..i {
+                                        if reqs[j].slot_idx == reqs[i].slot_idx {
+                                            valid = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !valid {
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[17])
+                                } else {
+                                    let has_df = match hdr {
+                                        LoadedModel::Nvfp4(h) => engine::has_dflash2(h),
+                                        LoadedModel::Rco(h) => rco_engine::has_dflash2_rco(h),
+                                    };
+                                    let slot_budget = (DF_BLOCK_SIZE / n_users).max(1);
+                                    let mut plans = [engine::BatchUserPlan {
+                                        slot_idx: 0,
+                                        seq_pos: 0,
+                                        anchor_tok: 0,
+                                        row_off: 0,
+                                        len: 1,
+                                        max_emit: 1,
+                                        want_df_taps: false,
+                                        inv_temp: 0.0,
+                                        sampling: SamplingConfig::GREEDY,
+                                        rng_seed: 0,
+                                    }; MAX_KV_SLOTS];
+                                    let mut row_off = 0u32;
+                                    for i in 0..n_users {
+                                        let r = reqs[i];
+                                        let sidx = r.slot_idx as usize;
+                                        if r.sampling.has_penalties() && !slots[sidx].counts_initialized {
+                                            let _ = gpu.flush();
+                                            clear_token_counts(&mut gpu, sidx);
+                                            slots[sidx].counts_initialized = true;
+                                        }
+                                        let cur_pos = slots[sidx].seq_pos;
+                                        let room = max_seq_len.saturating_sub(cur_pos) as usize;
+                                        let use_spec = (r.flags & BATCH_FLAG_USE_SPEC) != 0 && has_df;
+                                        let max_emit = (r.max_emit as usize).clamp(1, DF_BLOCK_SIZE);
+                                        let len = if use_spec {
+                                            slot_budget.min(max_emit).min(room).max(1) as u32
+                                        } else {
+                                            1u32
+                                        };
+                                        plans[i] = engine::BatchUserPlan {
+                                            slot_idx: sidx,
+                                            seq_pos: cur_pos,
+                                            anchor_tok: r.anchor_tok,
+                                            row_off,
+                                            len,
+                                            max_emit,
+                                            want_df_taps: use_spec,
+                                            inv_temp: r.inv_temp,
+                                            sampling: r.sampling,
+                                            rng_seed: r.rng_seed,
+                                        };
+                                        row_off += len;
+                                    }
+
+                                    let res = match hdr {
+                                        LoadedModel::Nvfp4(h) => engine::decode_batch(
+                                            &mut gpu,
+                                            h,
+                                            &plans[..n_users],
+                                            max_seq_len,
+                                        ),
+                                        LoadedModel::Rco(h) => rco_engine::decode_batch_rco(
+                                            &mut gpu,
+                                            h,
+                                            &plans[..n_users],
+                                            max_seq_len,
+                                        ),
+                                    };
+                                    match res {
+                                        Ok(resps) => {
+                                            let mut total_acc = 0u64;
+                                            let raw_out = unsafe {
+                                                core::slice::from_raw_parts_mut(
+                                                    bulk_base,
+                                                    n_users * BATCH_SLOT_RESP_BYTES,
+                                                )
+                                            };
+                                            for i in 0..n_users {
+                                                let p = plans[i];
+                                                let resp = resps[i];
+                                                let st = &mut slots[p.slot_idx];
+                                                st.max_kv_written = st.max_kv_written.max(p.seq_pos.saturating_add(p.len));
+                                                st.seq_pos = resp.new_pos;
+                                                let acc = resp.acc as usize;
+                                                total_acc += acc as u64;
+                                                for &et in &resp.tokens[..acc] {
+                                                    record_generated_token(&mut gpu, p.slot_idx, et, p.sampling);
+                                                }
+                                                let mut rec = [0u8; BATCH_SLOT_RESP_BYTES];
+                                                resp.to_bytes(&mut rec);
+                                                raw_out[i * BATCH_SLOT_RESP_BYTES..(i + 1) * BATCH_SLOT_RESP_BYTES]
+                                                    .copy_from_slice(&rec);
+                                            }
+                                            tokens_generated += total_acc;
+                                            let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                            last_step_us = dt_us;
+                                            let mut pl = [0u8; 8];
+                                            wr_u32(&mut pl, 0, n_users as u32);
+                                            wr_u32(&mut pl, 4, dt_us);
+                                            Message::new(MsgType::ModelAck, msg.seq, &pl)
+                                        }
+                                        Err(e) => {
+                                            kprintln!("[batch] ERROR n={}: {:?}", n_users, e);
+                                            Message::new(MsgType::ErrorResponse, msg.seq, &[18])
+                                        }
+                                    }
                                 }
                             }
                         }
