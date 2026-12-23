@@ -130,10 +130,17 @@ static inline float2 f16_u32_to_f32x2(uint u) {
 /* Branchless FP16 sign-XOR dot of 8 pre-expanded FP16 magnitudes in `w` (`uint4`) with sign byte `sg` against 8 FP16 in `xp_u32[0..3]`. */
 static inline float dot_h8_signed(uint4 w, uint sg, __global const uint *xp_u32) {
     uint4 u = vload4(0, xp_u32);
+#if QTYPE == QT_IQ2_S
+    uint sx0 = ( sg       * 0x40008000u) & 0x80008000u;
+    uint sx1 = ((sg >> 2) * 0x40008000u) & 0x80008000u;
+    uint sx2 = ((sg >> 4) * 0x40008000u) & 0x80008000u;
+    uint sx3 = ((sg >> 6) * 0x40008000u) & 0x80008000u;
+#else
     uint sx0 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
     uint sx1 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
     uint sx2 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
     uint sx3 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+#endif
     half2 s = as_half2(w.s0 ^ sx0) * as_half2(u.s0);
     s = fma(as_half2(w.s1 ^ sx1), as_half2(u.s1), s);
     s = fma(as_half2(w.s2 ^ sx2), as_half2(u.s2), s);
@@ -143,15 +150,23 @@ static inline float dot_h8_signed(uint4 w, uint sg, __global const uint *xp_u32)
 
 /* Branchless FP16 sign-XOR pack of 8 pre-expanded FP16 magnitudes `w` (`uint4`) with sign byte `sg` and scale `sc` into `int4`. */
 static inline int4 pack_h8_signed_h2(uint4 w, uint sg, half sc) {
+    half2 sc2 = (half2)(sc, sc);
+#if defined(GGML_M64) || (QTYPE == QT_IQ2_S)
+    uint sx0 = ( sg       * 0x40008000u) & 0x80008000u;
+    uint sx1 = ((sg >> 2) * 0x40008000u) & 0x80008000u;
+    uint sx2 = ((sg >> 4) * 0x40008000u) & 0x80008000u;
+    uint sx3 = ((sg >> 6) * 0x40008000u) & 0x80008000u;
+#else
     uint sx0 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
     uint sx1 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
     uint sx2 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
     uint sx3 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+#endif
     return (int4)(
-        as_int(as_half2(w.s0 ^ sx0) * sc),
-        as_int(as_half2(w.s1 ^ sx1) * sc),
-        as_int(as_half2(w.s2 ^ sx2) * sc),
-        as_int(as_half2(w.s3 ^ sx3) * sc)
+        as_int(as_half2(w.s0 ^ sx0) * sc2),
+        as_int(as_half2(w.s1 ^ sx1) * sc2),
+        as_int(as_half2(w.s2 ^ sx2) * sc2),
+        as_int(as_half2(w.s3 ^ sx3) * sc2)
     );
 }
 
@@ -178,19 +193,26 @@ static inline float ggml_dot_tile256(
     half2 dh0 = as_half2(dv.s0), dh1 = as_half2(dv.s1), dh2 = as_half2(dv.s2), dh3 = as_half2(dv.s3);
     ds[0] = (float)dh0.s0; ds[1] = (float)dh0.s1; ds[2] = (float)dh1.s0; ds[3] = (float)dh1.s1;
     ds[4] = (float)dh2.s0; ds[5] = (float)dh2.s1; ds[6] = (float)dh3.s0; ds[7] = (float)dh3.s1;
+    uint8 qw = intel_sub_group_block_read8(wp + 4u * 16u);
+    const half2 c1152 = (half2)(1152.0h, 1152.0h);
     __attribute__((opencl_unroll_hint(1)))
     for (uint ib = 0u; ib < 8u; ++ib) {
-        uint8 qw = intel_sub_group_block_read8(wp + (4u + ib * 8u) * 16u);
+        uint8 qw_next;
+        if (ib + 1u < 8u) {
+            qw_next = intel_sub_group_block_read8(wp + (4u + (ib + 1u) * 8u) * 16u);
+        }
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
         half2 sub = (half2)(0.0h, 0.0h);
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             uint2 xu = vload2(0, xp_u32 + ib * 16u + j * 2u);
-            char4 q4 = as_char4(w[j]);
-            sub = fma((half2)((half)q4.s0, (half)q4.s1), as_half2(xu.s0), sub);
-            sub = fma((half2)((half)q4.s2, (half)q4.s3), as_half2(xu.s1), sub);
+            uint q = w[j] ^ 0x80808080u;
+            half2 v01 = as_half2(0x64006400u | (q & 0xFFu) | ((q & 0xFF00u) << 8)) - c1152;
+            half2 v23 = as_half2(0x64006400u | ((q >> 16) & 0xFFu) | ((q >> 8) & 0x00FF0000u)) - c1152;
+            sub = fma(v01, as_half2(xu.s0), fma(v23, as_half2(xu.s1), sub));
         }
         acc = fma((float)sub.s0 + (float)sub.s1, ds[ib], acc);
+        qw = qw_next;
     }
 
 #elif QTYPE == QT_Q4_K
@@ -198,8 +220,13 @@ static inline float ggml_dot_tile256(
     half2 dm = as_half2(hdr.s0);
     float d = (float)dm.s0, dmin = (float)dm.s1;
     uint scw0 = hdr.s1, scw1 = hdr.s2, scw2 = hdr.s3;
+    uint8 qw = intel_sub_group_block_read8(wp + 4u * 16u);
     __attribute__((opencl_unroll_hint(1)))
     for (uint g = 0u; g < 4u; ++g) {
+        uint8 qw_next;
+        if (g + 1u < 4u) {
+            qw_next = intel_sub_group_block_read8(wp + (4u + (g + 1u) * 8u) * 16u);
+        }
         uint j0 = g * 2u, j1 = g * 2u + 1u;
         uint sc0 = (j0 < 4u) ? (ggml_u32x3_byte(scw0, scw1, scw2, j0) & 63u)
                              : ((ggml_u32x3_byte(scw0, scw1, scw2, j0 + 4u) & 0xFu) | ((ggml_u32x3_byte(scw0, scw1, scw2, j0 - 4u) >> 6) << 4));
@@ -211,7 +238,6 @@ static inline float ggml_dot_tile256(
                              : ((ggml_u32x3_byte(scw0, scw1, scw2, j1 + 4u) >> 4) | ((ggml_u32x3_byte(scw0, scw1, scw2, j1) >> 6) << 4));
         float d1 = d * (float)sc0, mm1 = dmin * (float)m0;
         float d2 = d * (float)sc1, mm2 = dmin * (float)m1;
-        uint8 qw = intel_sub_group_block_read8(wp + (4u + g * 8u) * 16u);
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
         half2 sq1 = (half2)(0.0h, 0.0h), sx1 = (half2)(0.0h, 0.0h);
         half2 sq2 = (half2)(0.0h, 0.0h), sx2 = (half2)(0.0h, 0.0h);
@@ -234,6 +260,7 @@ static inline float ggml_dot_tile256(
         }
         acc = fma(d1, (float)sq1.s0 + (float)sq1.s1, fma(-mm1, (float)sx1.s0 + (float)sx1.s1,
               fma(d2, (float)sq2.s0 + (float)sq2.s1, fma(-mm2, (float)sx2.s0 + (float)sx2.s1, acc))));
+        qw = qw_next;
     }
 
 #elif QTYPE == QT_IQ4_XS
@@ -300,9 +327,13 @@ static inline float ggml_dot_tile256(
     aux[3] = ((sc01.s1 >> 4) & 0x0f0f0f0fu) | (((sc2 >>  6) & 0x03030303u) << 4);
     uint8 hm_all = intel_sub_group_block_read8(wp);
     uint hmw[8] = { hm_all.s0, hm_all.s1, hm_all.s2, hm_all.s3, hm_all.s4, hm_all.s5, hm_all.s6, hm_all.s7 };
+    uint8 q_all = intel_sub_group_block_read8(wp + 8u * 16u);
     __attribute__((opencl_unroll_hint(1)))
     for (uint n = 0u; n < 2u; ++n) {
-        uint8 q_all = intel_sub_group_block_read8(wp + (8u + n * 8u) * 16u);
+        uint8 q_next;
+        if (n == 0u) {
+            q_next = intel_sub_group_block_read8(wp + 16u * 16u);
+        }
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
@@ -327,6 +358,7 @@ static inline float ggml_dot_tile256(
                 acc = fma(dl, (float)sub.s0 + (float)sub.s1, acc);
             }
         }
+        q_all = q_next;
     }
 
 #elif QTYPE == QT_IQ3_XXS
@@ -359,9 +391,13 @@ static inline float ggml_dot_tile256(
     half2 dm = as_half2(dmw);
     float d = (float)dm.s0, dmin = (float)dm.s1;
     uint scw[4] = { scv.s0, scv.s1, scv.s2, scv.s3 };
+    uint8 q_all = intel_sub_group_block_read8(wp + 4u * 16u);
     __attribute__((opencl_unroll_hint(1)))
     for (uint n = 0u; n < 2u; ++n) {
-        uint8 q_all = intel_sub_group_block_read8(wp + (4u + n * 8u) * 16u);
+        uint8 q_next;
+        if (n == 0u) {
+            q_next = intel_sub_group_block_read8(wp + 12u * 16u);
+        }
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
@@ -386,6 +422,7 @@ static inline float ggml_dot_tile256(
                 acc = fma(dl, (float)sq.s0 + (float)sq.s1, fma(-ml, (float)sx.s0 + (float)sx.s1, acc));
             }
         }
+        q_all = q_next;
     }
 
 #elif QTYPE == QT_IQ2_S
@@ -663,24 +700,31 @@ static inline void ggml_dpas_tile256(
     uint4 dv = intel_sub_group_block_read4(wp);
     half2 dh0 = as_half2(dv.s0), dh1 = as_half2(dv.s1), dh2 = as_half2(dv.s2), dh3 = as_half2(dv.s3);
     half ds[8] = { dh0.s0, dh0.s1, dh1.s0, dh1.s1, dh2.s0, dh2.s1, dh3.s0, dh3.s1 };
+    uint8 qw = intel_sub_group_block_read8(wp + 4u * 16u);
+    const half2 c1152 = (half2)(1152.0h, 1152.0h);
     __attribute__((opencl_unroll_hint(1)))
     for (uint ib = 0u; ib < 8u; ++ib) {
-        PREFETCH_X32(kx_base + (int)(ib * 32u));
+        uint8 qw_next;
+        if (ib + 1u < 8u) {
+            qw_next = intel_sub_group_block_read8(wp + (4u + (ib + 1u) * 8u) * 16u);
+        }
         half dl = ds[ib];
-        uint8 qw = intel_sub_group_block_read8(wp + (4u + ib * 8u) * 16u);
+        half2 dl2 = (half2)(dl, dl);
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
         int b0a[8], b1a[8];
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
-            char4 q0 = as_char4(w[j]), q1 = as_char4(w[j + 4u]);
-            b0a[j*2+0] = as_int((half2)((half)q0.s0 * dl, (half)q0.s1 * dl));
-            b0a[j*2+1] = as_int((half2)((half)q0.s2 * dl, (half)q0.s3 * dl));
-            b1a[j*2+0] = as_int((half2)((half)q1.s0 * dl, (half)q1.s1 * dl));
-            b1a[j*2+1] = as_int((half2)((half)q1.s2 * dl, (half)q1.s3 * dl));
+            uint q0 = w[j] ^ 0x80808080u;
+            uint q1 = w[j + 4u] ^ 0x80808080u;
+            b0a[j*2+0] = as_int((as_half2(0x64006400u | (q0 & 0xFFu) | ((q0 & 0xFF00u) << 8)) - c1152) * dl2);
+            b0a[j*2+1] = as_int((as_half2(0x64006400u | ((q0 >> 16) & 0xFFu) | ((q0 >> 8) & 0x00FF0000u)) - c1152) * dl2);
+            b1a[j*2+0] = as_int((as_half2(0x64006400u | (q1 & 0xFFu) | ((q1 & 0xFF00u) << 8)) - c1152) * dl2);
+            b1a[j*2+1] = as_int((as_half2(0x64006400u | ((q1 >> 16) & 0xFFu) | ((q1 >> 8) & 0x00FF0000u)) - c1152) * dl2);
         }
         int8 b0 = (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]);
         int8 b1 = (int8)(b1a[0], b1a[1], b1a[2], b1a[3], b1a[4], b1a[5], b1a[6], b1a[7]);
         DPAS_USE32(kx_base + (int)(ib * 32u), b0, b1);
+        qw = qw_next;
     }
 
 #elif QTYPE == QT_Q4_K
@@ -688,8 +732,19 @@ static inline void ggml_dpas_tile256(
     half2 dm = as_half2(hdr.s0);
     float d = (float)dm.s0, dmin = (float)dm.s1;
     uint scw0 = hdr.s1, scw1 = hdr.s2, scw2 = hdr.s3;
+#ifdef GGML_M64
+    uint8 qw = intel_sub_group_block_read8(wp + 4u * 16u);
+#endif
     __attribute__((opencl_unroll_hint(1)))
     for (uint g = 0u; g < 4u; ++g) {
+#ifdef GGML_M64
+        uint8 qw_next;
+        if (g + 1u < 4u) {
+            qw_next = intel_sub_group_block_read8(wp + (4u + (g + 1u) * 8u) * 16u);
+        }
+#else
+        uint8 qw = intel_sub_group_block_read8(wp + (4u + g * 8u) * 16u);
+#endif
         uint j0 = g * 2u, j1 = g * 2u + 1u;
         uint sc0 = (j0 < 4u) ? (ggml_u32x3_byte(scw0, scw1, scw2, j0) & 63u)
                              : ((ggml_u32x3_byte(scw0, scw1, scw2, j0 + 4u) & 0xFu) | ((ggml_u32x3_byte(scw0, scw1, scw2, j0 - 4u) >> 6) << 4));
@@ -701,7 +756,6 @@ static inline void ggml_dpas_tile256(
                              : ((ggml_u32x3_byte(scw0, scw1, scw2, j1 + 4u) >> 4) | ((ggml_u32x3_byte(scw0, scw1, scw2, j1) >> 6) << 4));
         half d1 = (half)(d * (float)sc0), mm1 = (half)(dmin * (float)m0);
         half d2 = (half)(d * (float)sc1), mm2 = (half)(dmin * (float)m1);
-        uint8 qw = intel_sub_group_block_read8(wp + (4u + g * 8u) * 16u);
         uint w[8] = { qw.s0, qw.s1, qw.s2, qw.s3, qw.s4, qw.s5, qw.s6, qw.s7 };
         int lo0[8], lo1[8], hi0[8], hi1[8];
         half2 d1_2 = (half2)(d1, d1), mm1_2 = (half2)(mm1, mm1);
@@ -727,6 +781,9 @@ static inline void ggml_dpas_tile256(
         DPAS_PAIR32(kx_base + (int)(g * 64u + 32u),
             (int8)(hi0[0], hi0[1], hi0[2], hi0[3], hi0[4], hi0[5], hi0[6], hi0[7]),
             (int8)(hi1[0], hi1[1], hi1[2], hi1[3], hi1[4], hi1[5], hi1[6], hi1[7]));
+#ifdef GGML_M64
+        qw = qw_next;
+#endif
     }
 
 #elif QTYPE == QT_IQ4_XS
@@ -791,9 +848,19 @@ static inline void ggml_dpas_tile256(
     uint aux3 = ((sc01.s1 >> 4) & 0x0f0f0f0fu) | (((sc2 >>  6) & 0x03030303u) << 4);
     uint8 hm_all = intel_sub_group_block_read8(wp);
     uint hmw[8] = { hm_all.s0, hm_all.s1, hm_all.s2, hm_all.s3, hm_all.s4, hm_all.s5, hm_all.s6, hm_all.s7 };
+#ifdef GGML_M64
+    uint8 q_all = intel_sub_group_block_read8(wp + 8u * 16u);
+#endif
     __attribute__((opencl_unroll_hint(1)))
     for (uint n = 0u; n < 2u; ++n) {
+#ifdef GGML_M64
+        uint8 q_next;
+        if (n == 0u) {
+            q_next = intel_sub_group_block_read8(wp + 16u * 16u);
+        }
+#else
         uint8 q_all = intel_sub_group_block_read8(wp + (8u + n * 8u) * 16u);
+#endif
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
         for (uint j = 0u; j < 4u; ++j) {
             PREFETCH_X32(kx_base + (int)(n * 128u + j * 32u));
@@ -820,6 +887,9 @@ static inline void ggml_dpas_tile256(
                 (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]),
                 (int8)(b1a[0], b1a[1], b1a[2], b1a[3], b1a[4], b1a[5], b1a[6], b1a[7]));
         }
+#ifdef GGML_M64
+        q_all = q_next;
+#endif
     }
 
 #elif QTYPE == QT_IQ3_XXS
@@ -852,9 +922,19 @@ static inline void ggml_dpas_tile256(
     half2 dm = as_half2(dmw);
     float d = (float)dm.s0, dmin = (float)dm.s1;
     uint scw[4] = { scv.s0, scv.s1, scv.s2, scv.s3 };
+#ifdef GGML_M64
+    uint8 q_all = intel_sub_group_block_read8(wp + 4u * 16u);
+#endif
     __attribute__((opencl_unroll_hint(1)))
     for (uint n = 0u; n < 2u; ++n) {
+#ifdef GGML_M64
+        uint8 q_next;
+        if (n == 0u) {
+            q_next = intel_sub_group_block_read8(wp + 12u * 16u);
+        }
+#else
         uint8 q_all = intel_sub_group_block_read8(wp + (4u + n * 8u) * 16u);
+#endif
         uint qw[8] = { q_all.s0, q_all.s1, q_all.s2, q_all.s3, q_all.s4, q_all.s5, q_all.s6, q_all.s7 };
         for (uint j = 0u; j < 4u; ++j) {
             PREFETCH_X32(kx_base + (int)(n * 128u + j * 32u));
@@ -881,6 +961,9 @@ static inline void ggml_dpas_tile256(
                 (int8)(b0a[0], b0a[1], b0a[2], b0a[3], b0a[4], b0a[5], b0a[6], b0a[7]),
                 (int8)(b1a[0], b1a[1], b1a[2], b1a[3], b1a[4], b1a[5], b1a[6], b1a[7]));
         }
+#ifdef GGML_M64
+        q_all = q_next;
+#endif
     }
 
 #elif QTYPE == QT_IQ2_S

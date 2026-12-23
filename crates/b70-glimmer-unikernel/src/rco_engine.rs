@@ -11,8 +11,9 @@ use glimmer_proto::{
 use inference::select_gqa_splitk_splits;
 
 use crate::engine::{
-    df_commit_taps_dfh, global_layer_va, push_df_draft_b16_body, push_df_selector_tail,
-    push_lm_head_m16_sample, repack_dflash2_tile16, scr_va, swa_layer_va, wt_va,
+    bench_df2_layer0_ops, df_commit_taps_dfh, global_layer_va, push_df_draft_b16_body,
+    push_df_selector_tail, push_lm_head_m16_sample, repack_dflash2_tile16, scr_va, swa_layer_va,
+    wt_va,
 };
 use crate::gpu_exec::{GpuExec, ceil_div, pack_u32x2};
 
@@ -228,15 +229,14 @@ fn push_rco_target_body(
     )?;
 
     // Split-K counts tuned for `8`-SG/WG (`128N/WG`) across matvec, M16, and M64:
-    // - QKVG (6 MiB): sk=4 for B<=16 (272 concurrent WGs), sk=1 for prefill
-    // - WO (SPLIT_DELTA): sk=4 for B<=16 (208 WGs), sk=2 for prefill
-    // - FFN Gate+Up (GATE_UP 20 MiB): sk=2 for B<=16 (624 concurrent WGs, 26/2=13 exact superblocks/split,
-    //   +14.6% faster at M=16 and +8.4% faster at B=1!), sk=1 for prefill
-    // - FFN Down (SPLIT_DELTA): sk=6 for B<=16 (312 WGs, 78/6=13 exact), sk=3 for prefill
-    let qkvg_sk = if b <= 16 { 4u32 } else { 1u32 };
+    // - QKVG (10 MiB): sk=8 for B<=16 (74 us M=16 / 58 us B=1 with minimal QK_NORM_ROPE_KV reduction), sk=1 prefill
+    // - WO (SPLIT_DELTA 11 MiB): sk=4 for B<=16 (35 us B=1 / 40 us M=16), sk=2 prefill
+    // - FFN Gate+Up (GATE_UP 20 MiB): sk=2 for B<=16 (624 WGs, 26/2=13 exact sb/split), sk=1 prefill
+    // - FFN Down (SPLIT_DELTA 11 MiB): sk=13 for B<=2 (676 WGs, 78/13=6 sb/split, L2-hot 338 KiB), sk=6 for M=16, sk=3 prefill
+    let qkvg_sk = if b <= 16 { 8u32 } else { 1u32 };
     let wo_sk = if b <= 16 { 4u32 } else { 2u32 };
     let ffn_gu_sk = if b <= 16 { 2u32 } else { 1u32 };
-    let down_sk = if b <= 16 { 6u32 } else { 3u32 };
+    let down_sk = if b <= 2 { 13u32 } else if b <= 16 { 6u32 } else { 3u32 };
     let xe_cores = gpu.rt.xe_cores();
 
     for li in 0..n_layers {
@@ -964,6 +964,16 @@ pub fn bench_breakdown_rco(
         push_rco_linear_ex(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_up, tables_va, 1, inter, h, 2, inter, gu_dim, false)?;
         g.push_op(kslot::SWIGLU, [ceil_div(inter, 256), 1, 1], &[scr_va(scratch::FFN_ACT), scr_va(scratch::GATE_UP), pack_u32x2(inter, 1u32 | (2u32 << 16)), gu_dim as u64])
     })?;
+    measure(gpu, "rco_dec_gu+sw (sk4)", ffn_gu_bytes, 4 * (inter as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_gate, tables_va, 1, inter, h, 4, 0, gu_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_up, tables_va, 1, inter, h, 4, inter, gu_dim, false)?;
+        g.push_op(kslot::SWIGLU, [ceil_div(inter, 256), 1, 1], &[scr_va(scratch::FFN_ACT), scr_va(scratch::GATE_UP), pack_u32x2(inter, 1u32 | (4u32 << 16)), gu_dim as u64])
+    })?;
+    if let Some(m_iq3s) = hdr.layers.iter().map(|ly| ly.w_down).find(|m| m.qtype == rco_qtype::IQ3_S) {
+        measure(gpu, "rco_dec_dn(IQ3_S sk13)", mat_bytes(m_iq3s, h, inter), 2 * (h as u64) * (inter as u64), |g| {
+            push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), m_iq3s, tables_va, 1, h, inter, 13, 0, h)
+        })?;
+    }
     measure(gpu, "rco_m16_gu+sw (sk1)", ffn_gu_bytes, 64 * (inter as u64) * (h as u64), |g| {
         push_rco_linear_ex(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_gate, tables_va, 16, inter, h, 1, 0, gu_dim, true)?;
         push_rco_linear_ex(g, scr_va(scratch::GATE_UP), scr_va(scratch::X_F16), l.w_ffn_up, tables_va, 16, inter, h, 1, inter, gu_dim, false)?;
@@ -979,8 +989,75 @@ pub fn bench_breakdown_rco(
             push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::FFN_ACT), m_iq3s, tables_va, 16, h, inter, 13, 0, h)
         })?;
     }
+    let kv_dim = KV_DIM as u32;
+    let qkvg_dim = QKVG_DIM as u32;
+    let qkvg_bytes = mat_bytes(l.w_q, q_dim, h)
+        + mat_bytes(l.w_k, kv_dim, h)
+        + mat_bytes(l.w_v, kv_dim, h)
+        + mat_bytes(l.w_gate, q_dim, h);
+    measure(gpu, "rco_dec_k_q8 (sk4)", mat_bytes(l.w_k, kv_dim, h), 2 * (kv_dim as u64) * (h as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 1, kv_dim, h, 4, q_dim, qkvg_dim)
+    })?;
+    measure(gpu, "rco_dec_k_q8 (sk13)", mat_bytes(l.w_k, kv_dim, h), 2 * (kv_dim as u64) * (h as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 1, kv_dim, h, 13, q_dim, qkvg_dim)
+    })?;
+    measure(gpu, "rco_dec_qkvg (sk4)", qkvg_bytes, 2 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 1, q_dim, h, 4, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 1, kv_dim, h, 4, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 1, kv_dim, h, 4, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 1, q_dim, h, 4, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_dec_qkvg (sk8)", qkvg_bytes, 2 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 1, q_dim, h, 8, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 1, kv_dim, h, 8, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 1, kv_dim, h, 8, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 1, q_dim, h, 8, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_m16_k_q8 (sk4)", mat_bytes(l.w_k, kv_dim, h), 32 * (kv_dim as u64) * (h as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 16, kv_dim, h, 4, q_dim, qkvg_dim)
+    })?;
+    measure(gpu, "rco_m16_qkvg (sk4)", qkvg_bytes, 32 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 16, q_dim, h, 4, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 16, kv_dim, h, 4, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 16, kv_dim, h, 4, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 16, q_dim, h, 4, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_m16_qkvg (sk8)", qkvg_bytes, 32 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 16, q_dim, h, 8, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 16, kv_dim, h, 8, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 16, kv_dim, h, 8, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 16, q_dim, h, 8, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_dec_qkvg (sk13)", qkvg_bytes, 2 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 1, q_dim, h, 13, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 1, kv_dim, h, 13, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 1, kv_dim, h, 13, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 1, q_dim, h, 13, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_m16_qkvg (sk13)", qkvg_bytes, 32 * (qkvg_dim as u64) * (h as u64), |g| {
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_q, tables_va, 16, q_dim, h, 13, 0, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_k, tables_va, 16, kv_dim, h, 13, q_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, 16, kv_dim, h, 13, q_dim + kv_dim, qkvg_dim, true)?;
+        push_rco_linear_ex(g, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, 16, q_dim, h, 13, q_dim + 2 * kv_dim, qkvg_dim, false)
+    })?;
+    measure(gpu, "rco_dec_wo   (sk8)", mat_bytes(l.w_o, h, q_dim), 2 * (h as u64) * (q_dim as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_o, tables_va, 1, h, q_dim, 8, 0, h)
+    })?;
+    measure(gpu, "rco_m16_wo   (sk8)", mat_bytes(l.w_o, h, q_dim), 32 * (h as u64) * (q_dim as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_o, tables_va, 16, h, q_dim, 8, 0, h)
+    })?;
+    measure(gpu, "rco_m16_wo   (sk4)", mat_bytes(l.w_o, h, q_dim), 32 * (h as u64) * (q_dim as u64), |g| {
+        push_rco_linear(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::X_F16), l.w_o, tables_va, 16, h, q_dim, 4, 0, h)
+    })?;
+    measure(gpu, "rco_m16_swiglu(sk2)", 2 * 16 * (gu_dim as u64) * 4, 1, |g| {
+        g.push_op(kslot::SWIGLU, [ceil_div(inter, 256), 16, 1], &[scr_va(scratch::FFN_ACT), scr_va(scratch::GATE_UP), pack_u32x2(inter, 1u32 | (2u32 << 16)), (16 * gu_dim) as u64])
+    })?;
+    measure(gpu, "rco_m16_post_norm", 6 * 16 * (h as u64) * 4, 1, |g| {
+        g.push_op(kslot::POST_ADD_PRE_NORM, [16, 1, 1], &[scr_va(scratch::RES), scr_va(scratch::X_F16), scr_va(scratch::SPLIT_DELTA), wt_va(l.post_attn_norm), wt_va(l.pre_ffn_norm), pack_u32x2(h, 2), pack_u32x2(POST_NORM_EPS.to_bits(), RMS_NORM_EPS.to_bits()), pack_u32x2(6, 16 * h)])
+    })?;
     if has_dflash2_rco(hdr) {
         let dfh = &hdr.dflash2;
+        bench_df2_layer0_ops(gpu, dfh)?;
         measure(gpu, "df2_5L_draft_body", 550_000_000, 1, |g| {
             push_df_draft_b16_body(g, dfh, 64, 64)
         })?;

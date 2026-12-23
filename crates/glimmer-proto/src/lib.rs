@@ -230,10 +230,8 @@ pub mod scratch {
     pub const RES: u64 = 0x0010_0000;
     /// Pre-normed hidden state `[128, 6656]` f32 (`4 MiB` slot).
     pub const NORM_OUT: u64 = 0x0050_0000;
-    /// Attention/MLP delta `[128, 6656]` f32 (`4 MiB` slot).
-    pub const DELTA: u64 = 0x0090_0000;
-    /// Fused `[Q(4096), K(256), V(256), Gate(4096)]` `[128, 8704]` f32 (`4.25 MiB` -> `6 MiB` slot).
-    pub const QKVG: u64 = 0x00D0_0000;
+    /// Fused `[Q(4096), K(256), V(256), Gate(4096)]` `[sk<=13, 16, 8704]` (`6.91 MiB`) or `[128, 8704]` (`4.25 MiB`) -> `10 MiB` slot (`0x0090_0000..0x0130_0000`).
+    pub const QKVG: u64 = 0x0090_0000;
     /// Rotated Q `[128, 4096]` f32 (`2 MiB`).
     pub const Q_ROT: u64 = 0x0130_0000;
     /// Gated attention output `[128, 4096]` f32 (`2 MiB`).

@@ -964,6 +964,88 @@ fn push_df_draft_b16(
     )
 }
 
+pub(crate) fn bench_df2_layer0_ops(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let inter = INTERMEDIATE_SIZE as u32;
+    let b_df = DF_BLOCK_SIZE as u32;
+    let conv_proj_dim = DF_CONV_PROJ_DIM as u32;
+    let df_qkv_dim = DF_QKV_DIM as u32;
+    let df_q_dim = DF_Q_DIM as u32;
+    let dlo = &dfh.layers[0];
+    let ring_va = df_ring_layer_va(0);
+    const ITERS: u32 = 8;
+
+    let mut meas = |name: &str, f: &mut dyn FnMut(&mut GpuExec<'_>) -> Result<(), CcsError>| -> Result<(), CcsError> {
+        f(gpu)?;
+        gpu.flush()?;
+        let t0 = chaos::time::now_us();
+        for _ in 0..ITERS {
+            f(gpu)?;
+        }
+        gpu.flush()?;
+        let avg = chaos::time::now_us().saturating_sub(t0) / (ITERS as u64);
+        chaos::kprintln!("[bench] {:<24} avg={:5}us", name, avg);
+        Ok(())
+    };
+    meas("df_L0_conv2_proj(sk8)", &mut |g| {
+        g.push_op(
+            kslot::DF_CONV2_PROJ_PRE,
+            [ceil_div(conv_proj_dim, 128), 8, 1],
+            &[scr_va(scratch::DF_CONV_PART), scr_va(scratch::X_F16), wt_va(dlo.attn_conv_proj), pack_u32x2(b_df, conv_proj_dim), pack_u32x2(h, 8)],
+        )
+    })?;
+    meas("df_L0_conv2_apply", &mut |g| {
+        g.push_op(
+            kslot::DF_CONV2_APPLY,
+            [b_df, 1, 1],
+            &[scr_va(scratch::DF_CONV_OUT), scr_va(scratch::DF_CONV_COEFF), scr_va(scratch::DF_CONV_PART), scr_va(scratch::DF_XN), wt_va(dlo.attn_conv_base), pack_u32x2(h, (1u32 << 31) | 8)],
+        )
+    })?;
+    meas("df_L0_w_qkv(sk4)", &mut |g| {
+        push_linear_f16_sk(g, scr_va(scratch::DF_QKV), scr_va(scratch::DF_CONV_OUT), dlo.w_qkv_data, dlo.w_qkv_scale, dlo.w_qkv_s2, b_df, df_qkv_dim, h, 4)
+    })?;
+    meas("df_L0_w_qkv(sk8)", &mut |g| {
+        push_linear_f16_sk(g, scr_va(scratch::DF_QKV), scr_va(scratch::DF_CONV_OUT), dlo.w_qkv_data, dlo.w_qkv_scale, dlo.w_qkv_s2, b_df, df_qkv_dim, h, 8)
+    })?;
+    meas("df_L0_qk_rope", &mut |g| {
+        g.push_op(
+            kslot::DF_QK_ROPE_RING,
+            [40, b_df, 1],
+            &[scr_va(scratch::DF_Q_ROT), scr_va(scratch::DF_K_BLK), scr_va(scratch::DF_V_BLK), ring_va, scr_va(scratch::DF_QKV), wt_va(dlo.q_norm), wt_va(dlo.k_norm), pack_u32x2(64, 0), pack_u32x2(df_qkv_dim, ROPE_INV_STEP_500K.to_bits()), pack_u32x2(RMS_NORM_EPS.to_bits(), 4), (b_df * df_qkv_dim) as u64],
+        )
+    })?;
+    meas("df_L0_win_gqa(ctx=64)", &mut |g| {
+        g.push_op(
+            kslot::DF_WINDOW_GQA,
+            [32, 1, 1],
+            &[scr_va(scratch::DF_ATTN_OUT), scr_va(scratch::DF_Q_ROT), scr_va(scratch::DF_K_BLK), scr_va(scratch::DF_V_BLK), ring_va, pack_u32x2(64, (1u32 << 31) | b_df), 1u64],
+        )
+    })?;
+    meas("df_L0_w_o(sk4)", &mut |g| {
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::DF_ATTN_OUT), dlo.w_o_data, dlo.w_o_scale, dlo.w_o_s2, b_df, h, df_q_dim, 4)
+    })?;
+    meas("df_L0_w_o(sk8)", &mut |g| {
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::DF_ATTN_OUT), dlo.w_o_data, dlo.w_o_scale, dlo.w_o_s2, b_df, h, df_q_dim, 8)
+    })?;
+    meas("df_L0_post_add_norm", &mut |g| {
+        g.push_op(
+            kslot::DF_CONV2_POST_ADD_NORM,
+            [b_df, 1, 1],
+            &[scr_va(scratch::DF_X), scr_va(scratch::DF_XN), scr_va(scratch::SPLIT_DELTA), scr_va(scratch::DF_CONV_COEFF), wt_va(dlo.attn_conv_base), wt_va(dlo.post_attn_norm), pack_u32x2(h, RMS_NORM_EPS.to_bits()), pack_u32x2((1u32 << 30) | 4u32, b_df * h), scr_va(scratch::X_F16)],
+        )
+    })?;
+    meas("df_L0_w_gu_swiglu", &mut |g| {
+        push_m16_gate_up_swiglu_f16(g, scr_va(scratch::DF_FFN_ACT), scr_va(scratch::DF_CONV_OUT), dlo.w_gu_data, dlo.w_gu_scale, dlo.w_gu_s2, b_df, inter, h)
+    })?;
+    meas("df_L0_w_down(sk6)", &mut |g| {
+        push_linear_f16_sk(g, scr_va(scratch::SPLIT_DELTA), scr_va(scratch::DF_FFN_ACT), dlo.w_down_data, dlo.w_down_scale, dlo.w_down_s2, b_df, h, inter, 6)
+    })?;
+    Ok(())
+}
+
 pub(crate) fn push_df_draft_b16_body(
     gpu: &mut GpuExec<'_>,
     dfh: &glimmer_proto::GlimmerDFlash2Offsets,
@@ -1044,7 +1126,7 @@ pub(crate) fn push_df_draft_b16_body(
             b_df,
             df_qkv_dim,
             h,
-            4,
+            8,
         )?;
         gpu.push_op(
             kslot::DF_QK_ROPE_RING,
@@ -1059,7 +1141,7 @@ pub(crate) fn push_df_draft_b16_body(
                 wt_va(dlo.k_norm),
                 pack_u32x2(seq_pos, 0),
                 pack_u32x2(df_qkv_dim, ROPE_INV_STEP_500K.to_bits()),
-                pack_u32x2(RMS_NORM_EPS.to_bits(), 4),
+                pack_u32x2(RMS_NORM_EPS.to_bits(), 8),
                 (b_df * df_qkv_dim) as u64,
             ],
         )?;
