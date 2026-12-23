@@ -12,11 +12,11 @@ use glimmer_proto::{
 use inference::select_gqa_splitk_splits;
 
 use crate::engine::{
-    BatchUserPlan, bench_df2_layer0_ops, df_commit_taps_dfh, df_commit_taps_dfh_at,
-    global_layer_va, push_batch_qk_and_gqa, push_df_draft_b16_body, push_df_draft_b16_body_into,
+    BatchUserPlan, bench_df2_layer0_ops, df_commit_taps_batch, df_commit_taps_dfh,
+    global_layer_va, push_batch_qk_and_gqa, push_df_draft_b16_body, push_df_draft_batch_body,
     push_df_selector_tail, push_df_selector_tail_at, push_lm_head_m16_sample,
-    push_lm_head_m16_sample_at, repack_dflash2_tile16, scr_va, slot_kv_base_va, swa_layer_va,
-    token_counts_va_for, wt_va,
+    push_lm_head_m16_sample_at, repack_dflash2_tile16, scr_va, swa_layer_va, token_counts_va_for,
+    wt_va,
 };
 use crate::gpu_exec::{GpuExec, ceil_div, pack_u32x2};
 
@@ -812,30 +812,41 @@ pub fn decode_batch_rco(
 
     let mut total_b = 0u32;
     let mut total_drafts = 0u32;
+    let mut draft_blk_b = 0u32;
+    let mut df_blk_offs = [0u32; MAX_KV_SLOTS];
     let mut draft_offs = [0u32; MAX_KV_SLOTS];
     for (ui, p) in plans.iter().enumerate() {
         total_b += p.len;
         if p.len > 1 && has_df {
+            df_blk_offs[ui] = draft_blk_b;
+            draft_blk_b += p.len;
             draft_offs[ui] = total_drafts;
             total_drafts += p.len - 1;
         }
     }
 
-    // 1. Pre-write CPU token IDs: non-drafting users directly into `DF_DRAFT_IDS`, drafting users into
-    //    disjoint 64-byte slices of `TOK_IDS` (`ui * 64`) so zero intermediate `gpu.flush()` is needed!
-    for (ui, p) in plans.iter().enumerate() {
-        if p.len > 1 && has_df {
-            let mut init_bytes = [0u8; DF_BLOCK_SIZE * 4];
-            init_bytes[0..4].copy_from_slice(&p.anchor_tok.to_le_bytes());
-            let mask_b = dfh.mask_token_id.to_le_bytes();
-            for i in 1..DF_BLOCK_SIZE {
-                init_bytes[i * 4..i * 4 + 4].copy_from_slice(&mask_b);
+    // 1. Pre-write CPU token IDs: pack ALL drafting users' `[anchor, mask...]` into ONE 64-byte `TOK_IDS[0..16]`
+    //    write (tail padded with `mask_token_id` so `M=16` DPAS stays clean), non-drafting directly into `DF_DRAFT_IDS`.
+    if total_drafts > 0 {
+        let mask_b = dfh.mask_token_id.to_le_bytes();
+        let mut init_bytes = [0u8; DF_BLOCK_SIZE * 4];
+        for i in 0..DF_BLOCK_SIZE {
+            init_bytes[i * 4..i * 4 + 4].copy_from_slice(&mask_b);
+        }
+        for (ui, p) in plans.iter().enumerate() {
+            if p.len > 1 {
+                let bo = df_blk_offs[ui] as usize;
+                init_bytes[bo * 4..bo * 4 + 4].copy_from_slice(&p.anchor_tok.to_le_bytes());
+            } else {
+                gpu.rt.write_vram_bytes(
+                    VRAM_SCRATCH_BASE + scratch::DF_DRAFT_IDS + (p.row_off as u64) * 4,
+                    &p.anchor_tok.to_le_bytes(),
+                )?;
             }
-            gpu.rt.write_vram_bytes(
-                VRAM_SCRATCH_BASE + scratch::TOK_IDS + (ui as u64) * 64,
-                &init_bytes,
-            )?;
-        } else {
+        }
+        gpu.rt.write_vram_bytes(VRAM_SCRATCH_BASE + scratch::TOK_IDS, &init_bytes)?;
+    } else {
+        for p in plans.iter() {
             gpu.rt.write_vram_bytes(
                 VRAM_SCRATCH_BASE + scratch::DF_DRAFT_IDS + (p.row_off as u64) * 4,
                 &p.anchor_tok.to_le_bytes(),
@@ -843,36 +854,22 @@ pub fn decode_batch_rco(
         }
     }
 
-    // 2. Phase A: Per-user DFlash-2 5-layer draft into packed `NORM_OUT[0..total_drafts]`, followed by
-    //    ONE shared `RCO_LM_HEAD_M16_PART` (saves (N-1) * 1.47 ms!) and per-user `CandidateSelector` walks.
+    // 2. Phase A: ONE batched 5-layer DFlash-2 draft across all drafting users into packed `NORM_OUT[0..total_drafts]`,
+    //    followed by ONE shared `RCO_LM_HEAD_M16_PART` and per-user `CandidateSelector` walks!
     if total_drafts > 0 {
         let b_df = DF_BLOCK_SIZE as u32;
-        for (ui, p) in plans.iter().enumerate() {
-            if p.len <= 1 {
-                continue;
-            }
-            let tok_in_va = scr_va(scratch::TOK_IDS) + (ui as u64) * 64;
-            gpu.push_op(
-                kslot::RCO_EMBED_BF16,
-                [b_df, 1, 1],
-                &[
-                    scr_va(scratch::DF_X),
-                    tok_in_va,
-                    wt_va(hdr.embed_off),
-                    pack_u32x2(0, h), // apply_norm = 0 (RAW embeddings!)
-                    hdr.vocab_size as u64,
-                ],
-            )?;
-            let out_f16_va = scr_va(scratch::NORM_OUT) + (draft_offs[ui] as u64) * (h as u64) * 2;
-            push_df_draft_b16_body_into(
-                gpu,
-                dfh,
-                slot_kv_base_va(p.slot_idx),
-                p.seq_pos,
-                p.seq_pos,
-                out_f16_va,
-            )?;
-        }
+        gpu.push_op(
+            kslot::RCO_EMBED_BF16,
+            [b_df, 1, 1],
+            &[
+                scr_va(scratch::DF_X),
+                scr_va(scratch::TOK_IDS),
+                wt_va(hdr.embed_off),
+                pack_u32x2(0, h), // apply_norm = 0 (RAW embeddings!)
+                hdr.vocab_size as u64,
+            ],
+        )?;
+        push_df_draft_batch_body(gpu, dfh, plans, &df_blk_offs, &draft_offs)?;
 
         gpu.push_op(
             kslot::RCO_LM_HEAD_M16_PART,
@@ -1085,6 +1082,7 @@ pub fn decode_batch_rco(
     gpu.rt.read_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_DRAFT_IDS, &mut raw_draft[..(total_b as usize) * 4])?;
     gpu.rt.read_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_VERIFY_TOKS, &mut raw_ver[..(total_b as usize) * 4])?;
     let mut out = [BatchSlotResp::default(); MAX_KV_SLOTS];
+    let mut accs = [0u32; MAX_KV_SLOTS];
     for (ui, p) in plans.iter().enumerate() {
         let ro = p.row_off as usize;
         let len = p.len as usize;
@@ -1104,10 +1102,10 @@ pub fn decode_batch_rco(
         }
         out[ui].acc = acc as u32;
         out[ui].new_pos = p.seq_pos.saturating_add(acc as u32);
-        if has_df && p.want_df_taps {
-            let taps_va = scr_va(scratch::DF_TAPS) + (p.row_off as u64) * ((5 * h) as u64) * 4;
-            df_commit_taps_dfh_at(gpu, dfh, slot_kv_base_va(p.slot_idx), taps_va, acc as u32, p.seq_pos)?;
-        }
+        accs[ui] = acc as u32;
+    }
+    if any_df_taps {
+        df_commit_taps_batch(gpu, dfh, plans, &accs[..plans.len()], total_b)?;
     }
     Ok(out)
 }
