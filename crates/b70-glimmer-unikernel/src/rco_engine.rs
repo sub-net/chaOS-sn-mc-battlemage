@@ -821,10 +821,12 @@ pub fn speculative_step_rco(
             n_drafts,
             scr_va(scratch::X_F16),
             scr_va(scratch::DF_DRAFT_IDS),
-            hdr.output_multiplier,
-            hdr.final_logit_softcapping,
+            crate::engine::DF_ZE_OUT_MULT,
             0.0,
-            0,
+            inv_temp,
+            sampling,
+            rng_seed,
+            seq_pos,
         )?;
     } else {
         gpu.push_op(
@@ -847,10 +849,12 @@ pub fn speculative_step_rco(
             gpu,
             dfh,
             anchor_tok,
-            hdr.output_multiplier,
-            hdr.final_logit_softcapping,
+            crate::engine::DF_ZE_OUT_MULT,
             0.0,
-            0,
+            inv_temp,
+            sampling,
+            rng_seed,
+            seq_pos,
             lm_grid,
         )?;
     }
@@ -1144,10 +1148,12 @@ pub fn decode_batch_rco(
                     n_d,
                     x_va,
                     dst_va,
-                    hdr.output_multiplier,
-                    hdr.final_logit_softcapping,
+                    crate::engine::DF_ZE_OUT_MULT,
                     0.0,
-                    0,
+                    p.inv_temp,
+                    p.sampling,
+                    p.rng_seed,
+                    p.seq_pos,
                 )?;
             }
         } else {
@@ -1185,10 +1191,12 @@ pub fn decode_batch_rco(
                     scr_va(scratch::DF_LM_PART_IDS) + part_off,
                     x_va,
                     dst_va,
-                    hdr.output_multiplier,
-                    hdr.final_logit_softcapping,
+                    crate::engine::DF_ZE_OUT_MULT,
                     0.0,
-                    0,
+                    p.inv_temp,
+                    p.sampling,
+                    p.rng_seed,
+                    p.seq_pos,
                     lm_grid,
                 )?;
             }
@@ -1873,7 +1881,18 @@ pub fn bench_breakdown_rco(
             push_df_draft_b16_body(g, dfh, 64, 64)
         })?;
         measure(gpu, "df2_selector_tail", 1_000_000, 1, |g| {
-            push_df_selector_tail(g, dfh, 100, hdr.output_multiplier, hdr.final_logit_softcapping, 0.0, 0, lm_grid)
+            push_df_selector_tail(
+                g,
+                dfh,
+                100,
+                hdr.output_multiplier,
+                hdr.final_logit_softcapping,
+                0.0,
+                SamplingConfig::GREEDY,
+                0,
+                64,
+                lm_grid,
+            )
         })?;
         measure(gpu, "df2_commit_taps_8", 100_000_000, 1, |g| {
             df_commit_taps_dfh(g, dfh, 8, 64)

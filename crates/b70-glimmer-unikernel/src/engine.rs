@@ -29,6 +29,10 @@ pub(crate) const fn wt_va(off: u64) -> u64 {
 }
 
 static USE_UC_WEIGHTS: AtomicBool = AtomicBool::new(true);
+/// Calibrated DFlash-2 CandidateSelector logit scale (`β = 0.5` Gumbel sharpening) for Zero-Entropy
+/// coupled Gumbel-Max drafting at `T > 0`: compensates for 5-layer drafter entropy vs 52-layer target
+/// (live B70 `T=1.0` sweep: beats greedy on both math prompts + `+22.5%` on high-entropy haiku).
+pub(crate) const DF_ZE_OUT_MULT: f32 = 2.0;
 
 #[inline]
 pub fn set_use_uc_weights(enabled: bool) {
@@ -1473,6 +1477,7 @@ fn push_df_draft_b16(
     seq_pos: u32,
     ctx_len: u32,
     inv_temp: f32,
+    sampling: SamplingConfig,
     rng_seed: u64,
 ) -> Result<(), CcsError> {
     let dfh = &hdr.dflash2;
@@ -1527,10 +1532,12 @@ fn push_df_draft_b16(
         gpu,
         dfh,
         anchor_tok,
-        hdr.output_multiplier,
-        hdr.final_logit_softcapping,
+        DF_ZE_OUT_MULT,
+        0.0,
         inv_temp,
+        sampling,
         rng_seed,
+        seq_pos,
         lm_grid,
     )
 }
@@ -2192,6 +2199,7 @@ pub(crate) fn push_df_draft_batch_body(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_df_selector_tail(
     gpu: &mut GpuExec<'_>,
     dfh: &glimmer_proto::GlimmerDFlash2Offsets,
@@ -2199,7 +2207,9 @@ pub(crate) fn push_df_selector_tail(
     out_mult: f32,
     softcap: f32,
     inv_temp: f32,
+    sampling: SamplingConfig,
     rng_seed: u64,
+    base_pos: u32,
     lm_grid: u32,
 ) -> Result<(), CcsError> {
     push_df_selector_tail_at(
@@ -2214,7 +2224,9 @@ pub(crate) fn push_df_selector_tail(
         out_mult,
         softcap,
         inv_temp,
+        sampling,
         rng_seed,
+        base_pos,
         lm_grid,
     )
 }
@@ -2230,7 +2242,9 @@ pub(crate) fn push_df_selector_from_cands_at(
     out_mult: f32,
     softcap: f32,
     inv_temp: f32,
+    sampling: SamplingConfig,
     rng_seed: u64,
+    base_pos: u32,
 ) -> Result<(), CcsError> {
     let h = HIDDEN_SIZE as u32;
     let rank = dfh.selector_rank;
@@ -2268,8 +2282,10 @@ pub(crate) fn push_df_selector_from_cands_at(
             scr_va(scratch::DF_CAND_IDS),
             pack_u32x2(anchor_tok, n_drafts),
             pack_u32x2(out_mult.to_bits(), softcap.to_bits()),
-            inv_temp.to_bits() as u64,
+            pack_u32x2(inv_temp.to_bits(), sampling.top_k),
             rng_seed,
+            base_pos as u64,
+            pack_u32x2(sampling.top_p.to_bits(), sampling.min_p.to_bits()),
         ],
     )?;
     Ok(())
@@ -2288,7 +2304,9 @@ pub(crate) fn push_df_selector_tail_at(
     out_mult: f32,
     softcap: f32,
     inv_temp: f32,
+    sampling: SamplingConfig,
     rng_seed: u64,
+    base_pos: u32,
     lm_grid: u32,
 ) -> Result<(), CcsError> {
     gpu.push_op(
@@ -2312,7 +2330,9 @@ pub(crate) fn push_df_selector_tail_at(
         out_mult,
         softcap,
         inv_temp,
+        sampling,
         rng_seed,
+        base_pos,
     )
 }
 
@@ -2356,8 +2376,8 @@ pub fn speculative_step(
         return Ok((1, out));
     }
 
-    // 1. Draft 15 speculative tokens via DFlash-2 + CandidateSelector (greedy mode maximizes E[acc] at any T!).
-    push_df_draft_b16(gpu, hdr, anchor_tok, seq_pos, ctx_len, 0.0, 0)?;
+    // 1. Draft 15 speculative tokens via DFlash-2 + CandidateSelector with Zero-Entropy coupled Gumbel-Max!
+    push_df_draft_b16(gpu, hdr, anchor_tok, seq_pos, ctx_len, inv_temp, sampling, rng_seed)?;
 
     // 2. Verify all `b_ver` (16) tokens in ONE batched target forward pass reading `DF_DRAFT_IDS` directly on GPU!
     push_target_body(
@@ -2600,10 +2620,12 @@ pub fn decode_batch(
                 scr_va(scratch::DF_LM_PART_IDS) + part_off,
                 x_va,
                 dst_va,
-                hdr.output_multiplier,
-                hdr.final_logit_softcapping,
+                DF_ZE_OUT_MULT,
                 0.0,
-                0,
+                p.inv_temp,
+                p.sampling,
+                p.rng_seed,
+                p.seq_pos,
                 lm_grid,
             )?;
         }
@@ -3202,7 +3224,7 @@ pub fn bench_breakdown(
         })?;
         // Single-shot timing of full DFlash-2 draft + commit stages.
         let t_df = time::now_us();
-        push_df_draft_b16(gpu, hdr, 1, 128, 128, 0.0, 1)?;
+        push_df_draft_b16(gpu, hdr, 1, 128, 128, 0.0, SamplingConfig::GREEDY, 1)?;
         gpu.flush()?;
         let df_us = time::now_us().saturating_sub(t_df);
         let t_cm = time::now_us();

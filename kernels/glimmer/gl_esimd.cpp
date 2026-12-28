@@ -401,3 +401,258 @@ extern "C" void anchor_m16_q7(queue& q, const uint64_t* d) {
   });
 }
 #endif
+
+static ESIMD_INLINE simd<uint32_t, 16> ggml_ksign_16(simd<uint32_t, 16> s7) {
+  simd<uint32_t, 16> p = s7 ^ (s7 >> 4);
+  p ^= (p >> 2);
+  p ^= (p >> 1);
+  return s7 | ((p & 1u) << 7);
+}
+
+/* ============================================================================
+ * 3) gl_ggml_m16_q8 (IQ2_XS ESIMD drop-in: 256B ping-pong ld.st.uc + cached 512x16B LUT)
+ *    Grid: groups_x = ceil(N / 128), groups_y = 1, groups_z = split_k, local = (8, 1, 1)
+ * ============================================================================ */
+#ifdef K_gl_ggml_m16_q8
+struct EsimdRcoM16Q2XS {
+  const uint64_t* desc;
+  void operator()(nd_item<3> item) const SYCL_ESIMD_KERNEL {
+    float* out_f32          = reinterpret_cast<float*>(desc[0]);
+    const fp16* x_f16       = reinterpret_cast<const fp16*>(desc[1]);
+    const uint8_t* w_soa    = reinterpret_cast<const uint8_t*>(desc[2]);
+    const uint32_t* tables  = reinterpret_cast<const uint32_t*>(desc[3]);
+    uint32_t M              = (uint32_t)(desc[4] & 0xFFFFFFFFull);
+    uint32_t N              = (uint32_t)(desc[4] >> 32);
+    uint32_t K              = (uint32_t)(desc[5] & 0xFFFFFFFFull);
+    uint32_t split_k        = (uint32_t)(desc[5] >> 32);
+    uint32_t out_col_off    = (uint32_t)(desc[6] & 0xFFFFFFFFull);
+    uint32_t out_row_stride = (uint32_t)(desc[6] >> 32);
+
+    uint32_t wg_n = (uint32_t)item.get_group(2);
+    uint32_t wg_m = (uint32_t)item.get_group(1);
+    uint32_t sk   = (uint32_t)item.get_group(0);
+    uint32_t sg   = (uint32_t)item.get_local_id(2); // 0..7
+
+    uint32_t n_tiles = N >> 4;
+    uint32_t nt_raw  = wg_n * 8u + sg;
+    if (nt_raw >= n_tiles) return;
+
+    uint32_t nb_tot   = K >> 8;
+    uint32_t nb_start = (sk * nb_tot) / split_k;
+    uint32_t nb_end   = ((sk + 1u) * nb_tot) / split_k;
+
+    constexpr uint64_t TILE_BYTES = 74ull * 16ull; // 1184 B
+    const uint8_t* wt = w_soa + (uint64_t)nt_raw * (uint64_t)nb_tot * TILE_BYTES;
+    const uint32_t* lut_u32 = tables + 2560u; // iq2xs_h8[512] x 4 u32
+
+    unsigned x_w_m1 = (unsigned)(K * 2u - 1u);
+    unsigned x_h_m1 = (unsigned)(M - 1u);
+    int m_base = (int)(wg_m * 16u);
+
+    simd<float, 128> c0 = 0.0f, c1 = 0.0f;
+
+    auto gather_iq2xs_4 = [&](simd<uint32_t, 16> idx, simd<uint32_t, 16>& w0, simd<uint32_t, 16>& w1,
+                              simd<uint32_t, 16>& w2, simd<uint32_t, 16>& w3) ESIMD_INLINE {
+      simd<uint32_t, 16> boff = idx * 16u;
+      simd<uint32_t, 64> g = exp_esimd::lsc_gather<uint32_t, 4, exp_esimd::lsc_data_size::u32,
+                                                   cache_hint::cached, cache_hint::cached>(lut_u32, boff);
+      w0 = g.template select<16, 1>(0);
+      w1 = g.template select<16, 1>(16);
+      w2 = g.template select<16, 1>(32);
+      w3 = g.template select<16, 1>(48);
+    };
+
+    for (uint32_t nb = nb_start; nb < nb_end; ++nb) {
+      int kx_base = (int)(nb << 8);
+      const uint32_t* wp = reinterpret_cast<const uint32_t*>(wt + (uint64_t)nb * TILE_BYTES);
+      simd<uint32_t, 64> q4  = load_256b_uc(wp);
+      simd<uint32_t, 32> scv = block_load<uint32_t, 32>(wp + 16 * 16, W_ST_UC);
+      simd<uint16_t, 16> du  = load_32b_uc(reinterpret_cast<const uint16_t*>(wp + 18 * 16));
+      simd<float, 16> d = convert<float>(du.template bit_cast_view<fp16>().read());
+
+#pragma nounroll
+      for (int qchunk = 0; qchunk < 4; ++qchunk) {
+        simd<uint32_t, 64> q4_n;
+        if (qchunk < 3) {
+          q4_n = load_256b_uc(wp + (qchunk + 1) * 4 * 16);
+        }
+        int hh = qchunk >> 1;
+        simd<uint32_t, 16> sc_w = scv.template select<16, 1>(hh * 16);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+          int b4 = (qchunk & 1) * 2 + s;
+          int ib = hh * 4 + b4;
+          int kx = kx_base + ib * 32;
+          simd<fp16, 256> A0 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(x_f16, x_w_m1, x_h_m1, x_w_m1, kx, m_base);
+          simd<fp16, 256> A1 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(x_f16, x_w_m1, x_h_m1, x_w_m1, kx, m_base + 8);
+
+          simd<uint32_t, 16> scb = (sc_w >> (uint32_t)(b4 * 8)) & 0xFFu;
+          simd<fp16, 32> db0 = dup_fp16_16to32(convert<fp16>(d * (0.5f + convert<float>(scb & 0xFu)) * 0.25f));
+          simd<fp16, 32> db1 = dup_fp16_16to32(convert<fp16>(d * (0.5f + convert<float>(scb >> 4)) * 0.25f));
+          simd<uint32_t, 16> qw0 = q4.template select<16, 1>((s * 2 + 0) * 16);
+          simd<uint32_t, 16> qw1 = q4.template select<16, 1>((s * 2 + 1) * 16);
+          simd<uint32_t, 16> e0 = qw0 & 0xFFFFu;
+          simd<uint32_t, 16> e1 = qw0 >> 16;
+          simd<uint32_t, 16> e2 = qw1 & 0xFFFFu;
+          simd<uint32_t, 16> e3 = qw1 >> 16;
+
+          simd<uint32_t, 128> b0u, b1u;
+          simd<uint32_t, 16> w0, w1, w2, w3;
+          gather_iq2xs_4(e0 & 511u, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16(e0 >> 9), db0, b0u, 0);
+          gather_iq2xs_4(e1 & 511u, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16(e1 >> 9), db0, b0u, 64);
+
+          simd<fp16, 256> B0 = b0u.template bit_cast_view<fp16>().read();
+          c0 = xmx::dpas<8, 8, float, float, fp16, fp16>(c0, B0, A0.template select<128, 1>(0).read());
+          c1 = xmx::dpas<8, 8, float, float, fp16, fp16>(c1, B0, A1.template select<128, 1>(0).read());
+
+          gather_iq2xs_4(e2 & 511u, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16(e2 >> 9), db1, b1u, 0);
+          gather_iq2xs_4(e3 & 511u, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16(e3 >> 9), db1, b1u, 64);
+
+          simd<fp16, 256> B1 = b1u.template bit_cast_view<fp16>().read();
+          c0 = xmx::dpas<8, 8, float, float, fp16, fp16>(c0, B1, A0.template select<128, 1>(128).read());
+          c1 = xmx::dpas<8, 8, float, float, fp16, fp16>(c1, B1, A1.template select<128, 1>(128).read());
+        }
+        q4 = q4_n;
+      }
+    }
+
+    uint64_t c_base = (uint64_t)out_col_off + (uint64_t)(nt_raw * 16u);
+    float* out_sk = out_f32 + (uint64_t)sk * (uint64_t)M * (uint64_t)out_row_stride;
+#pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      uint32_t r0 = (uint32_t)m_base + r;
+      uint32_t r1 = r0 + 8u;
+      if (r0 < M) block_store<float, 16>(out_sk + (uint64_t)r0 * (uint64_t)out_row_stride + c_base, c0.template select<16, 1>(r * 16u));
+      if (r1 < M) block_store<float, 16>(out_sk + (uint64_t)r1 * (uint64_t)out_row_stride + c_base, c1.template select<16, 1>(r * 16u));
+    }
+  }
+};
+extern "C" void anchor_m16_q8(queue& q, const uint64_t* d) {
+  q.submit([&](handler& h) {
+    h.parallel_for<EsimdRcoM16Q2XS>(nd_range<3>(range<3>(1, 1, 8), range<3>(1, 1, 8)), EsimdRcoM16Q2XS{d});
+  });
+}
+#endif
+
+/* ============================================================================
+ * 4) gl_ggml_m16_q10 (IQ2_XXS ESIMD drop-in: 256B ping-pong ld.st.uc + cached 256x16B LUT)
+ *    Grid: groups_x = ceil(N / 128), groups_y = 1, groups_z = split_k, local = (8, 1, 1)
+ * ============================================================================ */
+#ifdef K_gl_ggml_m16_q10
+struct EsimdRcoM16Q2XXS {
+  const uint64_t* desc;
+  void operator()(nd_item<3> item) const SYCL_ESIMD_KERNEL {
+    float* out_f32          = reinterpret_cast<float*>(desc[0]);
+    const fp16* x_f16       = reinterpret_cast<const fp16*>(desc[1]);
+    const uint8_t* w_soa    = reinterpret_cast<const uint8_t*>(desc[2]);
+    const uint32_t* tables  = reinterpret_cast<const uint32_t*>(desc[3]);
+    uint32_t M              = (uint32_t)(desc[4] & 0xFFFFFFFFull);
+    uint32_t N              = (uint32_t)(desc[4] >> 32);
+    uint32_t K              = (uint32_t)(desc[5] & 0xFFFFFFFFull);
+    uint32_t split_k        = (uint32_t)(desc[5] >> 32);
+    uint32_t out_col_off    = (uint32_t)(desc[6] & 0xFFFFFFFFull);
+    uint32_t out_row_stride = (uint32_t)(desc[6] >> 32);
+
+    uint32_t wg_n = (uint32_t)item.get_group(2);
+    uint32_t wg_m = (uint32_t)item.get_group(1);
+    uint32_t sk   = (uint32_t)item.get_group(0);
+    uint32_t sg   = (uint32_t)item.get_local_id(2); // 0..7
+
+    uint32_t n_tiles = N >> 4;
+    uint32_t nt_raw  = wg_n * 8u + sg;
+    if (nt_raw >= n_tiles) return;
+
+    uint32_t nb_tot   = K >> 8;
+    uint32_t nb_start = (sk * nb_tot) / split_k;
+    uint32_t nb_end   = ((sk + 1u) * nb_tot) / split_k;
+
+    constexpr uint64_t TILE_BYTES = 66ull * 16ull; // 1056 B
+    const uint8_t* wt = w_soa + (uint64_t)nt_raw * (uint64_t)nb_tot * TILE_BYTES;
+    const uint32_t* lut_u32 = tables + 1536u; // iq2xxs_h8[256] x 4 u32
+
+    unsigned x_w_m1 = (unsigned)(K * 2u - 1u);
+    unsigned x_h_m1 = (unsigned)(M - 1u);
+    int m_base = (int)(wg_m * 16u);
+
+    simd<float, 128> c0 = 0.0f, c1 = 0.0f;
+
+    auto gather_iq2xxs_4 = [&](simd<uint32_t, 16> idx, simd<uint32_t, 16>& w0, simd<uint32_t, 16>& w1,
+                               simd<uint32_t, 16>& w2, simd<uint32_t, 16>& w3) ESIMD_INLINE {
+      simd<uint32_t, 16> boff = idx * 16u;
+      simd<uint32_t, 64> g = exp_esimd::lsc_gather<uint32_t, 4, exp_esimd::lsc_data_size::u32,
+                                                   cache_hint::cached, cache_hint::cached>(lut_u32, boff);
+      w0 = g.template select<16, 1>(0);
+      w1 = g.template select<16, 1>(16);
+      w2 = g.template select<16, 1>(32);
+      w3 = g.template select<16, 1>(48);
+    };
+
+    for (uint32_t nb = nb_start; nb < nb_end; ++nb) {
+      int kx_base = (int)(nb << 8);
+      const uint32_t* wp = reinterpret_cast<const uint32_t*>(wt + (uint64_t)nb * TILE_BYTES);
+      simd<uint32_t, 64> q4 = load_256b_uc(wp);
+      simd<uint16_t, 16> du = load_32b_uc(reinterpret_cast<const uint16_t*>(wp + 16 * 16));
+      simd<float, 16> d = convert<float>(du.template bit_cast_view<fp16>().read());
+
+#pragma nounroll
+      for (int qchunk = 0; qchunk < 4; ++qchunk) {
+        simd<uint32_t, 64> q4_n;
+        if (qchunk < 3) {
+          q4_n = load_256b_uc(wp + (qchunk + 1) * 4 * 16);
+        }
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+          int ib = qchunk * 2 + s;
+          int kx = kx_base + ib * 32;
+          simd<fp16, 256> A0 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(x_f16, x_w_m1, x_h_m1, x_w_m1, kx, m_base);
+          simd<fp16, 256> A1 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(x_f16, x_w_m1, x_h_m1, x_w_m1, kx, m_base + 8);
+
+          simd<uint32_t, 16> a0 = q4.template select<16, 1>((s * 2 + 0) * 16);
+          simd<uint32_t, 16> a1 = q4.template select<16, 1>((s * 2 + 1) * 16);
+          simd<fp16, 32> db = dup_fp16_16to32(convert<fp16>(d * (0.5f + convert<float>(a1 >> 28)) * 0.25f));
+
+          simd<uint32_t, 128> b0u, b1u;
+          simd<uint32_t, 16> w0, w1, w2, w3;
+          gather_iq2xxs_4(a0 & 0xFFu, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16(a1 & 127u), db, b0u, 0);
+          gather_iq2xxs_4((a0 >> 8) & 0xFFu, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16((a1 >> 7) & 127u), db, b0u, 64);
+
+          simd<fp16, 256> B0 = b0u.template bit_cast_view<fp16>().read();
+          c0 = xmx::dpas<8, 8, float, float, fp16, fp16>(c0, B0, A0.template select<128, 1>(0).read());
+          c1 = xmx::dpas<8, 8, float, float, fp16, fp16>(c1, B0, A1.template select<128, 1>(0).read());
+
+          gather_iq2xxs_4((a0 >> 16) & 0xFFu, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16((a1 >> 14) & 127u), db, b1u, 0);
+          gather_iq2xxs_4((a0 >> 24) & 0xFFu, w0, w1, w2, w3);
+          pack_h8_signed_to_b(w0, w1, w2, w3, ggml_ksign_16((a1 >> 21) & 127u), db, b1u, 64);
+
+          simd<fp16, 256> B1 = b1u.template bit_cast_view<fp16>().read();
+          c0 = xmx::dpas<8, 8, float, float, fp16, fp16>(c0, B1, A0.template select<128, 1>(128).read());
+          c1 = xmx::dpas<8, 8, float, float, fp16, fp16>(c1, B1, A1.template select<128, 1>(128).read());
+        }
+        q4 = q4_n;
+      }
+    }
+
+    uint64_t c_base = (uint64_t)out_col_off + (uint64_t)(nt_raw * 16u);
+    float* out_sk = out_f32 + (uint64_t)sk * (uint64_t)M * (uint64_t)out_row_stride;
+#pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      uint32_t r0 = (uint32_t)m_base + r;
+      uint32_t r1 = r0 + 8u;
+      if (r0 < M) block_store<float, 16>(out_sk + (uint64_t)r0 * (uint64_t)out_row_stride + c_base, c0.template select<16, 1>(r * 16u));
+      if (r1 < M) block_store<float, 16>(out_sk + (uint64_t)r1 * (uint64_t)out_row_stride + c_base, c1.template select<16, 1>(r * 16u));
+    }
+  }
+};
+extern "C" void anchor_m16_q10(queue& q, const uint64_t* d) {
+  q.submit([&](handler& h) {
+    h.parallel_for<EsimdRcoM16Q2XXS>(nd_range<3>(range<3>(1, 1, 8), range<3>(1, 1, 8)), EsimdRcoM16Q2XXS{d});
+  });
+}
+#endif

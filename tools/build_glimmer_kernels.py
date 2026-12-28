@@ -95,6 +95,8 @@ RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
 ESIMD_KERNELS: list[tuple[str, int, bool]] = [
     ("gl_rco_lm_q2_screen_m16", 128, True),
     ("gl_ggml_m16_q7", 128, True),
+    ("gl_ggml_m16_q8", 128, True),
+    ("gl_ggml_m16_q10", 128, True),
 ]
 
 
