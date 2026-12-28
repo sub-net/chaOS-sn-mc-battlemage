@@ -548,6 +548,13 @@ fn push_rco_target_body(
                 }
             }
         }
+
+        // Flush after each global-attention layer (every 4 layers) during long-context prefill
+        // so individual CCS0 submissions stay bounded (~130-250 ms even at 85K-128K context)
+        // instead of packing 48 layers into one multi-second batch buffer.
+        if b > 16 && base_pos >= 8192 && is_swa == 0 && li + 1 < n_layers {
+            gpu.flush()?;
+        }
     }
 
     Ok(())

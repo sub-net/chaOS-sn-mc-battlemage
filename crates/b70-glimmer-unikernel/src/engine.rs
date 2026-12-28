@@ -651,6 +651,12 @@ fn push_target_body(
                 }
             }
         }
+
+        // Flush after each global-attention layer (every 4 layers) during long-context prefill
+        // so individual CCS0 submissions stay bounded even at 85K-128K context.
+        if b > 16 && base_pos >= 8192 && is_swa == 0 && li + 1 < n_layers {
+            gpu.flush()?;
+        }
     }
 
     Ok(())

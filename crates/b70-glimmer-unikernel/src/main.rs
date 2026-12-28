@@ -9,7 +9,7 @@ mod engine;
 mod gpu_exec;
 mod rco_engine;
 
-use chaos::bmg::ccs::{CcsRuntime, KernelConfig, SimdWidth};
+use chaos::bmg::ccs::{CcsError, CcsRuntime, KernelConfig, SimdWidth};
 use chaos::bmg::ctb::GucCtb;
 use chaos::bmg::firmware::UcCssView;
 use chaos::bmg::ggtt::GgttAllocator;
@@ -53,7 +53,7 @@ impl SlotState {
     };
 }
 
-fn clear_token_counts(gpu: &mut GpuExec<'_>, slot: usize) {
+fn clear_token_counts(gpu: &mut GpuExec<'_>, slot: usize) -> Result<(), CcsError> {
     let counts = unsafe { &mut (*(&raw mut GEN_COUNTS))[slot] };
     counts.fill(0);
     let zeros = [0u8; 4096];
@@ -61,9 +61,10 @@ fn clear_token_counts(gpu: &mut GpuExec<'_>, slot: usize) {
     let mut off = 0usize;
     while off < VOCAB_SIZE {
         let len = (VOCAB_SIZE - off).min(zeros.len());
-        let _ = gpu.rt.write_vram_bytes(base_vram + off as u64, &zeros[..len]);
+        gpu.rt.write_vram_bytes(base_vram + off as u64, &zeros[..len])?;
         off += len;
     }
+    Ok(())
 }
 
 fn record_generated_token(gpu: &mut GpuExec<'_>, slot: usize, tok: u32, sampling: SamplingConfig) {
@@ -838,7 +839,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.30.0-muse-glimmer-rco-q2lm";
+    const VERSION: &'static str = "0.30.1-muse-glimmer-rco-q2lm";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1311,10 +1312,17 @@ impl Module for B70GlimmerModule {
                             st.seq_pos = 0;
                             st.max_kv_written = 0;
                             if sampling_cfg.has_penalties() || st.counts_initialized {
-                                clear_token_counts(&mut gpu, active_slot);
-                                st.counts_initialized = true;
+                                if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
+                                    kprintln!("[rst]  ERROR clearing counts slot={}: {:?}", active_slot, e);
+                                    st.counts_initialized = false;
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[19])
+                                } else {
+                                    st.counts_initialized = true;
+                                    Message::new(MsgType::ModelAck, msg.seq, &[])
+                                }
+                            } else {
+                                Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
-                            Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
                         (CMD_SET_SAMPLING, _) => {
                             let _ = gpu.flush();
@@ -1330,10 +1338,17 @@ impl Module for B70GlimmerModule {
                             if (reset_counts && sampling_cfg.has_penalties())
                                 || (sampling_cfg.has_penalties() && !st.counts_initialized)
                             {
-                                clear_token_counts(&mut gpu, active_slot);
-                                st.counts_initialized = true;
+                                if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
+                                    kprintln!("[smp]  ERROR clearing counts slot={}: {:?}", active_slot, e);
+                                    st.counts_initialized = false;
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[20])
+                                } else {
+                                    st.counts_initialized = true;
+                                    Message::new(MsgType::ModelAck, msg.seq, &[])
+                                }
+                            } else {
+                                Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
-                            Message::new(MsgType::ModelAck, msg.seq, &[])
                         }
                         (CMD_TRUNCATE, _) => {
                             let _ = gpu.flush();
@@ -1411,6 +1426,11 @@ impl Module for B70GlimmerModule {
                                         }
                                         Err(e) => {
                                             kprintln!("[pf]   ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
+                                            // Invalidate this slot's KV cursor so guest and proxy never
+                                            // desync after a partial prefill failure.
+                                            let st = &mut slots[active_slot];
+                                            st.seq_pos = 0;
+                                            st.max_kv_written = 0;
                                             err_code = 11;
                                             break;
                                         }
@@ -1573,8 +1593,9 @@ impl Module for B70GlimmerModule {
                                         let sidx = r.slot_idx as usize;
                                         if r.sampling.has_penalties() && !slots[sidx].counts_initialized {
                                             let _ = gpu.flush();
-                                            clear_token_counts(&mut gpu, sidx);
-                                            slots[sidx].counts_initialized = true;
+                                            if clear_token_counts(&mut gpu, sidx).is_ok() {
+                                                slots[sidx].counts_initialized = true;
+                                            }
                                         }
                                         let cur_pos = slots[sidx].seq_pos;
                                         let room = max_seq_len.saturating_sub(cur_pos) as usize;

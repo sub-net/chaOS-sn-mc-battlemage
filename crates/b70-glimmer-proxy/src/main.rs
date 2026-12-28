@@ -515,17 +515,15 @@ impl MappedShm {
         Ok((reused, pos))
     }
 
-    /// Select the best non-busy KV slot (longest rollback-safe prefix hit, empty, or LRU), configure sampling
-    /// on that slot, reuse the longest shared KV prefix (leaving >= 1 token to sample), and prefill the delta.
-    /// Returns `(slot_id, reused_prefix_len, sampled_tok, new_pos, pf_us)`.
-    fn prefill_cached_excluding(
+    fn begin_prefill_excluding(
         &mut self,
         prompt_tokens: &[u32],
-        inv_temp: f32,
         sampling: SamplingConfig,
-        seed: u64,
         busy_mask: u32,
-    ) -> Result<(usize, usize, u32, u32, u32), String> {
+    ) -> Result<(usize, usize), String> {
+        if prompt_tokens.is_empty() {
+            return Err("empty prompt".into());
+        }
         let (best_slot, want_reuse) =
             pick_best_kv_slot_excluding(&self.slots, prompt_tokens, busy_mask)
                 .ok_or_else(|| "no free KV slot available".to_string())?;
@@ -538,10 +536,26 @@ impl MappedShm {
             self.reset()?;
             0
         };
-        let delta = &prompt_tokens[reused_len..];
-        let (tok, pos, dt_us) = self.prefill(delta, inv_temp, seed)?;
         self.slot_clock += 1;
         self.slots[best_slot].last_used = self.slot_clock;
+        Ok((best_slot, reused_len))
+    }
+
+    /// Select the best non-busy KV slot (longest rollback-safe prefix hit, empty, or LRU), configure sampling
+    /// on that slot, reuse the longest shared KV prefix (leaving >= 1 token to sample), and prefill the delta.
+    /// Returns `(slot_id, reused_prefix_len, sampled_tok, new_pos, pf_us)`.
+    fn prefill_cached_excluding(
+        &mut self,
+        prompt_tokens: &[u32],
+        inv_temp: f32,
+        sampling: SamplingConfig,
+        seed: u64,
+        busy_mask: u32,
+    ) -> Result<(usize, usize, u32, u32, u32), String> {
+        let (best_slot, reused_len) =
+            self.begin_prefill_excluding(prompt_tokens, sampling, busy_mask)?;
+        let delta = &prompt_tokens[reused_len..];
+        let (tok, pos, dt_us) = self.prefill(delta, inv_temp, seed)?;
         Ok((best_slot, reused_len, tok, pos, dt_us))
     }
 
@@ -584,9 +598,10 @@ impl MappedShm {
         Ok(())
     }
 
-    fn prefill(
+    fn prefill_slice(
         &mut self,
         tokens: &[u32],
+        sample_last: bool,
         inv_temp: f32,
         seed: u64,
     ) -> Result<(u32, u32, u32), String> {
@@ -603,10 +618,20 @@ impl MappedShm {
         let mut p = [0u8; 24];
         p[0..4].copy_from_slice(&CMD_PREFILL.to_le_bytes());
         p[4..8].copy_from_slice(&(tokens.len() as u32).to_le_bytes());
-        p[8..12].copy_from_slice(&1u32.to_le_bytes());
+        p[8..12].copy_from_slice(&(u32::from(sample_last)).to_le_bytes());
         p[12..16].copy_from_slice(&inv_temp.to_bits().to_le_bytes());
         p[16..24].copy_from_slice(&seed.to_le_bytes());
-        let ack = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(600))?;
+        let ack = match self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120)) {
+            Ok(ack) => ack,
+            Err(e) => {
+                // Guest invalidates its slot KV cursor on prefill error; mirror that here so
+                // future prefix-cache lookups never assume stale KV state.
+                let s = &mut self.slots[self.active_slot];
+                s.tokens.clear();
+                s.max_kv_written = 0;
+                return Err(e);
+            }
+        };
         let tok = u32::from_le_bytes(ack.payload[0..4].try_into().unwrap());
         let pos = u32::from_le_bytes(ack.payload[4..8].try_into().unwrap());
         let dt_us = u32::from_le_bytes(ack.payload[8..12].try_into().unwrap());
@@ -614,6 +639,33 @@ impl MappedShm {
         s.tokens.extend_from_slice(tokens);
         s.max_kv_written = s.max_kv_written.max(s.tokens.len());
         Ok((tok, pos, dt_us))
+    }
+
+    fn prefill(
+        &mut self,
+        tokens: &[u32],
+        inv_temp: f32,
+        seed: u64,
+    ) -> Result<(u32, u32, u32), String> {
+        if tokens.is_empty() {
+            return Err("empty prefill".into());
+        }
+        let mut done = 0usize;
+        let mut total_us = 0u32;
+        let mut last_tok = 0u32;
+        let mut last_pos = 0u32;
+        while done < tokens.len() {
+            let cur_pos = self.slots[self.active_slot].tokens.len();
+            let step = prefill_slice_len(cur_pos, false).min(tokens.len() - done);
+            let is_last = done + step == tokens.len();
+            let (tok, pos, dt_us) =
+                self.prefill_slice(&tokens[done..done + step], is_last, inv_temp, seed)?;
+            last_tok = tok;
+            last_pos = pos;
+            total_us = total_us.saturating_add(dt_us);
+            done += step;
+        }
+        Ok((last_tok, last_pos, total_us))
     }
 
     fn decode_step(
@@ -867,6 +919,41 @@ struct PendingJob {
     tx: mpsc::Sender<JobEvent>,
 }
 
+/// Choose a `MAX_PREFILL_BATCH`-aligned (128-token) chunked-prefill slice size so long prompts
+/// stay responsive to `/health`, client disconnects, and interleaved decode streams.
+const fn prefill_slice_len(cur_pos: usize, has_active_decode: bool) -> usize {
+    if has_active_decode {
+        if cur_pos >= 49_152 {
+            128
+        } else if cur_pos >= 16_384 {
+            256
+        } else {
+            512
+        }
+    } else if cur_pos >= 65_536 {
+        256
+    } else if cur_pos >= 32_768 {
+        512
+    } else {
+        1024
+    }
+}
+
+struct PrefillingJob {
+    slot_idx: usize,
+    cached_len: usize,
+    prompt_tokens: Vec<u32>,
+    cursor: usize,
+    pf_us: u32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    seed: u64,
+    max_tokens: usize,
+    use_spec: bool,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<JobEvent>,
+}
+
 struct ActiveJob {
     slot_idx: usize,
     anchor_tok: u32,
@@ -905,6 +992,7 @@ impl BatchEngine {
             .spawn(move || {
                 let max_slots = shm.slots.len().max(1);
                 let mut active: Vec<ActiveJob> = Vec::with_capacity(max_slots);
+                let mut prefilling: VecDeque<PrefillingJob> = VecDeque::with_capacity(max_slots);
                 let mut busy_mask: u32 = 0;
 
                 loop {
@@ -913,6 +1001,7 @@ impl BatchEngine {
                     {
                         let mut guard = worker_eng.inbox.lock().unwrap();
                         while active.is_empty()
+                            && prefilling.is_empty()
                             && guard.pending.is_empty()
                             && guard.health.is_empty()
                         {
@@ -924,6 +1013,10 @@ impl BatchEngine {
                         let res = shm.health().map(|mut v| {
                             if let Some(obj) = v.as_object_mut() {
                                 obj.insert("active_batch_size".into(), serde_json::json!(active.len()));
+                                obj.insert(
+                                    "prefilling_batch_size".into(),
+                                    serde_json::json!(prefilling.len()),
+                                );
                             }
                             v
                         });
@@ -932,7 +1025,7 @@ impl BatchEngine {
                         }
                     }
 
-                    // 2. Retire any cancelled active jobs before admitting new work.
+                    // 2. Retire any cancelled active or prefilling jobs before admitting new work.
                     active.retain(|j| {
                         if j.cancel.load(Ordering::Acquire) {
                             busy_mask &= !(1u32 << j.slot_idx);
@@ -941,9 +1034,18 @@ impl BatchEngine {
                             true
                         }
                     });
+                    prefilling.retain(|j| {
+                        if j.cancel.load(Ordering::Acquire) {
+                            busy_mask &= !(1u32 << j.slot_idx);
+                            false
+                        } else {
+                            true
+                        }
+                    });
 
-                    // 3. Admit as many queued requests as we have free KV slots!
-                    while active.len() < max_slots {
+                    // 3. Admit queued requests into free KV slots (fast metadata/reset only;
+                    // actual prefill runs in bounded chunks below so decode never starves!).
+                    while active.len() + prefilling.len() < max_slots {
                         let next_job = {
                             let mut guard = worker_eng.inbox.lock().unwrap();
                             guard.pending.pop_front()
@@ -954,45 +1056,105 @@ impl BatchEngine {
                         if job.cancel.load(Ordering::Acquire) {
                             continue;
                         }
-                        match shm.prefill_cached_excluding(
+                        match shm.begin_prefill_excluding(
                             &job.prompt_tokens,
-                            job.inv_temp,
                             job.sampling,
-                            job.seed,
                             busy_mask,
                         ) {
-                            Ok((kv_slot, cached_len, first_tok, _, pf_us)) => {
-                                let send_ok = job
-                                    .tx
-                                    .send(JobEvent::Prefilled {
-                                        kv_slot,
-                                        cached_len,
-                                        pf_us,
-                                        first_tok,
-                                    })
-                                    .is_ok();
-                                let done = !send_ok
-                                    || tok.is_stop_token(first_tok)
-                                    || job.max_tokens <= 1
-                                    || job.cancel.load(Ordering::Acquire);
-                                if !done {
-                                    busy_mask |= 1u32 << kv_slot;
-                                    active.push(ActiveJob {
-                                        slot_idx: kv_slot,
-                                        anchor_tok: first_tok,
-                                        inv_temp: job.inv_temp,
-                                        sampling: job.sampling,
-                                        seed: job.seed,
-                                        max_tokens: job.max_tokens,
-                                        emitted: 1,
-                                        use_spec: job.use_spec,
-                                        cancel: job.cancel,
-                                        tx: job.tx,
-                                    });
-                                }
+                            Ok((kv_slot, cached_len)) => {
+                                busy_mask |= 1u32 << kv_slot;
+                                prefilling.push_back(PrefillingJob {
+                                    slot_idx: kv_slot,
+                                    cached_len,
+                                    prompt_tokens: job.prompt_tokens,
+                                    cursor: cached_len,
+                                    pf_us: 0,
+                                    inv_temp: job.inv_temp,
+                                    sampling: job.sampling,
+                                    seed: job.seed,
+                                    max_tokens: job.max_tokens,
+                                    use_spec: job.use_spec,
+                                    cancel: job.cancel,
+                                    tx: job.tx,
+                                });
                             }
                             Err(e) => {
                                 let _ = job.tx.send(JobEvent::Error(e));
+                            }
+                        }
+                    }
+
+                    // 4. Advance ONE bounded chunked-prefill slice (round-robin across prefilling
+                    // slots) so long prompts interleave cleanly with active decode streams.
+                    if let Some(mut pf) = prefilling.pop_front() {
+                        if pf.cancel.load(Ordering::Acquire) {
+                            busy_mask &= !(1u32 << pf.slot_idx);
+                        } else {
+                            let rem = pf.prompt_tokens.len().saturating_sub(pf.cursor);
+                            let step = prefill_slice_len(pf.cursor, !active.is_empty()).min(rem);
+                            let is_last = pf.cursor + step >= pf.prompt_tokens.len();
+                            let slice_res = if step == 0 {
+                                Err("empty prefill delta".into())
+                            } else {
+                                shm.select_slot(pf.slot_idx)
+                                    .and_then(|()| {
+                                        if is_last {
+                                            shm.ensure_sampling(pf.sampling)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    })
+                                    .and_then(|()| {
+                                        shm.prefill_slice(
+                                            &pf.prompt_tokens[pf.cursor..pf.cursor + step],
+                                            is_last,
+                                            pf.inv_temp,
+                                            pf.seed,
+                                        )
+                                    })
+                            };
+                            match slice_res {
+                                Ok((first_tok, _, dt_us)) => {
+                                    pf.cursor += step;
+                                    pf.pf_us = pf.pf_us.saturating_add(dt_us);
+                                    if is_last {
+                                        let send_ok = pf
+                                            .tx
+                                            .send(JobEvent::Prefilled {
+                                                kv_slot: pf.slot_idx,
+                                                cached_len: pf.cached_len,
+                                                pf_us: pf.pf_us,
+                                                first_tok,
+                                            })
+                                            .is_ok();
+                                        let done = !send_ok
+                                            || tok.is_stop_token(first_tok)
+                                            || pf.max_tokens <= 1
+                                            || pf.cancel.load(Ordering::Acquire);
+                                        if done {
+                                            busy_mask &= !(1u32 << pf.slot_idx);
+                                        } else {
+                                            active.push(ActiveJob {
+                                                slot_idx: pf.slot_idx,
+                                                anchor_tok: first_tok,
+                                                inv_temp: pf.inv_temp,
+                                                sampling: pf.sampling,
+                                                seed: pf.seed,
+                                                max_tokens: pf.max_tokens,
+                                                emitted: 1,
+                                                use_spec: pf.use_spec,
+                                                cancel: pf.cancel,
+                                                tx: pf.tx,
+                                            });
+                                        }
+                                    } else {
+                                        prefilling.push_back(pf);
+                                    }
+                                }
+                                Err(e) => {
+                                    busy_mask &= !(1u32 << pf.slot_idx);
+                                    let _ = pf.tx.send(JobEvent::Error(e));
+                                }
                             }
                         }
                     }
@@ -1001,88 +1163,40 @@ impl BatchEngine {
                         continue;
                     }
 
-                    // 4. Execute ONE GPU decode step across all active users (`1` = single-slot fast path, `2..=4` = batched M<=16!).
-                    if active.len() == 1 {
-                        let j = &mut active[0];
-                        let rem = j.max_tokens.saturating_sub(j.emitted).min(16);
-                        let step_res = shm
-                            .select_slot(j.slot_idx)
-                            .and_then(|()| shm.ensure_sampling(j.sampling))
-                            .and_then(|()| {
-                                if j.use_spec && rem > 1 {
-                                    shm.decode_spec(j.anchor_tok, j.inv_temp, j.seed, rem)
-                                        .map(|(toks, _, _)| toks)
-                                } else {
-                                    shm.decode_step(j.anchor_tok, j.inv_temp, j.seed)
-                                        .map(|(t, _, _)| vec![t])
-                                }
-                            });
-                        let mut finished = false;
-                        match step_res {
-                            Ok(toks) if !toks.is_empty() => {
-                                let mut stop_hit = false;
-                                let mut last_t = j.anchor_tok;
-                                for &t in &toks {
-                                    if tok.is_stop_token(t) {
-                                        stop_hit = true;
-                                        break;
-                                    }
-                                    last_t = t;
-                                    j.emitted += 1;
-                                    if j.emitted >= j.max_tokens {
-                                        break;
-                                    }
-                                }
-                                j.anchor_tok = last_t;
-                                let send_ok = j.tx.send(JobEvent::Tokens { toks }).is_ok();
-                                if !send_ok
-                                    || stop_hit
-                                    || j.emitted >= j.max_tokens
-                                    || j.cancel.load(Ordering::Acquire)
-                                {
-                                    finished = true;
-                                }
+                    // 5. Execute GPU decode steps across all active users (`1` = single-slot fast path,
+                    // `2..=4` = batched M<=16!). When a prefill is also in flight, run a short decode
+                    // burst (up to 4 steps) per prefill slice to keep interactive streaming smooth.
+                    let decode_burst = if prefilling.is_empty() { 1 } else { 4 };
+                    for _ in 0..decode_burst {
+                        active.retain(|j| {
+                            if j.cancel.load(Ordering::Acquire) {
+                                busy_mask &= !(1u32 << j.slot_idx);
+                                false
+                            } else {
+                                true
                             }
-                            Ok(_) => finished = true,
-                            Err(e) => {
-                                let _ = j.tx.send(JobEvent::Error(e));
-                                finished = true;
-                            }
+                        });
+                        if active.is_empty() {
+                            break;
                         }
-                        if finished {
-                            busy_mask &= !(1u32 << j.slot_idx);
-                            active.clear();
-                        }
-                    } else {
-                        let reqs: Vec<BatchSlotReq> = active
-                            .iter()
-                            .map(|j| {
-                                let rem = j.max_tokens.saturating_sub(j.emitted).min(16) as u32;
-                                BatchSlotReq {
-                                    slot_idx: j.slot_idx as u32,
-                                    anchor_tok: j.anchor_tok,
-                                    max_emit: rem.max(1),
-                                    flags: if j.use_spec {
-                                        BATCH_FLAG_USE_SPEC
+                        if active.len() == 1 {
+                            let j = &mut active[0];
+                            let rem = j.max_tokens.saturating_sub(j.emitted).min(16);
+                            let step_res = shm
+                                .select_slot(j.slot_idx)
+                                .and_then(|()| shm.ensure_sampling(j.sampling))
+                                .and_then(|()| {
+                                    if j.use_spec && rem > 1 {
+                                        shm.decode_spec(j.anchor_tok, j.inv_temp, j.seed, rem)
+                                            .map(|(toks, _, _)| toks)
                                     } else {
-                                        0
-                                    },
-                                    inv_temp: j.inv_temp,
-                                    sampling: j.sampling,
-                                    rng_seed: j.seed,
-                                }
-                            })
-                            .collect();
-                        match shm.decode_spec_batch(&reqs) {
-                            Ok((resps, _)) => {
-                                let mut keep = Vec::with_capacity(active.len());
-                                for (mut j, resp) in active.drain(..).zip(resps.into_iter()) {
-                                    let acc = (resp.acc as usize).min(16);
-                                    if acc == 0 {
-                                        busy_mask &= !(1u32 << j.slot_idx);
-                                        continue;
+                                        shm.decode_step(j.anchor_tok, j.inv_temp, j.seed)
+                                            .map(|(t, _, _)| vec![t])
                                     }
-                                    let toks = resp.tokens[..acc].to_vec();
+                                });
+                            let mut finished = false;
+                            match step_res {
+                                Ok(toks) if !toks.is_empty() => {
                                     let mut stop_hit = false;
                                     let mut last_t = j.anchor_tok;
                                     for &t in &toks {
@@ -1103,18 +1217,82 @@ impl BatchEngine {
                                         || j.emitted >= j.max_tokens
                                         || j.cancel.load(Ordering::Acquire)
                                     {
-                                        busy_mask &= !(1u32 << j.slot_idx);
-                                    } else {
-                                        keep.push(j);
+                                        finished = true;
                                     }
                                 }
-                                active = keep;
-                            }
-                            Err(e) => {
-                                for j in active.drain(..) {
-                                    let _ = j.tx.send(JobEvent::Error(e.clone()));
+                                Ok(_) => finished = true,
+                                Err(e) => {
+                                    let _ = j.tx.send(JobEvent::Error(e));
+                                    finished = true;
                                 }
-                                busy_mask = 0;
+                            }
+                            if finished {
+                                busy_mask &= !(1u32 << j.slot_idx);
+                                active.clear();
+                            }
+                        } else {
+                            let reqs: Vec<BatchSlotReq> = active
+                                .iter()
+                                .map(|j| {
+                                    let rem = j.max_tokens.saturating_sub(j.emitted).min(16) as u32;
+                                    BatchSlotReq {
+                                        slot_idx: j.slot_idx as u32,
+                                        anchor_tok: j.anchor_tok,
+                                        max_emit: rem.max(1),
+                                        flags: if j.use_spec {
+                                            BATCH_FLAG_USE_SPEC
+                                        } else {
+                                            0
+                                        },
+                                        inv_temp: j.inv_temp,
+                                        sampling: j.sampling,
+                                        rng_seed: j.seed,
+                                    }
+                                })
+                                .collect();
+                            match shm.decode_spec_batch(&reqs) {
+                                Ok((resps, _)) => {
+                                    let mut keep = Vec::with_capacity(active.len());
+                                    for (mut j, resp) in active.drain(..).zip(resps.into_iter()) {
+                                        let acc = (resp.acc as usize).min(16);
+                                        if acc == 0 {
+                                            busy_mask &= !(1u32 << j.slot_idx);
+                                            continue;
+                                        }
+                                        let toks = resp.tokens[..acc].to_vec();
+                                        let mut stop_hit = false;
+                                        let mut last_t = j.anchor_tok;
+                                        for &t in &toks {
+                                            if tok.is_stop_token(t) {
+                                                stop_hit = true;
+                                                break;
+                                            }
+                                            last_t = t;
+                                            j.emitted += 1;
+                                            if j.emitted >= j.max_tokens {
+                                                break;
+                                            }
+                                        }
+                                        j.anchor_tok = last_t;
+                                        let send_ok = j.tx.send(JobEvent::Tokens { toks }).is_ok();
+                                        if !send_ok
+                                            || stop_hit
+                                            || j.emitted >= j.max_tokens
+                                            || j.cancel.load(Ordering::Acquire)
+                                        {
+                                            busy_mask &= !(1u32 << j.slot_idx);
+                                        } else {
+                                            keep.push(j);
+                                        }
+                                    }
+                                    active = keep;
+                                }
+                                Err(e) => {
+                                    for j in active.drain(..) {
+                                        busy_mask &= !(1u32 << j.slot_idx);
+                                        let _ = j.tx.send(JobEvent::Error(e.clone()));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1986,5 +2164,23 @@ mod tests {
         assert_ne!(s1, s2);
         assert_ne!(seed1, seed2);
         assert!(seed1 > 0 && seed2 > 0);
+    }
+
+    #[test]
+    fn prefill_slice_len_scales_down_with_context_and_active_decode() {
+        for (pos, active, expected) in [
+            (0, false, 1024),
+            (32_768, false, 512),
+            (65_536, false, 256),
+            (85_289, false, 256),
+            (0, true, 512),
+            (16_384, true, 256),
+            (49_152, true, 128),
+            (85_289, true, 128),
+        ] {
+            let got = super::prefill_slice_len(pos, active);
+            assert_eq!(got, expected);
+            assert_eq!(got % glimmer_proto::MAX_PREFILL_BATCH, 0);
+        }
     }
 }

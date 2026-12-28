@@ -11,7 +11,8 @@ pub const MAX_CHAIN: usize = 640;
 const MAX_BATCH_DWORDS: usize = 32_500; // < CCS_BATCH_BYTES / 4 (32,768 dwords)
 const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
 const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
-const MAX_POLLS: u32 = 80_000_000;
+/// CTB control-event spin cap (actual CCS0 fence wait uses `CcsRuntime`'s wall-clock timeout).
+const MAX_POLLS: u32 = 500_000_000;
 
 #[inline]
 pub const fn ceil_div(a: u32, b: u32) -> u32 {
