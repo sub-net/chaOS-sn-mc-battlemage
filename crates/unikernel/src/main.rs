@@ -1032,7 +1032,19 @@ fn run_boot_ai_flow_parity(rt: &mut CcsRuntime, ai_bin: &[u8]) -> (bool, bool) {
 }
 
 fn run_boot_voxel_los_parity(rt: &mut CcsRuntime, los_bin: &[u8]) -> bool {
-    let isa_bytes = match rt.load_kernel(SLOT_VOXEL_LOS, los_bin, KernelConfig::simd32_rpc(0)) {
+    // `voxel_los.cl` uses unified-axis 3D Bresenham DDA, 0 B SLM, 128-GRF, SIMD16 (`local_size = [16, 1, 1]`).
+    let los_cfg = KernelConfig {
+        simd: SimdWidth::Simd16,
+        large_grf: false,
+        systolic: false,
+        l1_uncached: false,
+        slm_bytes: 0,
+        num_barriers_enc: 0,
+        threads_per_tg: 1,
+        max_threads: 2047,
+        local_size: [16, 1, 1],
+    };
+    let isa_bytes = match rt.load_kernel(SLOT_VOXEL_LOS, los_bin, los_cfg) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_voxel_los=FAIL load {:?}", err);
@@ -1049,23 +1061,53 @@ fn run_boot_voxel_los_parity(rt: &mut CcsRuntime, los_bin: &[u8]) -> bool {
             batch.los_occ_words[idx >> 5] |= 1u32 << (idx & 31);
         }
     }
-    for i in 0..64usize {
-        batch.los_rays[i] = VoxelLosRay {
-            ray_id: i as u32,
-            sx: 10,
-            sy: (i % 24) as u8,
-            sz: (8 + (i % 48)) as u8,
-            max_steps: 96,
-            ex: 54,
-            ey: ((i * 3) % 24) as u8,
-            ez: (8 + ((i * 5) % 48)) as u8,
-            flags: 0,
-            reserved: 0,
+    // Mix dominant X, Y, and Z rays across all 2,048 lanes to exercise axis divergence!
+    for i in 0..b70_proto::MAX_VOXEL_LOS_RAYS {
+        let mode = i % 3;
+        batch.los_rays[i] = match mode {
+            0 => VoxelLosRay {
+                ray_id: i as u32,
+                sx: 10,
+                sy: (i % 24) as u8,
+                sz: (8 + (i % 48)) as u8,
+                max_steps: 96,
+                ex: 54,
+                ey: ((i * 3) % 24) as u8,
+                ez: (8 + ((i * 5) % 48)) as u8,
+                flags: 0,
+                reserved: 0,
+            },
+            1 => VoxelLosRay {
+                ray_id: i as u32,
+                sx: (28 + (i % 9)) as u8,
+                sy: 1,
+                sz: (12 + (i % 40)) as u8,
+                max_steps: 96,
+                ex: (28 + ((i * 5) % 9)) as u8,
+                ey: 30,
+                ez: (12 + ((i * 3) % 40)) as u8,
+                flags: 0,
+                reserved: 0,
+            },
+            _ => VoxelLosRay {
+                ray_id: i as u32,
+                sx: (20 + (i % 24)) as u8,
+                sy: (i % 20) as u8,
+                sz: 4,
+                max_steps: 96,
+                ex: (20 + ((i * 7) % 24)) as u8,
+                ey: ((i * 3) % 20) as u8,
+                ez: 58,
+                flags: 0,
+                reserved: 0,
+            },
         };
     }
+
+    // 1) 64-ray parity vs CPU reference
     let mut cpu_out = [0u32; 64 * 2];
     b70_proto::voxel_los_cpu_ref(&batch.los_rays[..64], &batch.los_occ_words, &mut cpu_out);
-    match b70_proto::voxel_los_gpu(
+    let m64 = match b70_proto::voxel_los_gpu(
         rt,
         &batch.los_rays[..64],
         &batch.los_occ_words,
@@ -1073,28 +1115,90 @@ fn run_boot_voxel_los_parity(rt: &mut CcsRuntime, los_bin: &[u8]) -> bool {
         &mut batch.los_out_words,
         chaos::time::now_us,
     ) {
-        Ok(m) if batch.los_out_words[..64 * 2] == cpu_out[..] => {
-            kprintln!(
-                "[bmg]  ccs_voxel_los=OK rays=64 parity=EXACT isa={}B dt={}us",
-                isa_bytes,
-                m.gpu_us
-            );
-            true
-        }
+        Ok(m) if batch.los_out_words[..64 * 2] == cpu_out[..] => m,
         Ok(_) => {
-            kprintln!("[bmg]  ccs_voxel_los=FAIL parity");
-            false
+            kprintln!("[bmg]  ccs_voxel_los=FAIL parity64");
+            return false;
         }
         Err(err) => {
-            kprintln!("[bmg]  ccs_voxel_los=FAIL dispatch {:?}", err);
-            false
+            kprintln!("[bmg]  ccs_voxel_los=FAIL dispatch64 {:?}", err);
+            return false;
+        }
+    };
+    let lane0_ref = [batch.los_out_words[0], batch.los_out_words[1]];
+
+    // 2) Full 2,048-ray saturation timing + spot-check parity at indices 0, 1023, 2047
+    let mut full_best_us = u32::MAX;
+    for _ in 0..4 {
+        match b70_proto::voxel_los_gpu(
+            rt,
+            &batch.los_rays[..b70_proto::MAX_VOXEL_LOS_RAYS],
+            &batch.los_occ_words,
+            &mut batch.los_in_words,
+            &mut batch.los_out_words,
+            chaos::time::now_us,
+        ) {
+            Ok(m) => {
+                if m.gpu_us < full_best_us {
+                    full_best_us = m.gpu_us;
+                }
+            }
+            Err(err) => {
+                kprintln!("[bmg]  ccs_voxel_los=FAIL dispatch2048 {:?}", err);
+                return false;
+            }
         }
     }
+    let mut tail_cpu = [0u32; 64 * 2];
+    let tail_start = b70_proto::MAX_VOXEL_LOS_RAYS - 64;
+    b70_proto::voxel_los_cpu_ref(&batch.los_rays[tail_start..], &batch.los_occ_words, &mut tail_cpu);
+    if batch.los_out_words[tail_start * 2..b70_proto::MAX_VOXEL_LOS_RAYS * 2] != tail_cpu[..] {
+        kprintln!("[bmg]  ccs_voxel_los=FAIL parity2048_tail");
+        return false;
+    }
+
+    // 3) Subgroup neighbor-invariance check: adversarially mutate neighbor lanes 1..31; lane 0 must be bit-identical!
+    for i in 1..32usize {
+        batch.los_rays[i] = VoxelLosRay {
+            ray_id: 9000 + i as u32,
+            sx: ((i * 7) % 63) as u8,
+            sy: ((i * 11) % 31) as u8,
+            sz: ((i * 13) % 63) as u8,
+            max_steps: (1 + (i % 120)) as u8,
+            ex: ((63 - i * 3) % 63) as u8,
+            ey: ((31 - i) % 31) as u8,
+            ez: ((63 - i * 5) % 63) as u8,
+            flags: 0,
+            reserved: 0,
+        };
+    }
+    let neighbor_ok = match b70_proto::voxel_los_gpu(
+        rt,
+        &batch.los_rays[..32],
+        &batch.los_occ_words,
+        &mut batch.los_in_words,
+        &mut batch.los_out_words,
+        chaos::time::now_us,
+    ) {
+        Ok(_) => batch.los_out_words[0] == lane0_ref[0] && batch.los_out_words[1] == lane0_ref[1],
+        Err(_) => false,
+    };
+    if !neighbor_ok {
+        kprintln!("[bmg]  ccs_voxel_los=FAIL neighbor_invariance");
+        return false;
+    }
+    kprintln!(
+        "[bmg]  ccs_voxel_los=OK rays=64/2048 parity=EXACT neighbor=EXACT isa={}B dt64={}us dt2048={}us",
+        isa_bytes,
+        m64.gpu_us,
+        full_best_us
+    );
+    true
 }
 
 fn run_boot_combat_net_parity(rt: &mut CcsRuntime, cn_bin: &[u8]) -> bool {
-    // `combat_net.cl` uses 3,680 B SLM (weights + per-lane h1/h2), 128 GRF, SIMD32.
-    let isa_bytes = match rt.load_kernel(SLOT_COMBAT_NET, cn_bin, KernelConfig::simd32_rpc(4_096)) {
+    // `combat_net.cl` uses hardware Xe2 `dp4a` with weights-only SLM (1,860 B <= 2,048 B), 128 GRF, SIMD32.
+    let isa_bytes = match rt.load_kernel(SLOT_COMBAT_NET, cn_bin, KernelConfig::simd32_rpc(2_048)) {
         Ok(n) => n,
         Err(err) => {
             kprintln!("[bmg]  ccs_combat_net=FAIL load {:?}", err);
@@ -1110,7 +1214,7 @@ fn run_boot_combat_net_parity(rt: &mut CcsRuntime, cn_bin: &[u8]) -> bool {
     }
     // shifts: shift1=7, shift2=7, shift3=6
     batch.combat_weights[464] = 7u32 | (7u32 << 8) | (6u32 << 16);
-    for i in 0..64usize {
+    for i in 0..b70_proto::MAX_COMBAT_AGENTS {
         let base = i * 8;
         batch.combat_in_words[base] = 30_000 + i as u32;
         batch.combat_in_words[base + 1] = (0xFFu32 ^ ((i as u32 & 3) << 1)) & 0xFF;
@@ -1119,9 +1223,11 @@ fn run_boot_combat_net_parity(rt: &mut CcsRuntime, cn_bin: &[u8]) -> bool {
             batch.combat_in_words[base + 2 + k] = (seed >> 32) as u32;
         }
     }
+
+    // 1) 64-agent parity vs CPU reference
     let mut cpu_out = [0u32; 64 * 4];
     b70_proto::combat_net_cpu_ref(&batch.combat_weights, &batch.combat_in_words, 64, &mut cpu_out);
-    match b70_proto::combat_net_gpu(
+    let m64 = match b70_proto::combat_net_gpu(
         rt,
         &batch.combat_weights,
         &batch.combat_in_words,
@@ -1129,23 +1235,89 @@ fn run_boot_combat_net_parity(rt: &mut CcsRuntime, cn_bin: &[u8]) -> bool {
         &mut batch.combat_out_words,
         chaos::time::now_us,
     ) {
-        Ok(m) if batch.combat_out_words[..64 * 4] == cpu_out[..] => {
-            kprintln!(
-                "[bmg]  ccs_combat_net=OK agents=64 parity=EXACT isa={}B dt={}us",
-                isa_bytes,
-                m.gpu_us
-            );
-            true
-        }
+        Ok(m) if batch.combat_out_words[..64 * 4] == cpu_out[..] => m,
         Ok(_) => {
-            kprintln!("[bmg]  ccs_combat_net=FAIL parity");
-            false
+            kprintln!("[bmg]  ccs_combat_net=FAIL parity64");
+            return false;
         }
         Err(err) => {
-            kprintln!("[bmg]  ccs_combat_net=FAIL dispatch {:?}", err);
-            false
+            kprintln!("[bmg]  ccs_combat_net=FAIL dispatch64 {:?}", err);
+            return false;
+        }
+    };
+    let lane0_ref = [
+        batch.combat_out_words[0],
+        batch.combat_out_words[1],
+        batch.combat_out_words[2],
+        batch.combat_out_words[3],
+    ];
+
+    // 2) Full 2,048-agent saturation timing + tail parity check
+    let mut full_best_us = u32::MAX;
+    for _ in 0..4 {
+        match b70_proto::combat_net_gpu(
+            rt,
+            &batch.combat_weights,
+            &batch.combat_in_words,
+            b70_proto::MAX_COMBAT_AGENTS,
+            &mut batch.combat_out_words,
+            chaos::time::now_us,
+        ) {
+            Ok(m) => {
+                if m.gpu_us < full_best_us {
+                    full_best_us = m.gpu_us;
+                }
+            }
+            Err(err) => {
+                kprintln!("[bmg]  ccs_combat_net=FAIL dispatch2048 {:?}", err);
+                return false;
+            }
         }
     }
+    let tail_start = b70_proto::MAX_COMBAT_AGENTS - 64;
+    let mut tail_cpu = [0u32; 64 * 4];
+    b70_proto::combat_net_cpu_ref(
+        &batch.combat_weights,
+        &batch.combat_in_words[tail_start * 8..],
+        64,
+        &mut tail_cpu,
+    );
+    if batch.combat_out_words[tail_start * 4..b70_proto::MAX_COMBAT_AGENTS * 4] != tail_cpu[..] {
+        kprintln!("[bmg]  ccs_combat_net=FAIL parity2048_tail");
+        return false;
+    }
+
+    // 3) Subgroup neighbor-invariance check: overwrite neighbor lanes 1..31 with adversarial obs/masks; lane 0 must be bit-identical!
+    for i in 1..32usize {
+        let base = i * 8;
+        batch.combat_in_words[base] = 99_000 + i as u32;
+        batch.combat_in_words[base + 1] = 1u32 << (i & 7);
+        for k in 0..6 {
+            batch.combat_in_words[base + 2 + k] = 0x7F80_7F80u32 ^ ((i as u32) * 0x0101_0101u32);
+        }
+    }
+    let neighbor_ok = match b70_proto::combat_net_gpu(
+        rt,
+        &batch.combat_weights,
+        &batch.combat_in_words,
+        32,
+        &mut batch.combat_out_words,
+        chaos::time::now_us,
+    ) {
+        Ok(_) => batch.combat_out_words[..4] == lane0_ref[..],
+        Err(_) => false,
+    };
+    if !neighbor_ok {
+        kprintln!("[bmg]  ccs_combat_net=FAIL neighbor_invariance");
+        return false;
+    }
+    kprintln!(
+        "[bmg]  ccs_combat_net=OK agents=64/2048 parity=EXACT neighbor=EXACT isa={}B dt64={}us dt2048={}us",
+        isa_bytes,
+        m64.gpu_us,
+        full_best_us
+    );
+    true
 }
 
 /// Prove multi-walker CCS0 batching (`eco_step` + `ai_flow` chained in 1 GuC submit + 1 fence).

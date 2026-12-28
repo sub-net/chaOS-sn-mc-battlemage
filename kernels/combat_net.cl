@@ -1,43 +1,48 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Batched QuantizedCombatNet Inference Kernel.
+/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Hardware `dp4a` QuantizedCombatNet Inference Kernel.
  *
  * Evaluates up to 2,048 NPCs' bit-exact INT8 combat policy MLP (`24 -> 32 -> 24 -> 8`)
- * per submit, matching `nfa_sim_core::ai::combat_policy::QuantizedCombatNet::forward_logits`
- * and `select_action` bit-for-bit.
+ * per submit using native Xe2 signed-int8 dot-product-accumulate (`__builtin_IB_dp4a_ss`)
+ * and 100% in-register hidden layers (ZERO activation SLM: `1,860 B` weights-only SLM vs
+ * `3,652 B` scalar, `0 B` spill, `128-GRF`), matching
+ * `nfa_sim_core::ai::combat_policy::QuantizedCombatNet::forward_logits` and `select_action`
+ * bit-for-bit.
  *
- * Dispatch with `num_groups = [ceil(count / 32), 1, 1]`, `local_size = [32, 1, 1]`, `slm = 4096 B`.
+ * Dispatch with `num_groups = [ceil(count / 32), 1, 1]`, `local_size = [32, 1, 1]`, `slm = 2048 B`.
  *
- * Weights layout (`weights_u32`, 465 u32s = 1,860 bytes):
- *   bytes    0..768  : w1[32 * 24] (i8)
- *   bytes  768..832  : b1[32]      (i16 LE)
- *   bytes  832..1600 : w2[24 * 32] (i8)
- *   bytes 1600..1648 : b2[24]      (i16 LE)
- *   bytes 1648..1840 : w3[8 * 24]  (i8)
- *   bytes 1840..1856 : b3[8]       (i16 LE)
- *   bytes 1856..1860 : u32 = shift1 | (shift2 << 8) | (shift3 << 16)
+ * Weights layout (`weights_u32`, 465 u32s = 1,860 bytes, all sections 4-byte aligned):
+ *   u32 [  0..192) / bytes    0..768  : w1[32 * 24] (i8, 6 u32s/row)
+ *   u32 [192..208) / bytes  768..832  : b1[32]      (i16 LE)
+ *   u32 [208..400) / bytes  832..1600 : w2[24 * 32] (i8, 8 u32s/row)
+ *   u32 [400..412) / bytes 1600..1648 : b2[24]      (i16 LE)
+ *   u32 [412..460) / bytes 1648..1840 : w3[8 * 24]  (i8, 6 u32s/row)
+ *   u32 [460..464) / bytes 1840..1856 : b3[8]       (i16 LE)
+ *   u32 [464]      / bytes 1856..1860 : shift1 | (shift2 << 8) | (shift3 << 16)
  *
  * Input layout (`in_agents`, 8 u32s = 32 bytes per agent):
  *   [0]    = entity_id (u32)
  *   [1]    = legal_mask (u8) | (flags << 8)
- *   [2..7] = obs[24] (packed i8)
+ *   [2..7] = obs[24] (packed i8, 6 u32s)
  *
  * Output layout (`out_results`, 4 u32s = 16 bytes per agent):
  *   [0] = entity_id (u32)
  *   [1] = best_action (u8) | (legal_mask << 8) | (second_action << 16)
  *   [2] = best_logit (i32)
  *   [3] = logits_hash (u32 FNV-1a mix over all 8 i32 logits for bit-exact verification)
- *
- * Compile for Intel Arc Pro B70 (`bmg`) with Intel `ocloc` (never commit `.bin`/`.spv`):
- *   ocloc compile -file kernels/combat_net.cl -device bmg \
- *     -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-greater-than-4GB-buffer-required" \
- *     -output /tmp/combat_net -output_no_suffix
- * Stage onto UEFI ESP at `\EFI\INTEL\combat_net.bin`.
  */
 
 #define WEIGHT_WORDS 465u
-#define OBS_DIM      24u
-#define H1_DIM       32u
-#define H2_DIM       24u
+#define W1_U32_OFF   0u
+#define W2_U32_OFF   208u
+#define W3_U32_OFF   412u
+#define H1_GROUPS    8u   /* 32 / 4 */
+#define H2_GROUPS    6u   /* 24 / 4 */
 #define ACT_DIM      8u
+
+int __builtin_IB_dp4a_ss(int acc, int a, int b) __attribute__((const));
+
+static inline uint clamp_relu_i8(int v) {
+    return (uint)clamp(v, 0, 127);
+}
 
 __attribute__((intel_reqd_sub_group_size(32)))
 __attribute__((reqd_work_group_size(32, 1, 1)))
@@ -47,11 +52,8 @@ __kernel void combat_net(
     __global uint *out_results,
     uint count
 ) {
-    // Shared weights (1,860 B) + per-lane hidden activations (1,024 B + 768 B) = 3,652 B SLM (< 4 KiB).
-    // Staging h1/h2 in SLM keeps GRF pressure tiny and guarantees 0 spill across all 24 Xe2 cores.
+    // Weights-only SLM (1,860 B <= 2 KiB); h1[8] & h2[6] stay 100% packed in GRFs!
     __local uint s_w[WEIGHT_WORDS];
-    __local char s_h1[32 * H1_DIM];
-    __local char s_h2[32 * H2_DIM];
 
     uint lid = get_sub_group_local_id();
     uint gid = get_group_id(0) * 32u + lid;
@@ -63,15 +65,12 @@ __kernel void combat_net(
 
     if (gid >= count) return;
 
-    __local const char  *w1 = (__local const char  *)s_w;
     __local const short *b1 = (__local const short *)((__local const uchar *)s_w + 768u);
-    __local const char  *w2 = (__local const char  *)((__local const uchar *)s_w + 832u);
     __local const short *b2 = (__local const short *)((__local const uchar *)s_w + 1600u);
-    __local const char  *w3 = (__local const char  *)((__local const uchar *)s_w + 1648u);
     __local const short *b3 = (__local const short *)((__local const uchar *)s_w + 1840u);
     uint shifts = s_w[464u];
-    uint s1 = shifts & 0xFFu; if (s1 > 20u) s1 = 20u;
-    uint s2 = (shifts >> 8) & 0xFFu; if (s2 > 20u) s2 = 20u;
+    uint s1 = shifts & 0xFFu;         if (s1 > 20u) s1 = 20u;
+    uint s2 = (shifts >> 8) & 0xFFu;  if (s2 > 20u) s2 = 20u;
     uint s3 = (shifts >> 16) & 0xFFu; if (s3 > 20u) s3 = 20u;
 
     uint ib = gid * 8u;
@@ -80,77 +79,74 @@ __kernel void combat_net(
     uint legal_mask = meta & 0xFFu;
     if (legal_mask == 0u) legal_mask = 1u;
 
-    // Load 24 i8 observations into 6 scalar uint registers (zero private-mem spill).
-    uint o0 = in_agents[ib + 2u];
-    uint o1 = in_agents[ib + 3u];
-    uint o2 = in_agents[ib + 4u];
-    uint o3 = in_agents[ib + 5u];
-    uint o4 = in_agents[ib + 6u];
-    uint o5 = in_agents[ib + 7u];
+    int o0 = (int)in_agents[ib + 2u];
+    int o1 = (int)in_agents[ib + 3u];
+    int o2 = (int)in_agents[ib + 4u];
+    int o3 = (int)in_agents[ib + 5u];
+    int o4 = (int)in_agents[ib + 6u];
+    int o5 = (int)in_agents[ib + 7u];
 
-    __local char *my_h1 = &s_h1[lid * H1_DIM];
-    __local char *my_h2 = &s_h2[lid * H2_DIM];
-
-    // Layer 1: 32 x 24 (`i8 * i8 -> i32`, shift, clamped ReLU [0, 127])
-    for (uint o = 0u; o < H1_DIM; o++) {
-        int acc = ((int)b1[o]) << s1;
-        uint row = o * OBS_DIM;
-        acc += (int)w1[row +  0u] * (int)(char)(o0 & 0xFFu);
-        acc += (int)w1[row +  1u] * (int)(char)((o0 >> 8) & 0xFFu);
-        acc += (int)w1[row +  2u] * (int)(char)((o0 >> 16) & 0xFFu);
-        acc += (int)w1[row +  3u] * (int)(char)((o0 >> 24) & 0xFFu);
-        acc += (int)w1[row +  4u] * (int)(char)(o1 & 0xFFu);
-        acc += (int)w1[row +  5u] * (int)(char)((o1 >> 8) & 0xFFu);
-        acc += (int)w1[row +  6u] * (int)(char)((o1 >> 16) & 0xFFu);
-        acc += (int)w1[row +  7u] * (int)(char)((o1 >> 24) & 0xFFu);
-        acc += (int)w1[row +  8u] * (int)(char)(o2 & 0xFFu);
-        acc += (int)w1[row +  9u] * (int)(char)((o2 >> 8) & 0xFFu);
-        acc += (int)w1[row + 10u] * (int)(char)((o2 >> 16) & 0xFFu);
-        acc += (int)w1[row + 11u] * (int)(char)((o2 >> 24) & 0xFFu);
-        acc += (int)w1[row + 12u] * (int)(char)(o3 & 0xFFu);
-        acc += (int)w1[row + 13u] * (int)(char)((o3 >> 8) & 0xFFu);
-        acc += (int)w1[row + 14u] * (int)(char)((o3 >> 16) & 0xFFu);
-        acc += (int)w1[row + 15u] * (int)(char)((o3 >> 24) & 0xFFu);
-        acc += (int)w1[row + 16u] * (int)(char)(o4 & 0xFFu);
-        acc += (int)w1[row + 17u] * (int)(char)((o4 >> 8) & 0xFFu);
-        acc += (int)w1[row + 18u] * (int)(char)((o4 >> 16) & 0xFFu);
-        acc += (int)w1[row + 19u] * (int)(char)((o4 >> 24) & 0xFFu);
-        acc += (int)w1[row + 20u] * (int)(char)(o5 & 0xFFu);
-        acc += (int)w1[row + 21u] * (int)(char)((o5 >> 8) & 0xFFu);
-        acc += (int)w1[row + 22u] * (int)(char)((o5 >> 16) & 0xFFu);
-        acc += (int)w1[row + 23u] * (int)(char)((o5 >> 24) & 0xFFu);
-        int act = acc >> s1;
-        if (act < 0) act = 0;
-        if (act > 127) act = 127;
-        my_h1[o] = (char)act;
-    }
-
-    // Layer 2: 24 x 32 (`i8 * i8 -> i32`, shift, clamped ReLU [0, 127])
-    for (uint o2_i = 0u; o2_i < H2_DIM; o2_i++) {
-        int acc = ((int)b2[o2_i]) << s2;
-        uint row = o2_i * H1_DIM;
-        for (uint i = 0u; i < H1_DIM; i++) {
-            acc += (int)w2[row + i] * (int)my_h1[i];
+    // Layer 1: 32 x 24 via 6 hardware dp4a ops/neuron -> 8 packed u32 registers (ZERO SLM!).
+    int h1[H1_GROUPS];
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint g = 0u; g < H1_GROUPS; ++g) {
+        uint packed = 0u;
+        #pragma unroll
+        for (uint lane4 = 0u; lane4 < 4u; ++lane4) {
+            uint o = g * 4u + lane4;
+            uint rw = W1_U32_OFF + o * 6u;
+            int acc = ((int)b1[o]) << s1;
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 0u], o0);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 1u], o1);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 2u], o2);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 3u], o3);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 4u], o4);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 5u], o5);
+            packed |= clamp_relu_i8(acc >> s1) << (lane4 * 8u);
         }
-        int act = acc >> s2;
-        if (act < 0) act = 0;
-        if (act > 127) act = 127;
-        my_h2[o2_i] = (char)act;
+        h1[g] = (int)packed;
     }
 
-    // Layer 3: 8 x 24 (`i8 * i8 -> i32`, shift -> exact action logits + masked argmax)
+    // Layer 2: 24 x 32 via 8 hardware dp4a ops/neuron -> 6 packed u32 registers (ZERO SLM!).
+    int h2[H2_GROUPS];
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint g = 0u; g < H2_GROUPS; ++g) {
+        uint packed = 0u;
+        #pragma unroll
+        for (uint lane4 = 0u; lane4 < 4u; ++lane4) {
+            uint o = g * 4u + lane4;
+            uint rw = W2_U32_OFF + o * 8u;
+            int acc = ((int)b2[o]) << s2;
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 0u], h1[0]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 1u], h1[1]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 2u], h1[2]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 3u], h1[3]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 4u], h1[4]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 5u], h1[5]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 6u], h1[6]);
+            acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 7u], h1[7]);
+            packed |= clamp_relu_i8(acc >> s2) << (lane4 * 8u);
+        }
+        h2[g] = (int)packed;
+    }
+
+    // Layer 3: 8 x 24 via 6 hardware dp4a ops/neuron -> exact action logits + masked argmax.
     uint best_a = 0u;
     int best_v = -2147483647 - 1;
     uint second_a = 0u;
     int second_v = -2147483647 - 1;
     uint lhash = 0x811c9dc5u;
 
-    for (uint o3_i = 0u; o3_i < ACT_DIM; o3_i++) {
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint o3_i = 0u; o3_i < ACT_DIM; ++o3_i) {
+        uint rw = W3_U32_OFF + o3_i * 6u;
         int acc = ((int)b3[o3_i]) << s3;
-        uint row = o3_i * H2_DIM;
-        for (uint i = 0u; i < H2_DIM; i++) {
-            acc += (int)w3[row + i] * (int)my_h2[i];
-        }
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 0u], h2[0]);
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 1u], h2[1]);
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 2u], h2[2]);
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 3u], h2[3]);
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 4u], h2[4]);
+        acc = __builtin_IB_dp4a_ss(acc, (int)s_w[rw + 5u], h2[5]);
         int logit = acc >> s3;
         lhash ^= (uint)logit;
         lhash *= 0x01000193u;

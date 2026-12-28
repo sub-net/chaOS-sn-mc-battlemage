@@ -94,6 +94,22 @@ pub const VOXEL_LOS_OUT_BYTES: usize = 8;
 pub const COMBAT_AGENT_IN_BYTES: usize = 32;
 pub const COMBAT_AGENT_OUT_BYTES: usize = 16;
 
+// Compile-time vector-stride & alignment invariants (guards against packed read/write width mismatches).
+const _: () = {
+    assert!(COMBAT_AGENT_IN_BYTES % 16 == 0);
+    assert!(COMBAT_AGENT_OUT_BYTES % 16 == 0);
+    assert!(VOXEL_LOS_RAY_IN_BYTES % 16 == 0);
+    assert!(VOXEL_LOS_OUT_BYTES % 8 == 0);
+    assert!(VOXEL_LOS_OCC_WORDS % 4 == 0);
+    assert!(ARENA_LOS_RAYS_OFF % 64 == 0);
+    assert!(ARENA_LOS_OCC_OFF % 64 == 0);
+    assert!(ARENA_LOS_OUT_OFF % 64 == 0);
+    assert!(ARENA_COMBAT_WEIGHTS_OFF % 64 == 0);
+    assert!(ARENA_COMBAT_IN_OFF % 64 == 0);
+    assert!(ARENA_COMBAT_OUT_OFF % 64 == 0);
+    assert!(COMBAT_WEIGHT_WORDS == 465);
+};
+
 /// Chunk request flags (`flags` field at bytes `22..24` in v2 requests).
 pub const V2_FLAG_FINAL_CHUNK: u16 = 1 << 0;
 /// Voxel LOS sub-chunk kind (`flags` bit 1 = occupancy bitset chunk, else ray chunk).
@@ -533,7 +549,7 @@ pub fn ai_flow_gpu(
         0,
         0,
     ];
-    let groups = count.div_ceil(32).max(1) as u32;
+    let groups = count.div_ceil(16).max(1) as u32;
     let metrics = ccs.dispatch(
         SLOT_AI_FLOW,
         &DispatchParams {
@@ -1097,7 +1113,7 @@ pub fn ai_flow_gpu_v2(
         0,
         0,
     ];
-    let groups = count.div_ceil(32).max(1) as u32;
+    let groups = count.div_ceil(16).max(1) as u32;
     let metrics = ccs.dispatch(
         SLOT_AI_FLOW,
         &DispatchParams {
@@ -1261,7 +1277,7 @@ pub fn voxel_los_gpu(
         count as u32,
         0,
     ];
-    let groups = count.div_ceil(32).max(1) as u32;
+    let groups = count.div_ceil(16).max(1) as u32;
     let metrics = ccs.dispatch(
         SLOT_VOXEL_LOS,
         &DispatchParams {
