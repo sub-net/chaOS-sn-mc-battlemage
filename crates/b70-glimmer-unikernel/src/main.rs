@@ -839,7 +839,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.30.1-muse-glimmer-rco-q2lm";
+    const VERSION: &'static str = "0.30.2-muse-glimmer-rco-q2lm";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1023,6 +1023,7 @@ impl Module for B70GlimmerModule {
         }
         .expect("CcsRuntime::new");
         rt.set_hw_geometry(hw_xe_cores, hw_max_threads);
+        rt.set_clock_us(time::now_us);
 
         // Prove double-buffered BCS0 high-VRAM DMA at 17 GiB (above 256 MiB BAR2).
         match rt.selftest_bcs_high_vram_dma(VRAM_SCRATCH_BASE) {
@@ -1291,95 +1292,118 @@ impl Module for B70GlimmerModule {
                         }
                         (CMD_SELECT_SLOT, _) => {
                             // Flush any queued DFlash-2 tap commit into the outgoing slot before switching!
-                            let _ = gpu.flush();
-                            let slot_id = rd_u32(&msg.payload, 4) as usize;
-                            if slot_id >= num_kv_slots {
-                                Message::new(MsgType::ErrorResponse, msg.seq, &[16])
+                            if let Err(e) = gpu.flush() {
+                                kprintln!("[slt]  ERROR deferred flush before select_slot: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[22])
                             } else {
-                                active_slot = slot_id;
-                                engine::set_active_kv_slot(active_slot, slot_kv_bytes);
-                                let mut p = [0u8; 16];
-                                wr_u32(&mut p, 0, active_slot as u32);
-                                wr_u32(&mut p, 4, num_kv_slots as u32);
-                                wr_u32(&mut p, 8, slots[active_slot].seq_pos);
-                                wr_u32(&mut p, 12, max_seq_len);
-                                Message::new(MsgType::ModelAck, msg.seq, &p)
+                                let slot_id = rd_u32(&msg.payload, 4) as usize;
+                                if slot_id >= num_kv_slots {
+                                    Message::new(MsgType::ErrorResponse, msg.seq, &[16])
+                                } else {
+                                    active_slot = slot_id;
+                                    engine::set_active_kv_slot(active_slot, slot_kv_bytes);
+                                    let mut p = [0u8; 16];
+                                    wr_u32(&mut p, 0, active_slot as u32);
+                                    wr_u32(&mut p, 4, num_kv_slots as u32);
+                                    wr_u32(&mut p, 8, slots[active_slot].seq_pos);
+                                    wr_u32(&mut p, 12, max_seq_len);
+                                    Message::new(MsgType::ModelAck, msg.seq, &p)
+                                }
                             }
                         }
                         (CMD_RESET, _) => {
-                            let _ = gpu.flush();
-                            let st = &mut slots[active_slot];
-                            st.seq_pos = 0;
-                            st.max_kv_written = 0;
-                            if sampling_cfg.has_penalties() || st.counts_initialized {
-                                if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
-                                    kprintln!("[rst]  ERROR clearing counts slot={}: {:?}", active_slot, e);
-                                    st.counts_initialized = false;
-                                    Message::new(MsgType::ErrorResponse, msg.seq, &[19])
+                            if let Err(e) = gpu.flush() {
+                                kprintln!("[rst]  ERROR deferred flush before reset: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[22])
+                            } else {
+                                let st = &mut slots[active_slot];
+                                st.seq_pos = 0;
+                                st.max_kv_written = 0;
+                                if sampling_cfg.has_penalties() || st.counts_initialized {
+                                    if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
+                                        kprintln!("[rst]  ERROR clearing counts slot={}: {:?}", active_slot, e);
+                                        st.counts_initialized = false;
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[19])
+                                    } else {
+                                        st.counts_initialized = true;
+                                        Message::new(MsgType::ModelAck, msg.seq, &[])
+                                    }
                                 } else {
-                                    st.counts_initialized = true;
                                     Message::new(MsgType::ModelAck, msg.seq, &[])
                                 }
-                            } else {
-                                Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
                         }
                         (CMD_SET_SAMPLING, _) => {
-                            let _ = gpu.flush();
-                            sampling_cfg = SamplingConfig {
-                                top_k: rd_u32(&msg.payload, 4),
-                                top_p: f32::from_bits(rd_u32(&msg.payload, 8)),
-                                min_p: f32::from_bits(rd_u32(&msg.payload, 12)),
-                                presence_penalty: f32::from_bits(rd_u32(&msg.payload, 16)),
-                                frequency_penalty: f32::from_bits(rd_u32(&msg.payload, 20)),
-                            };
-                            let reset_counts = rd_u32(&msg.payload, 24) != 0;
-                            let st = &mut slots[active_slot];
-                            if (reset_counts && sampling_cfg.has_penalties())
-                                || (sampling_cfg.has_penalties() && !st.counts_initialized)
-                            {
-                                if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
-                                    kprintln!("[smp]  ERROR clearing counts slot={}: {:?}", active_slot, e);
-                                    st.counts_initialized = false;
-                                    Message::new(MsgType::ErrorResponse, msg.seq, &[20])
+                            if let Err(e) = gpu.flush() {
+                                kprintln!("[smp]  ERROR deferred flush before set_sampling: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[22])
+                            } else {
+                                sampling_cfg = SamplingConfig {
+                                    top_k: rd_u32(&msg.payload, 4),
+                                    top_p: f32::from_bits(rd_u32(&msg.payload, 8)),
+                                    min_p: f32::from_bits(rd_u32(&msg.payload, 12)),
+                                    presence_penalty: f32::from_bits(rd_u32(&msg.payload, 16)),
+                                    frequency_penalty: f32::from_bits(rd_u32(&msg.payload, 20)),
+                                };
+                                let reset_counts = rd_u32(&msg.payload, 24) != 0;
+                                let st = &mut slots[active_slot];
+                                if (reset_counts && sampling_cfg.has_penalties())
+                                    || (sampling_cfg.has_penalties() && !st.counts_initialized)
+                                {
+                                    if let Err(e) = clear_token_counts(&mut gpu, active_slot) {
+                                        kprintln!("[smp]  ERROR clearing counts slot={}: {:?}", active_slot, e);
+                                        st.counts_initialized = false;
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[20])
+                                    } else {
+                                        st.counts_initialized = true;
+                                        Message::new(MsgType::ModelAck, msg.seq, &[])
+                                    }
                                 } else {
-                                    st.counts_initialized = true;
                                     Message::new(MsgType::ModelAck, msg.seq, &[])
                                 }
-                            } else {
-                                Message::new(MsgType::ModelAck, msg.seq, &[])
                             }
                         }
                         (CMD_TRUNCATE, _) => {
-                            let _ = gpu.flush();
-                            let new_pos = rd_u32(&msg.payload, 4);
-                            let st = &mut slots[active_slot];
-                            // Exact lossless 4096-slot ring safety check for SWA-2048 + DFlash-2:
-                            // if `max_kv_written <= 4096` no slot ever wrapped; otherwise `[new_pos-2048 .. new_pos)`
-                            // is untouched iff `max_kv_written - new_pos <= 2048`.
-                            let safe = new_pos <= st.seq_pos
-                                && (st.max_kv_written <= 4096
-                                    || st.max_kv_written.saturating_sub(new_pos) <= 2048);
-                            let mut p = [0u8; 8];
-                            if safe {
-                                st.seq_pos = new_pos;
-                                wr_u32(&mut p, 0, 1);
-                                wr_u32(&mut p, 4, st.seq_pos);
+                            if let Err(e) = gpu.flush() {
+                                kprintln!("[trn]  ERROR deferred flush before truncate: {:?}", e);
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[22])
                             } else {
-                                st.seq_pos = 0;
-                                st.max_kv_written = 0;
-                                wr_u32(&mut p, 0, 0);
-                                wr_u32(&mut p, 4, 0);
+                                let new_pos = rd_u32(&msg.payload, 4);
+                                let st = &mut slots[active_slot];
+                                // Exact lossless 4096-slot ring safety check for SWA-2048 + DFlash-2:
+                                // if `max_kv_written <= 4096` no slot ever wrapped; otherwise `[new_pos-2048 .. new_pos)`
+                                // is untouched iff `max_kv_written - new_pos <= 2048`.
+                                let safe = new_pos <= st.seq_pos
+                                    && (st.max_kv_written <= 4096
+                                        || st.max_kv_written.saturating_sub(new_pos) <= 2048);
+                                let mut p = [0u8; 8];
+                                if safe {
+                                    st.seq_pos = new_pos;
+                                    wr_u32(&mut p, 0, 1);
+                                    wr_u32(&mut p, 4, st.seq_pos);
+                                } else {
+                                    st.seq_pos = 0;
+                                    st.max_kv_written = 0;
+                                    wr_u32(&mut p, 0, 0);
+                                    wr_u32(&mut p, 4, 0);
+                                }
+                                Message::new(MsgType::ModelAck, msg.seq, &p)
                             }
-                            Message::new(MsgType::ModelAck, msg.seq, &p)
                         }
                         (CMD_PREFILL, Some(hdr)) => {
                             let count = rd_u32(&msg.payload, 4) as usize;
                             let sample_last = rd_u32(&msg.payload, 8) != 0;
                             let inv_temp = f32::from_bits(rd_u32(&msg.payload, 12));
                             let rng_seed = rd_u64(&msg.payload, 16);
+                            let start_pos = slots[active_slot].seq_pos;
                             if count == 0 || count * 4 > GLIMMER_BULK_MAX {
                                 Message::new(MsgType::ErrorResponse, msg.seq, &[10])
+                            } else if (start_pos as u64).saturating_add(count as u64) > max_seq_len as u64 {
+                                kprintln!(
+                                    "[pf]   ERROR slot={} pos={} + count={} exceeds max_seq_len={}",
+                                    active_slot, start_pos, count, max_seq_len
+                                );
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[21])
                             } else {
                                 let t0 = time::now_us();
                                 let raw = unsafe { core::slice::from_raw_parts(bulk_base, count * 4) };
@@ -1462,34 +1486,38 @@ impl Module for B70GlimmerModule {
                             let inv_temp = f32::from_bits(rd_u32(&msg.payload, 8));
                             let rng_seed = rd_u64(&msg.payload, 12);
                             let cur_pos = slots[active_slot].seq_pos;
-                            let t0 = time::now_us();
-                            let res = match hdr {
-                                LoadedModel::Nvfp4(h) => engine::forward_chunk(
-                                    &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
-                                ),
-                                LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
-                                    &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
-                                ),
-                            };
-                            match res {
-                                Ok(Some(next_tok)) => {
-                                    let st = &mut slots[active_slot];
-                                    st.seq_pos = st.seq_pos.saturating_add(1);
-                                    st.max_kv_written = st.max_kv_written.max(st.seq_pos);
-                                    tokens_generated += 1;
-                                    record_generated_token(&mut gpu, active_slot, next_tok, sampling_cfg);
-                                    let dt_us = time::now_us().saturating_sub(t0) as u32;
-                                    last_step_us = dt_us;
-                                    let mut p = [0u8; 16];
-                                    wr_u32(&mut p, 0, next_tok);
-                                    wr_u32(&mut p, 4, st.seq_pos);
-                                    wr_u32(&mut p, 8, dt_us);
-                                    Message::new(MsgType::ModelAck, msg.seq, &p)
-                                }
-                                Ok(None) => Message::new(MsgType::ErrorResponse, msg.seq, &[12]),
-                                Err(e) => {
-                                    kprintln!("[dec]  ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
-                                    Message::new(MsgType::ErrorResponse, msg.seq, &[13])
+                            if cur_pos >= max_seq_len {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[21])
+                            } else {
+                                let t0 = time::now_us();
+                                let res = match hdr {
+                                    LoadedModel::Nvfp4(h) => engine::forward_chunk(
+                                        &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
+                                    ),
+                                    LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
+                                        &mut gpu, h, &[tok_id], cur_pos, max_seq_len, true, true, inv_temp, sampling_cfg, rng_seed,
+                                    ),
+                                };
+                                match res {
+                                    Ok(Some(next_tok)) => {
+                                        let st = &mut slots[active_slot];
+                                        st.seq_pos = st.seq_pos.saturating_add(1);
+                                        st.max_kv_written = st.max_kv_written.max(st.seq_pos);
+                                        tokens_generated += 1;
+                                        record_generated_token(&mut gpu, active_slot, next_tok, sampling_cfg);
+                                        let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                        last_step_us = dt_us;
+                                        let mut p = [0u8; 16];
+                                        wr_u32(&mut p, 0, next_tok);
+                                        wr_u32(&mut p, 4, st.seq_pos);
+                                        wr_u32(&mut p, 8, dt_us);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
+                                    }
+                                    Ok(None) => Message::new(MsgType::ErrorResponse, msg.seq, &[12]),
+                                    Err(e) => {
+                                        kprintln!("[dec]  ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[13])
+                                    }
                                 }
                             }
                         }
@@ -1499,44 +1527,48 @@ impl Module for B70GlimmerModule {
                             let rng_seed = rd_u64(&msg.payload, 12);
                             let max_emit = (rd_u32(&msg.payload, 20) as usize).clamp(1, 16);
                             let cur_pos = slots[active_slot].seq_pos;
-                            let t0 = time::now_us();
-                            let res = match hdr {
-                                LoadedModel::Nvfp4(h) => engine::speculative_step(
-                                    &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
-                                ),
-                                LoadedModel::Rco(h) => rco_engine::speculative_step_rco(
-                                    &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
-                                ),
-                            };
-                            match res {
-                                Ok((acc, emitted)) => {
-                                    let b_ver = (glimmer_proto::DF_BLOCK_SIZE as u32)
-                                        .min(max_seq_len.saturating_sub(cur_pos));
-                                    let st = &mut slots[active_slot];
-                                    st.max_kv_written = st.max_kv_written.max(cur_pos.saturating_add(b_ver));
-                                    st.seq_pos = st.seq_pos.saturating_add(acc as u32);
-                                    tokens_generated += acc as u64;
-                                    for &et in &emitted[..acc] {
-                                        record_generated_token(&mut gpu, active_slot, et, sampling_cfg);
+                            if cur_pos >= max_seq_len {
+                                Message::new(MsgType::ErrorResponse, msg.seq, &[21])
+                            } else {
+                                let t0 = time::now_us();
+                                let res = match hdr {
+                                    LoadedModel::Nvfp4(h) => engine::speculative_step(
+                                        &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
+                                    ),
+                                    LoadedModel::Rco(h) => rco_engine::speculative_step_rco(
+                                        &mut gpu, h, anchor_tok, cur_pos, cur_pos, max_seq_len, max_emit, inv_temp, sampling_cfg, rng_seed,
+                                    ),
+                                };
+                                match res {
+                                    Ok((acc, emitted)) => {
+                                        let b_ver = (glimmer_proto::DF_BLOCK_SIZE as u32)
+                                            .min(max_seq_len.saturating_sub(cur_pos));
+                                        let st = &mut slots[active_slot];
+                                        st.max_kv_written = st.max_kv_written.max(cur_pos.saturating_add(b_ver));
+                                        st.seq_pos = st.seq_pos.saturating_add(acc as u32);
+                                        tokens_generated += acc as u64;
+                                        for &et in &emitted[..acc] {
+                                            record_generated_token(&mut gpu, active_slot, et, sampling_cfg);
+                                        }
+                                        let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                        last_step_us = dt_us;
+                                        let bulk = unsafe {
+                                            core::slice::from_raw_parts_mut(bulk_base, acc * 4)
+                                        };
+                                        for i in 0..acc {
+                                            bulk[i * 4..i * 4 + 4]
+                                                .copy_from_slice(&emitted[i].to_le_bytes());
+                                        }
+                                        let mut p = [0u8; 16];
+                                        wr_u32(&mut p, 0, acc as u32);
+                                        wr_u32(&mut p, 4, st.seq_pos);
+                                        wr_u32(&mut p, 8, dt_us);
+                                        Message::new(MsgType::ModelAck, msg.seq, &p)
                                     }
-                                    let dt_us = time::now_us().saturating_sub(t0) as u32;
-                                    last_step_us = dt_us;
-                                    let bulk = unsafe {
-                                        core::slice::from_raw_parts_mut(bulk_base, acc * 4)
-                                    };
-                                    for i in 0..acc {
-                                        bulk[i * 4..i * 4 + 4]
-                                            .copy_from_slice(&emitted[i].to_le_bytes());
+                                    Err(e) => {
+                                        kprintln!("[spec] ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[15])
                                     }
-                                    let mut p = [0u8; 16];
-                                    wr_u32(&mut p, 0, acc as u32);
-                                    wr_u32(&mut p, 4, st.seq_pos);
-                                    wr_u32(&mut p, 8, dt_us);
-                                    Message::new(MsgType::ModelAck, msg.seq, &p)
-                                }
-                                Err(e) => {
-                                    kprintln!("[spec] ERROR at slot={} pos={}: {:?}", active_slot, cur_pos, e);
-                                    Message::new(MsgType::ErrorResponse, msg.seq, &[15])
                                 }
                             }
                         }
@@ -1588,17 +1620,29 @@ impl Module for B70GlimmerModule {
                                         rng_seed: 0,
                                     }; MAX_KV_SLOTS];
                                     let mut row_off = 0u32;
+                                    let mut prep_err: u8 = 0;
                                     for i in 0..n_users {
                                         let r = reqs[i];
                                         let sidx = r.slot_idx as usize;
-                                        if r.sampling.has_penalties() && !slots[sidx].counts_initialized {
-                                            let _ = gpu.flush();
-                                            if clear_token_counts(&mut gpu, sidx).is_ok() {
-                                                slots[sidx].counts_initialized = true;
-                                            }
-                                        }
                                         let cur_pos = slots[sidx].seq_pos;
                                         let room = max_seq_len.saturating_sub(cur_pos) as usize;
+                                        if room == 0 {
+                                            prep_err = 21;
+                                            break;
+                                        }
+                                        if r.sampling.has_penalties() && !slots[sidx].counts_initialized {
+                                            if let Err(e) = gpu.flush() {
+                                                kprintln!("[batch] ERROR deferred flush slot={}: {:?}", sidx, e);
+                                                prep_err = 22;
+                                                break;
+                                            }
+                                            if let Err(e) = clear_token_counts(&mut gpu, sidx) {
+                                                kprintln!("[batch] ERROR clearing counts slot={}: {:?}", sidx, e);
+                                                prep_err = 20;
+                                                break;
+                                            }
+                                            slots[sidx].counts_initialized = true;
+                                        }
                                         let use_spec = (r.flags & BATCH_FLAG_USE_SPEC) != 0 && has_df;
                                         let max_emit = (r.max_emit as usize).clamp(1, DF_BLOCK_SIZE);
                                         let len = if use_spec {
@@ -1621,56 +1665,60 @@ impl Module for B70GlimmerModule {
                                         row_off += len;
                                     }
 
-                                    let res = match hdr {
-                                        LoadedModel::Nvfp4(h) => engine::decode_batch(
-                                            &mut gpu,
-                                            h,
-                                            &plans[..n_users],
-                                            max_seq_len,
-                                        ),
-                                        LoadedModel::Rco(h) => rco_engine::decode_batch_rco(
-                                            &mut gpu,
-                                            h,
-                                            &plans[..n_users],
-                                            max_seq_len,
-                                        ),
-                                    };
-                                    match res {
-                                        Ok(resps) => {
-                                            let mut total_acc = 0u64;
-                                            let raw_out = unsafe {
-                                                core::slice::from_raw_parts_mut(
-                                                    bulk_base,
-                                                    n_users * BATCH_SLOT_RESP_BYTES,
-                                                )
-                                            };
-                                            for i in 0..n_users {
-                                                let p = plans[i];
-                                                let resp = resps[i];
-                                                let st = &mut slots[p.slot_idx];
-                                                st.max_kv_written = st.max_kv_written.max(p.seq_pos.saturating_add(p.len));
-                                                st.seq_pos = resp.new_pos;
-                                                let acc = resp.acc as usize;
-                                                total_acc += acc as u64;
-                                                for &et in &resp.tokens[..acc] {
-                                                    record_generated_token(&mut gpu, p.slot_idx, et, p.sampling);
+                                    if prep_err != 0 {
+                                        Message::new(MsgType::ErrorResponse, msg.seq, &[prep_err])
+                                    } else {
+                                        let res = match hdr {
+                                            LoadedModel::Nvfp4(h) => engine::decode_batch(
+                                                &mut gpu,
+                                                h,
+                                                &plans[..n_users],
+                                                max_seq_len,
+                                            ),
+                                            LoadedModel::Rco(h) => rco_engine::decode_batch_rco(
+                                                &mut gpu,
+                                                h,
+                                                &plans[..n_users],
+                                                max_seq_len,
+                                            ),
+                                        };
+                                        match res {
+                                            Ok(resps) => {
+                                                let mut total_acc = 0u64;
+                                                let raw_out = unsafe {
+                                                    core::slice::from_raw_parts_mut(
+                                                        bulk_base,
+                                                        n_users * BATCH_SLOT_RESP_BYTES,
+                                                    )
+                                                };
+                                                for i in 0..n_users {
+                                                    let p = plans[i];
+                                                    let resp = resps[i];
+                                                    let st = &mut slots[p.slot_idx];
+                                                    st.max_kv_written = st.max_kv_written.max(p.seq_pos.saturating_add(p.len));
+                                                    st.seq_pos = resp.new_pos;
+                                                    let acc = resp.acc as usize;
+                                                    total_acc += acc as u64;
+                                                    for &et in &resp.tokens[..acc] {
+                                                        record_generated_token(&mut gpu, p.slot_idx, et, p.sampling);
+                                                    }
+                                                    let mut rec = [0u8; BATCH_SLOT_RESP_BYTES];
+                                                    resp.to_bytes(&mut rec);
+                                                    raw_out[i * BATCH_SLOT_RESP_BYTES..(i + 1) * BATCH_SLOT_RESP_BYTES]
+                                                        .copy_from_slice(&rec);
                                                 }
-                                                let mut rec = [0u8; BATCH_SLOT_RESP_BYTES];
-                                                resp.to_bytes(&mut rec);
-                                                raw_out[i * BATCH_SLOT_RESP_BYTES..(i + 1) * BATCH_SLOT_RESP_BYTES]
-                                                    .copy_from_slice(&rec);
+                                                tokens_generated += total_acc;
+                                                let dt_us = time::now_us().saturating_sub(t0) as u32;
+                                                last_step_us = dt_us;
+                                                let mut pl = [0u8; 8];
+                                                wr_u32(&mut pl, 0, n_users as u32);
+                                                wr_u32(&mut pl, 4, dt_us);
+                                                Message::new(MsgType::ModelAck, msg.seq, &pl)
                                             }
-                                            tokens_generated += total_acc;
-                                            let dt_us = time::now_us().saturating_sub(t0) as u32;
-                                            last_step_us = dt_us;
-                                            let mut pl = [0u8; 8];
-                                            wr_u32(&mut pl, 0, n_users as u32);
-                                            wr_u32(&mut pl, 4, dt_us);
-                                            Message::new(MsgType::ModelAck, msg.seq, &pl)
-                                        }
-                                        Err(e) => {
-                                            kprintln!("[batch] ERROR n={}: {:?}", n_users, e);
-                                            Message::new(MsgType::ErrorResponse, msg.seq, &[18])
+                                            Err(e) => {
+                                                kprintln!("[batch] ERROR n={}: {:?}", n_users, e);
+                                                Message::new(MsgType::ErrorResponse, msg.seq, &[18])
+                                            }
                                         }
                                     }
                                 }

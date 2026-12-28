@@ -2173,6 +2173,9 @@ pub fn speculative_step(
     rng_seed: u64,
 ) -> Result<(usize, [u32; DF_BLOCK_SIZE]), CcsError> {
     let room = max_seq_len.saturating_sub(seq_pos) as usize;
+    if room == 0 {
+        return Err(CcsError::InvalidVramRange);
+    }
     let b_ver = DF_BLOCK_SIZE.min(room);
     if b_ver < 2 || max_emit <= 1 || !has_dflash2(hdr) {
         let tok = forward_chunk(
@@ -2340,6 +2343,9 @@ pub fn decode_batch(
     let mut df_blk_offs = [0u32; MAX_KV_SLOTS];
     let mut draft_offs = [0u32; MAX_KV_SLOTS];
     for (ui, p) in plans.iter().enumerate() {
+        if p.len == 0 || p.seq_pos.saturating_add(p.len) > max_seq_len {
+            return Err(CcsError::InvalidVramRange);
+        }
         total_b += p.len;
         if p.len > 1 && has_df {
             df_blk_offs[ui] = draft_blk_b;
@@ -2347,6 +2353,9 @@ pub fn decode_batch(
             draft_offs[ui] = total_drafts;
             total_drafts += p.len - 1;
         }
+    }
+    if total_b == 0 || total_b > DF_BLOCK_SIZE as u32 {
+        return Err(CcsError::InvalidVramRange);
     }
 
     // 1. Pre-write CPU token IDs: pack ALL drafting users' `[anchor, mask...]` into ONE 64-byte `TOK_IDS[0..16]`

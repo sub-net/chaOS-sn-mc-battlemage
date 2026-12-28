@@ -573,7 +573,9 @@ pub fn forward_chunk_rco(
     rng_seed: u64,
 ) -> Result<Option<u32>, CcsError> {
     let b = tok_ids.len() as u32;
-    assert!(b >= 1 && tok_ids.len() <= MAX_PREFILL_BATCH);
+    if b == 0 || tok_ids.len() > MAX_PREFILL_BATCH || base_pos.saturating_add(b) > max_seq_len {
+        return Err(CcsError::InvalidVramRange);
+    }
     let do_taps = commit_df && has_dflash2_rco(hdr);
 
     push_rco_target_body(
@@ -717,6 +719,9 @@ pub fn speculative_step_rco(
     rng_seed: u64,
 ) -> Result<(usize, [u32; DF_BLOCK_SIZE]), CcsError> {
     let room = max_seq_len.saturating_sub(seq_pos) as usize;
+    if room == 0 {
+        return Err(CcsError::InvalidVramRange);
+    }
     let b_ver = DF_BLOCK_SIZE.min(room);
     if b_ver < 2 || max_emit <= 1 || !has_dflash2_rco(hdr) {
         let tok = forward_chunk_rco(
@@ -1013,6 +1018,9 @@ pub fn decode_batch_rco(
     let mut df_blk_offs = [0u32; MAX_KV_SLOTS];
     let mut draft_offs = [0u32; MAX_KV_SLOTS];
     for (ui, p) in plans.iter().enumerate() {
+        if p.len == 0 || p.seq_pos.saturating_add(p.len) > max_seq_len {
+            return Err(CcsError::InvalidVramRange);
+        }
         total_b += p.len;
         if p.len > 1 && has_df {
             df_blk_offs[ui] = draft_blk_b;
@@ -1020,6 +1028,9 @@ pub fn decode_batch_rco(
             draft_offs[ui] = total_drafts;
             total_drafts += p.len - 1;
         }
+    }
+    if total_b == 0 || total_b > DF_BLOCK_SIZE as u32 {
+        return Err(CcsError::InvalidVramRange);
     }
 
     // 1. Pre-write CPU token IDs: pack ALL drafting users' `[anchor, mask...]` into ONE 64-byte `TOK_IDS[0..16]`

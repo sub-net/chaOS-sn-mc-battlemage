@@ -307,6 +307,8 @@ struct MappedShm {
     active_slot: usize,
     slot_clock: u64,
     last_sampling: Option<SamplingConfig>,
+    max_seq_len: usize,
+    model_path: Option<PathBuf>,
 }
 
 unsafe impl Send for MappedShm {}
@@ -346,7 +348,13 @@ impl MappedShm {
             active_slot: 0,
             slot_clock: 0,
             last_sampling: None,
+            max_seq_len: glimmer_proto::DEFAULT_MAX_SEQ_LEN as usize,
+            model_path: None,
         })
+    }
+
+    fn set_model_path(&mut self, path: PathBuf) {
+        self.model_path = Some(path);
     }
 
     fn init_slots(&mut self, n: usize) {
@@ -354,18 +362,46 @@ impl MappedShm {
         self.slots = vec![KvSlotCache::default(); count];
         self.active_slot = 0;
         self.slot_clock = 0;
+        self.last_sampling = None;
     }
 
     fn sync_slots_from_guest(&mut self) -> Result<usize, String> {
         let resp = self.rpc(MsgType::TokenStep, &CMD_HEALTH.to_le_bytes(), Duration::from_secs(5))?;
+        let max_seq = u32::from_le_bytes(resp.payload[12..16].try_into().unwrap()) as usize;
         let n = u32::from_le_bytes(resp.payload[32..36].try_into().unwrap()) as usize;
         let active = u32::from_le_bytes(resp.payload[36..40].try_into().unwrap()) as usize;
+        if max_seq > 0 {
+            self.max_seq_len = max_seq;
+        }
         let count = n.max(1);
         if self.slots.len() != count {
             self.slots = vec![KvSlotCache::default(); count];
         }
         self.active_slot = active.min(count - 1);
         Ok(count)
+    }
+
+    /// Detect if the guest unikernel rebooted (re-initializing `ivshmem` with `model_loaded == 0`)
+    /// and automatically re-upload the model when `--model` was configured.
+    /// Returns `Ok(true)` if the guest had rebooted and was reloaded, `Ok(false)` if still loaded.
+    fn recover_if_guest_rebooted(&mut self) -> Result<bool, String> {
+        self.wait_ready(Duration::from_secs(60))?;
+        let resp = self.rpc(MsgType::TokenStep, &CMD_HEALTH.to_le_bytes(), Duration::from_secs(5))?;
+        let model_loaded = u32::from_le_bytes(resp.payload[8..12].try_into().unwrap()) != 0;
+        if model_loaded {
+            return Ok(false);
+        }
+        let Some(mp) = self.model_path.clone() else {
+            let n = self.slots.len();
+            self.init_slots(n);
+            return Err("guest rebooted with no model loaded (restart proxy with --model)".into());
+        };
+        eprintln!(
+            "[proxy] detected guest reboot (model_loaded=0); re-uploading {}...",
+            mp.display()
+        );
+        self.upload_model(&mp)?;
+        Ok(true)
     }
 
     fn select_slot(&mut self, slot_id: usize) -> Result<(), String> {
@@ -406,10 +442,16 @@ impl MappedShm {
         self.seq += 1;
         let msg = Message::new(kind, seq, payload);
         let shm = self.layout();
+        let deadline = Instant::now() + timeout;
         while shm.h2g.try_push(msg).is_err() {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "RPC {:?} seq={} h2g push timed out (guest unresponsive)",
+                    kind, seq
+                ));
+            }
             thread::sleep(Duration::from_micros(50));
         }
-        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(resp) = shm.g2h.try_pop() {
                 if resp.seq == seq {
@@ -486,6 +528,9 @@ impl MappedShm {
             kv_slots,
             max_seq
         );
+        if max_seq > 0 {
+            self.max_seq_len = max_seq as usize;
+        }
         self.init_slots(kv_slots);
         Ok((used_mib, total_mib, max_seq))
     }
@@ -1153,7 +1198,48 @@ impl BatchEngine {
                                 }
                                 Err(e) => {
                                     busy_mask &= !(1u32 << pf.slot_idx);
-                                    let _ = pf.tx.send(JobEvent::Error(e));
+                                    if e.contains("code=99") {
+                                        // Guest rebooted with `MODEL_HDR == None`: drop stale jobs
+                                        // whose KV state was lost, reload model if configured, and
+                                        // retry this job cleanly from token 0.
+                                        for j in active.drain(..) {
+                                            busy_mask &= !(1u32 << j.slot_idx);
+                                            let _ = j.tx.send(JobEvent::Error("guest rebooted during generation".into()));
+                                        }
+                                        for other in prefilling.drain(..) {
+                                            busy_mask &= !(1u32 << other.slot_idx);
+                                            let _ = other.tx.send(JobEvent::Error("guest rebooted during prefill".into()));
+                                        }
+                                        match shm.recover_if_guest_rebooted() {
+                                            Ok(true) => {
+                                                match shm.begin_prefill_excluding(
+                                                    &pf.prompt_tokens,
+                                                    pf.sampling,
+                                                    busy_mask,
+                                                ) {
+                                                    Ok((kv_slot, cached_len)) => {
+                                                        busy_mask |= 1u32 << kv_slot;
+                                                        pf.slot_idx = kv_slot;
+                                                        pf.cached_len = cached_len;
+                                                        pf.cursor = cached_len;
+                                                        pf.pf_us = 0;
+                                                        prefilling.push_front(pf);
+                                                    }
+                                                    Err(re) => {
+                                                        let _ = pf.tx.send(JobEvent::Error(re));
+                                                    }
+                                                }
+                                            }
+                                            Ok(false) => {
+                                                let _ = pf.tx.send(JobEvent::Error(e));
+                                            }
+                                            Err(re) => {
+                                                let _ = pf.tx.send(JobEvent::Error(re));
+                                            }
+                                        }
+                                    } else {
+                                        let _ = pf.tx.send(JobEvent::Error(e));
+                                    }
                                 }
                             }
                         }
@@ -1345,6 +1431,7 @@ struct SharedState {
     engine: Arc<BatchEngine>,
     tok: Arc<GlimmerTokenizer>,
     use_spec: bool,
+    max_seq_len: usize,
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
@@ -1415,7 +1502,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
         ("GET", "/v1/models") | ("GET", "/models") => {
             let v = serde_json::json!({
                 "object": "list",
-                "data": [{ "id": MODEL_ID, "object": "model", "owned_by": "sub-net" }]
+                "data": [{
+                    "id": MODEL_ID,
+                    "object": "model",
+                    "owned_by": "sub-net",
+                    "context_length": state.max_seq_len,
+                    "max_model_len": state.max_seq_len
+                }]
             });
             send_http(&mut stream, "200 OK", "application/json", v.to_string().as_bytes());
         }
@@ -1488,6 +1581,32 @@ fn handle_client(mut stream: TcpStream, state: Arc<SharedState>) {
                 .is_some_and(|o| o.include_usage);
 
             let prompt_len = prompt_tokens.len();
+            if prompt_len == 0 {
+                let err = serde_json::json!({
+                    "error": {
+                        "message": "prompt encoded to 0 tokens",
+                        "type": "invalid_request_error",
+                        "code": "invalid_prompt"
+                    }
+                });
+                send_http(&mut stream, "400 Bad Request", "application/json", err.to_string().as_bytes());
+                return;
+            }
+            if prompt_len >= state.max_seq_len {
+                let err = serde_json::json!({
+                    "error": {
+                        "message": format!(
+                            "prompt length ({prompt_len} tokens) exceeds model max_seq_len ({})",
+                            state.max_seq_len
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded"
+                    }
+                });
+                send_http(&mut stream, "400 Bad Request", "application/json", err.to_string().as_bytes());
+                return;
+            }
+            let max_tok = max_tok.min(state.max_seq_len.saturating_sub(prompt_len).max(1));
             let t_start = Instant::now();
             let (rx, cancel) = state.engine.submit(
                 prompt_tokens,
@@ -1867,8 +1986,12 @@ fn main() {
 
     if !skip_upload {
         let mp = model_path.expect("--model /path/to/muse-glimmer.chaosbin is required");
+        shm.set_model_path(mp.clone());
         shm.upload_model(&mp).expect("upload CHGL4NV4 model");
     } else {
+        if let Some(mp) = model_path {
+            shm.set_model_path(mp);
+        }
         let _ = shm.sync_slots_from_guest();
     }
 
@@ -1984,16 +2107,18 @@ fn main() {
     }
 
     let kv_slots = shm.slots.len();
+    let max_seq_len = shm.max_seq_len;
     let tok = Arc::new(tok);
     let engine = BatchEngine::start(shm, Arc::clone(&tok));
     let state = Arc::new(SharedState {
         engine,
         tok,
         use_spec: !no_spec,
+        max_seq_len,
     });
     let listener = TcpListener::bind(&bind_addr).expect("bind HTTP listener");
     eprintln!(
-        "[proxy] listening on http://{bind_addr} (model={MODEL_ID}, max_batch={kv_slots}, mode={})",
+        "[proxy] listening on http://{bind_addr} (model={MODEL_ID}, max_batch={kv_slots}, max_seq={max_seq_len}, mode={})",
         if no_spec { "serial" } else { "dflash2" }
     );
     for conn in listener.incoming().flatten() {
