@@ -1,7 +1,7 @@
 //! 52-layer Meta Muse Glimmer 1.5 30B NVFP4 (`CHGL4NV4` v1) + DFlash-2 `B=16` Speculative Engine
 //! on Xe2 `CcsRuntime` (Intel Arc Pro B60 24 GiB `BMG-G21` with or without ReBAR & B70 32 GiB `BMG-G31`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chaos::bmg::ccs::CcsError;
 use glimmer_proto::{
@@ -29,6 +29,79 @@ pub(crate) const fn wt_va(off: u64) -> u64 {
 static ACTIVE_KV_BASE_VA: AtomicU64 = AtomicU64::new(GPU_VA_KV_BASE);
 static ACTIVE_TOKEN_COUNTS_OFF: AtomicU64 = AtomicU64::new(scratch::TOKEN_COUNTS);
 static SLOT_KV_BYTES_STORED: AtomicU64 = AtomicU64::new(0);
+static HAS_GQA_M128_XMX: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn set_has_gqa_m128_xmx(loaded: bool) {
+    HAS_GQA_M128_XMX.store(loaded, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn has_gqa_m128_xmx() -> bool {
+    HAS_GQA_M128_XMX.load(Ordering::Relaxed)
+}
+
+/// Dispatch the `Q_TILE=128, K_TILE=32` pipelined native BF16 XMX GQA prefill kernel
+/// (`b > 16`, `b <= 128`) with core-balanced Split-K (`n_splits=5` on 20-core B60 at `>=4K` ctx
+/// for exact 4-wave balance, `n_splits=2` on 32-core B70 / SWA-2048 for 100% 2-WG/core occupancy).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_gqa_prefill_m128(
+    gpu: &mut GpuExec<'_>,
+    kv_va: u64,
+    base_pos: u32,
+    b: u32,
+    is_swa: u32,
+    eff_len: u32,
+    xe_cores: u32,
+) -> Result<(), CcsError> {
+    let m128_splits = if eff_len < 512 {
+        1u32
+    } else if xe_cores <= 24 {
+        if eff_len >= 4096 { 5u32 } else { 2u32 }
+    } else {
+        2u32
+    };
+    if m128_splits > 1 {
+        gpu.push_op(
+            kslot::GQA_M128_XMX,
+            [32, 1, m128_splits],
+            &[
+                scr_va(scratch::GATE_UP),
+                scr_va(scratch::Q_ROT),
+                kv_va,
+                scr_va(scratch::QKVG),
+                pack_u32x2(base_pos, is_swa | 2),
+                pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                pack_u32x2(b, m128_splits),
+            ],
+        )?;
+        gpu.push_op(
+            kslot::GQA_REDUCE_GATE,
+            [4, b, 1],
+            &[
+                scr_va(scratch::X_F16),
+                scr_va(scratch::GATE_UP),
+                scr_va(scratch::QKVG),
+                pack_u32x2(m128_splits | (1u32 << 31), b),
+            ],
+        )?;
+    } else {
+        gpu.push_op(
+            kslot::GQA_M128_XMX,
+            [32, ceil_div(b, 128), 1],
+            &[
+                scr_va(scratch::X_F16),
+                scr_va(scratch::Q_ROT),
+                kv_va,
+                scr_va(scratch::QKVG),
+                pack_u32x2(base_pos, is_swa | 2),
+                pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                b as u64,
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 #[inline]
 pub fn set_active_kv_slot(slot_id: usize, slot_kv_bytes: u64) {
@@ -429,55 +502,59 @@ fn push_target_body(
             } else {
                 base_pos + b
             };
-            let gqa_m16_splits = if b <= 16 && eff_len >= 512 {
-                if xe_cores <= 24 {
-                    if eff_len >= 4096 { 10u32 } else { 5u32 }
-                } else if eff_len >= 2048 {
-                    8u32
+            if b > 16 && has_gqa_m128_xmx() {
+                push_gqa_prefill_m128(gpu, kv_va, base_pos, b, is_swa, eff_len, xe_cores)?;
+            } else {
+                let gqa_m16_splits = if b <= 16 && eff_len >= 512 {
+                    if xe_cores <= 24 {
+                        if eff_len >= 4096 { 10u32 } else { 5u32 }
+                    } else if eff_len >= 2048 {
+                        8u32
+                    } else {
+                        4u32
+                    }
                 } else {
-                    4u32
+                    1u32
+                };
+                if gqa_m16_splits > 1 {
+                    gpu.push_op(
+                        kslot::GQA_M16_XMX,
+                        [32, 1, gqa_m16_splits],
+                        &[
+                            scr_va(scratch::GATE_UP),
+                            scr_va(scratch::Q_ROT),
+                            kv_va,
+                            scr_va(scratch::QKVG),
+                            pack_u32x2(base_pos, is_swa | 2),
+                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            pack_u32x2(b, gqa_m16_splits),
+                        ],
+                    )?;
+                    gpu.push_op(
+                        kslot::GQA_REDUCE_GATE,
+                        [4, b, 1],
+                        &[
+                            scr_va(scratch::X_F16),
+                            scr_va(scratch::GATE_UP),
+                            scr_va(scratch::QKVG),
+                            pack_u32x2(gqa_m16_splits | (1u32 << 31), b),
+                        ],
+                    )?;
+                } else {
+                    gpu.push_op(
+                        kslot::GQA_M16_XMX,
+                        [32, ceil_div(b, 16), 1],
+                        &[
+                            scr_va(scratch::X_F16),
+                            scr_va(scratch::Q_ROT),
+                            kv_va,
+                            scr_va(scratch::QKVG),
+                            pack_u32x2(base_pos, is_swa | 2),
+                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            b as u64,
+                        ],
+                    )?;
                 }
-            } else {
-                1u32
-            };
-            if gqa_m16_splits > 1 {
-                gpu.push_op(
-                    kslot::GQA_M16_XMX,
-                    [32, 1, gqa_m16_splits],
-                    &[
-                        scr_va(scratch::GATE_UP),
-                        scr_va(scratch::Q_ROT),
-                        kv_va,
-                        scr_va(scratch::QKVG),
-                        pack_u32x2(base_pos, is_swa | 2),
-                        pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
-                        pack_u32x2(b, gqa_m16_splits),
-                    ],
-                )?;
-                gpu.push_op(
-                    kslot::GQA_REDUCE_GATE,
-                    [4, b, 1],
-                    &[
-                        scr_va(scratch::X_F16),
-                        scr_va(scratch::GATE_UP),
-                        scr_va(scratch::QKVG),
-                        pack_u32x2(gqa_m16_splits | (1u32 << 31), b),
-                    ],
-                )?;
-            } else {
-                gpu.push_op(
-                    kslot::GQA_M16_XMX,
-                    [32, ceil_div(b, 16), 1],
-                    &[
-                        scr_va(scratch::X_F16),
-                        scr_va(scratch::Q_ROT),
-                        kv_va,
-                        scr_va(scratch::QKVG),
-                        pack_u32x2(base_pos, is_swa | 2),
-                        pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
-                        b as u64,
-                    ],
-                )?;
             }
         } else {
             gpu.push_op(

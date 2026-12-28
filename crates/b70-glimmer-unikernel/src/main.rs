@@ -834,12 +834,30 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
         let _ = rt.load_kernel(kslot::RCO_LM_RESCORE_IQ4XS, q2_res_blob, q2_res_cfg).map_err(|_| "gl_rco_lm_rescore_iq4xs.bin")?;
         kprintln!("[kld]  loaded 46 CHGL3RCO GSQ-RCO GGML + Q2-LM kernels (slots 32..77) OK");
     }
+    if let Some(m128_blob) = find_tar_entry(initrd, "gl_gqa_m128_xmx.bin") {
+        let m128_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: true,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 24832,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let isa = rt.load_kernel(kslot::GQA_M128_XMX, m128_blob, m128_cfg).map_err(|_| "gl_gqa_m128_xmx.bin")?;
+        engine::set_has_gqa_m128_xmx(true);
+        kprintln!("[kld]  slot {:02} {:<26} isa={:5}B OK (Q=128 BF16 XMX prefill attn)", kslot::GQA_M128_XMX, "gl_gqa_m128_xmx.bin", isa);
+    } else {
+        engine::set_has_gqa_m128_xmx(false);
+    }
     Ok(())
 }
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.30.2-muse-glimmer-rco-q2lm";
+    const VERSION: &'static str = "0.31.0-muse-glimmer-rco-q2lm-m128gqa";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");

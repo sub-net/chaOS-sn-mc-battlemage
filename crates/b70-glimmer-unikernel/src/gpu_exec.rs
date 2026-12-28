@@ -100,6 +100,7 @@ impl<'a> GpuExec<'a> {
             glimmer_proto::kslot::NVFP4_GEMM_PREFILL
                 | glimmer_proto::kslot::NVFP4_GEMM_PREFILL_256
                 | glimmer_proto::kslot::NVFP4_PREFILL_GATE_UP_SWIGLU
+                | glimmer_proto::kslot::GQA_M128_XMX
         ) || (glimmer_proto::kslot::RCO_M64_BASE
             ..glimmer_proto::kslot::RCO_M64_BASE + glimmer_proto::rco_qtype::COUNT)
             .contains(&slot);
