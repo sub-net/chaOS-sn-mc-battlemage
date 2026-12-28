@@ -57,7 +57,9 @@ __kernel void gl_rco_lm_rescore_iq4xs(
     __global const ushort *x_f16    = (__global const ushort *)desc[4];
     __global const uchar  *w_iq4xs  = (__global const uchar *)desc[5];
     uint grid_x                     = (uint)(desc[6] & 0xFFFFFFFFul);
-    uint mode                       = (uint)(desc[6] >> 32);
+    uint mode_raw                   = (uint)(desc[6] >> 32);
+    uint has_tree_depth             = (mode_raw >> 31) & 1u;
+    uint mode                       = mode_raw & 0x7FFFFFFFu;
     uint K                          = (uint)(desc[7] & 0xFFFFFFFFul);
     float out_mult                  = as_float((uint)(desc[7] >> 32));
     float softcap                   = as_float((uint)(desc[8] & 0xFFFFFFFFul));
@@ -70,6 +72,7 @@ __kernel void gl_rco_lm_rescore_iq4xs(
     __global const uchar *tok_counts = (__global const uchar *)desc[12];
     ulong base_seed                 = desc[13];
     ulong base_pos                  = desc[14];
+    __global const uint *tdepth     = (has_tree_depth != 0u) ? (__global const uint *)desc[15] : 0;
 
     uint s    = get_group_id(0);          // 0..M-1
     uint sg   = get_sub_group_id();       // 0..15
@@ -270,7 +273,8 @@ __kernel void gl_rco_lm_rescore_iq4xs(
         float min_thresh = (min_p > 0.0f) ? (min_p * p0) : 0.0f;
         float top_p_eff  = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
 
-        ulong rseed = base_seed ^ ((base_pos + (ulong)s) * 0x517CC1B727220A95ul);
+        ulong pos_off = (has_tree_depth != 0u) ? (ulong)tdepth[s] : (ulong)s;
+        ulong rseed = base_seed ^ ((base_pos + pos_off) * 0x517CC1B727220A95ul);
         float best_g = -1.0e30f;
         uint  best_i = s_sorted_i[0];
         float best_l = s_sorted_v[0];

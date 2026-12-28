@@ -87,6 +87,9 @@ RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
     ("gl_gqa_splitk_part_q8", "gl_gqa_splitk_part_q8", BASE_OPTS, 128, False),
     ("gl_gqa_m16_xmx_q8", "gl_gqa_m16_xmx_q8", BASE_OPTS, 128, True),
     ("gl_gqa_m128_xmx_q8", "gl_gqa_m128_xmx_q8", LARGE_GRF_OPTS, 256, True),
+    # Verify-16 ZE + PASTree tree drafting + 1-dispatch KV/tap compaction (`v0.34.0`).
+    ("gl_df_tree_build", "gl_df_tree_build", BASE_OPTS, 128, False),
+    ("gl_tree_kv_compact", "gl_tree_kv_compact", BASE_OPTS, 128, False),
 ]
 
 

@@ -931,12 +931,45 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
     } else {
         engine::set_has_kv_q8_kernels(false);
     }
+    if let (Some(tb_b), Some(kc_b)) = (
+        find_tar_entry(initrd, "gl_df_tree_build.bin"),
+        find_tar_entry(initrd, "gl_tree_kv_compact.bin"),
+    ) {
+        let tb_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 2560,
+            num_barriers_enc: 1,
+            threads_per_tg: 1,
+            max_threads: 2047,
+            local_size: [16, 1, 1],
+        };
+        let kc_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 0,
+            num_barriers_enc: 0,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::DF_TREE_BUILD, tb_b, tb_cfg).map_err(|_| "gl_df_tree_build.bin")?;
+        let _ = rt.load_kernel(kslot::TREE_KV_COMPACT, kc_b, kc_cfg).map_err(|_| "gl_tree_kv_compact.bin")?;
+        engine::set_has_tree_kernels(true);
+        kprintln!("[kld]  loaded Verify-16 ZE+PASTree draft tree + KV compact kernels (slots 83..84) OK");
+    } else {
+        engine::set_has_tree_kernels(false);
+    }
     Ok(())
 }
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.33.0-muse-glimmer-xe2-ze-int8gqa";
+    const VERSION: &'static str = "0.34.0-muse-glimmer-xe2-pastree16";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1179,6 +1212,7 @@ impl Module for B70GlimmerModule {
         engine::set_active_kv_slot(0, slot_kv_bytes);
         let uc_weights = parse_uc_weights(cmdline);
         engine::set_use_uc_weights(uc_weights);
+        engine::set_use_tree_draft(!cmdline.contains("bmg_no_tree=1"));
         kprintln!(
             "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB ({} slots x {}MiB, max_seq={} tok/slot, kv_q8={}, uc_weights={}, pt_pages={})",
             kv_map_bytes / (1024 * 1024),

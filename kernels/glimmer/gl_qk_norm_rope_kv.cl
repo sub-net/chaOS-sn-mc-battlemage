@@ -33,13 +33,16 @@ __kernel void gl_qk_norm_rope_kv(
     __global ushort *kv_layer      = (__global ushort *)desc[1];
     __global float *qkvg_inout     = (__global float *)desc[2];
     uint base_pos                  = (uint)(desc[3] & 0xFFFFFFFFul);
-    uint is_swa                    = (uint)(desc[3] >> 32);
+    uint flags                     = (uint)(desc[3] >> 32);
+    uint is_swa                    = flags & 1u;
+    uint has_tree_depth            = (flags >> 1) & 1u;
     uint swa_window                = (uint)(desc[4] & 0xFFFFFFFFul);
     float rope_inv_step            = as_float((uint)(desc[4] >> 32));
     float eps                      = as_float((uint)(desc[5] & 0xFFFFFFFFul));
     uint split_k                   = (uint)(desc[5] >> 32);
     uint sk                        = (split_k > 1u) ? split_k : 1u;
     ulong sk_stride                = (sk > 1u) ? desc[6] : 0ul;
+    __global const uint *tdepth    = (has_tree_depth != 0u) ? (__global const uint *)desc[7] : 0;
 
     uint h    = get_group_id(0);
     uint r    = get_group_id(1);
@@ -47,7 +50,8 @@ __kernel void gl_qk_norm_rope_kv(
     uint lane = get_sub_group_local_id(); // 0..15
     uint d    = sg * 16u + lane;          // 0..127
 
-    uint pos = base_pos + r;
+    uint kv_pos   = base_pos + r;
+    uint rope_pos = (has_tree_depth != 0u) ? (base_pos + tdepth[r]) : kv_pos;
     __global float *row_in = qkvg_inout + (ulong)r * 8704ul;
 
     __local float s_vec[128];
@@ -73,7 +77,7 @@ __kernel void gl_qk_norm_rope_kv(
         if (is_swa != 0u) {
             uint half_d = d & 63u;
             float inv_freq = native_exp(-(float)(2u * half_d) * rope_inv_step);
-            float turns = (float)pos * inv_freq * 0.15915494309189533577f;
+            float turns = (float)rope_pos * inv_freq * 0.15915494309189533577f;
             float ang = (turns - rint(turns)) * 6.2831853071795864769f;
             float sn = native_sin(ang);
             float cs = native_cos(ang);
@@ -116,7 +120,7 @@ __kernel void gl_qk_norm_rope_kv(
         if (is_swa != 0u) {
             uint half_d = d & 63u;
             float inv_freq = native_exp(-(float)(2u * half_d) * rope_inv_step);
-            float turns = (float)pos * inv_freq * 0.15915494309189533577f;
+            float turns = (float)rope_pos * inv_freq * 0.15915494309189533577f;
             float ang = (turns - rint(turns)) * 6.2831853071795864769f;
             float sn = native_sin(ang);
             float cs = native_cos(ang);
@@ -126,7 +130,7 @@ __kernel void gl_qk_norm_rope_kv(
         }
 
         uint ring_mask = (swa_window << 1) - 1u;
-        uint cache_pos = (is_swa != 0u) ? (pos & ring_mask) : pos;
+        uint cache_pos = (is_swa != 0u) ? (kv_pos & ring_mask) : kv_pos;
         __global ushort *kv_dst = kv_layer + (ulong)cache_pos * 512ul;
         kv_dst[kvh * 128u + d]        = f32_to_bf16(k_out);
         kv_dst[256u + kvh * 128u + d] = f32_to_bf16(vval);

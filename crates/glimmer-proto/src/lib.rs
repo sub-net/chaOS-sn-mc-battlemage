@@ -230,7 +230,10 @@ pub mod kslot {
     pub const GQA_SPLITK_PART_Q8: usize = 80;
     pub const GQA_M16_XMX_Q8: usize = 81;
     pub const GQA_M128_XMX_Q8: usize = 82;
-    pub const COUNT: usize = 83;
+    /// Verify-16 ZE + PASTree draft tree builder (`gl_df_tree_build.cl`) and 1-dispatch KV/tap compactor (`gl_tree_kv_compact.cl`).
+    pub const DF_TREE_BUILD: usize = 83;
+    pub const TREE_KV_COMPACT: usize = 84;
+    pub const COUNT: usize = 85;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).
@@ -307,6 +310,11 @@ pub mod scratch {
     pub const DF_VERIFY_TOKS: u64 = 0x06F5_0000;
     /// Pre-expanded FP16 GGML codebook LUTs (`66 KiB`, `0x06F6_0000 .. 0x06F7_0800`) for zero-SLM L1 reads.
     pub const RCO_TABLES_FP16: u64 = 0x06F6_0000;
+    /// Verify-16 ZE + PASTree draft tree metadata (`u32[16]` each, `0x06F8_0000 .. 0x06F8_0400`).
+    pub const DF_TREE_PARENT: u64 = 0x06F8_0000;
+    pub const DF_TREE_DEPTH: u64 = 0x06F8_0100;
+    pub const DF_TREE_ANC_MASK: u64 = 0x06F8_0200;
+    pub const DF_TREE_ACC_MAP: u64 = 0x06F8_0300;
     /// Packed FP16 activation staging (`[128, 33280]` max = `8.13 MiB`; `0x0700_0000 .. 0x07E0_0000` = `14 MiB`).
     pub const X_F16: u64 = 0x0700_0000;
     /// Per-slot generated token counts `u8[202048]` (`256 KiB` stride x `MAX_KV_SLOTS` = `1 MiB`, `0x07E0_0000 .. 0x07F0_0000`).

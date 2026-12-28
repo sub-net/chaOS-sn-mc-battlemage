@@ -54,6 +54,21 @@ static SLOT_KV_BYTES_STORED: AtomicU64 = AtomicU64::new(0);
 static HAS_GQA_M128_XMX: AtomicBool = AtomicBool::new(false);
 static HAS_KV_Q8_KERNELS: AtomicBool = AtomicBool::new(false);
 static USE_KV_Q8: AtomicBool = AtomicBool::new(false);
+static HAS_TREE_KERNELS: AtomicBool = AtomicBool::new(false);
+static USE_TREE_DRAFT: AtomicBool = AtomicBool::new(true);
+
+pub fn set_has_tree_kernels(v: bool) {
+    HAS_TREE_KERNELS.store(v, Ordering::Relaxed);
+}
+
+pub fn set_use_tree_draft(v: bool) {
+    USE_TREE_DRAFT.store(v, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn use_tree_draft() -> bool {
+    HAS_TREE_KERNELS.load(Ordering::Relaxed) && USE_TREE_DRAFT.load(Ordering::Relaxed)
+}
 
 #[inline]
 pub fn set_has_gqa_m128_xmx(loaded: bool) {
@@ -413,6 +428,7 @@ enum TokInput<'a> {
 
 /// Run the 52-layer target transformer body on `tok_input` (length `1..=MAX_PREFILL_BATCH`).
 /// When `capture_taps` is true, copies post-layer `RES` at `hdr.dflash2.target_layers` into `DF_TAPS`.
+#[allow(clippy::too_many_arguments)]
 fn push_target_body(
     gpu: &mut GpuExec<'_>,
     hdr: &GlimmerHeader,
@@ -422,6 +438,7 @@ fn push_target_body(
     need_final_norm: bool,
     capture_taps: bool,
     final_f16: bool,
+    tree_mode: bool,
 ) -> Result<(), CcsError> {
     let (tok_va, b) = match tok_input {
         TokInput::Host(tok_ids) => {
@@ -497,7 +514,24 @@ fn push_target_body(
         let q8_global = is_swa == 0 && use_kv_q8();
         let qk_slot = if q8_global { kslot::QK_NORM_ROPE_KV_Q8 } else { kslot::QK_NORM_ROPE_KV };
         let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
-        if qkvg_sk > 1 {
+        let qk_tree = tree_mode && is_swa != 0;
+        let qk_flags = is_swa | if qk_tree { 2u32 } else { 0u32 };
+        if qk_tree {
+            gpu.push_op(
+                qk_slot,
+                [34, b, 1],
+                &[
+                    scr_va(scratch::Q_ROT),
+                    kv_va,
+                    scr_va(scratch::QKVG),
+                    pack_u32x2(base_pos, qk_flags),
+                    pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
+                    pack_u32x2(RMS_NORM_EPS.to_bits(), qkvg_sk),
+                    if qkvg_sk > 1 { (b * qkvg_dim) as u64 } else { 0u64 },
+                    scr_va(scratch::DF_TREE_DEPTH),
+                ],
+            )?;
+        } else if qkvg_sk > 1 {
             gpu.push_op(
                 qk_slot,
                 [34, b, 1],
@@ -593,20 +627,39 @@ fn push_target_body(
                 } else {
                     1u32
                 };
+                let m16_flags = is_swa | 2u32 | if tree_mode { 4u32 } else { 0u32 };
                 if gqa_m16_splits > 1 {
-                    gpu.push_op(
-                        m16_slot,
-                        [32, 1, gqa_m16_splits],
-                        &[
-                            scr_va(scratch::GATE_UP),
-                            scr_va(scratch::Q_ROT),
-                            kv_va,
-                            scr_va(scratch::QKVG),
-                            pack_u32x2(base_pos, is_swa | 2),
-                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
-                            pack_u32x2(b, gqa_m16_splits),
-                        ],
-                    )?;
+                    if tree_mode {
+                        gpu.push_op(
+                            m16_slot,
+                            [32, 1, gqa_m16_splits],
+                            &[
+                                scr_va(scratch::GATE_UP),
+                                scr_va(scratch::Q_ROT),
+                                kv_va,
+                                scr_va(scratch::QKVG),
+                                pack_u32x2(base_pos, m16_flags),
+                                pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
+                                pack_u32x2(b, gqa_m16_splits),
+                                scr_va(scratch::DF_TREE_ANC_MASK),
+                                scr_va(scratch::DF_TREE_DEPTH),
+                            ],
+                        )?;
+                    } else {
+                        gpu.push_op(
+                            m16_slot,
+                            [32, 1, gqa_m16_splits],
+                            &[
+                                scr_va(scratch::GATE_UP),
+                                scr_va(scratch::Q_ROT),
+                                kv_va,
+                                scr_va(scratch::QKVG),
+                                pack_u32x2(base_pos, m16_flags),
+                                pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
+                                pack_u32x2(b, gqa_m16_splits),
+                            ],
+                        )?;
+                    }
                     gpu.push_op(
                         kslot::GQA_REDUCE_GATE,
                         [4, b, 1],
@@ -615,6 +668,22 @@ fn push_target_body(
                             scr_va(scratch::GATE_UP),
                             scr_va(scratch::QKVG),
                             pack_u32x2(gqa_m16_splits | (1u32 << 31), b),
+                        ],
+                    )?;
+                } else if tree_mode {
+                    gpu.push_op(
+                        m16_slot,
+                        [32, ceil_div(b, 16), 1],
+                        &[
+                            scr_va(scratch::X_F16),
+                            scr_va(scratch::Q_ROT),
+                            kv_va,
+                            scr_va(scratch::QKVG),
+                            pack_u32x2(base_pos, m16_flags),
+                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            b as u64,
+                            scr_va(scratch::DF_TREE_ANC_MASK),
+                            scr_va(scratch::DF_TREE_DEPTH),
                         ],
                     )?;
                 } else {
@@ -626,7 +695,7 @@ fn push_target_body(
                             scr_va(scratch::Q_ROT),
                             kv_va,
                             scr_va(scratch::QKVG),
-                            pack_u32x2(base_pos, is_swa | 2),
+                            pack_u32x2(base_pos, m16_flags),
                             pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                             b as u64,
                         ],
@@ -1066,6 +1135,7 @@ pub(crate) fn df_commit_taps_batch(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_lm_head_m16_sample(
     gpu: &mut GpuExec<'_>,
     out_vals_va: u64,
@@ -1078,13 +1148,14 @@ pub(crate) fn push_lm_head_m16_sample(
     sampling: SamplingConfig,
     rng_seed: u64,
     base_pos: u32,
+    tree_depth_va: u64,
 ) -> Result<(), CcsError> {
     let tok_counts_va = if sampling.has_penalties() {
         scr_va(ACTIVE_TOKEN_COUNTS_OFF.load(Ordering::Relaxed))
     } else {
         0u64
     };
-    push_lm_head_m16_sample_at(
+    push_lm_head_m16_sample_ex(
         gpu,
         out_vals_va,
         out_ids_va,
@@ -1099,6 +1170,7 @@ pub(crate) fn push_lm_head_m16_sample(
         sampling,
         rng_seed,
         base_pos,
+        tree_depth_va,
         false,
     )
 }
@@ -1121,12 +1193,52 @@ pub(crate) fn push_lm_head_m16_sample_at(
     base_pos: u32,
     no_barrier: bool,
 ) -> Result<(), CcsError> {
+    push_lm_head_m16_sample_ex(
+        gpu,
+        out_vals_va,
+        out_ids_va,
+        part_vals_va,
+        part_ids_va,
+        tok_counts_va,
+        lm_grid,
+        b,
+        out_mult,
+        softcap,
+        inv_temp,
+        sampling,
+        rng_seed,
+        base_pos,
+        0u64,
+        no_barrier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_lm_head_m16_sample_ex(
+    gpu: &mut GpuExec<'_>,
+    out_vals_va: u64,
+    out_ids_va: u64,
+    part_vals_va: u64,
+    part_ids_va: u64,
+    tok_counts_va: u64,
+    lm_grid: u32,
+    b: u32,
+    out_mult: f32,
+    softcap: f32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    rng_seed: u64,
+    base_pos: u32,
+    tree_depth_va: u64,
+    no_barrier: bool,
+) -> Result<(), CcsError> {
+    let mode = 2u32 | if tree_depth_va != 0 { 1u32 << 31 } else { 0u32 };
     let desc = [
         out_vals_va,
         out_ids_va,
         part_vals_va,
         part_ids_va,
-        pack_u32x2(lm_grid, 2), // mode 2: exact global top-64 + top_k/min_p/top_p + penalties + Gumbel-max
+        pack_u32x2(lm_grid, mode),
         pack_u32x2(out_mult.to_bits(), softcap.to_bits()),
         pack_u32x2(inv_temp.to_bits(), sampling.top_k),
         pack_u32x2(sampling.top_p.to_bits(), sampling.min_p.to_bits()),
@@ -1137,11 +1249,13 @@ pub(crate) fn push_lm_head_m16_sample_at(
         tok_counts_va,
         rng_seed,
         base_pos as u64,
+        tree_depth_va,
     ];
+    let slice = if tree_depth_va != 0 { &desc[..13] } else { &desc[..12] };
     if no_barrier {
-        gpu.push_op_nobarrier(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], &desc)
+        gpu.push_op_nobarrier(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], slice)
     } else {
-        gpu.push_op(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], &desc)
+        gpu.push_op(kslot::LM_HEAD_M16_REDUCE, [b, 1, 1], slice)
     }
 }
 
@@ -1384,7 +1498,7 @@ pub fn forward_chunk(
     }
 
     let do_df = commit_df && has_dflash2(hdr);
-    push_target_body(gpu, hdr, TokInput::Host(tok_ids), base_pos, max_seq_len, sample_last, do_df, false)?;
+    push_target_body(gpu, hdr, TokInput::Host(tok_ids), base_pos, max_seq_len, sample_last, do_df, false, false)?;
 
     if do_df {
         df_commit_taps(gpu, hdr, b, base_pos)?;
@@ -1429,6 +1543,7 @@ pub fn forward_chunk(
             sampling,
             rng_seed,
             base_pos + b - 1,
+            0u64,
         )?;
     } else {
         gpu.push_op(
@@ -1470,6 +1585,7 @@ pub fn forward_chunk(
 
 /// Queue the 5-layer DFlash-2 drafter + CandidateSelector into `gpu` (ZERO `F32_TO_F16` launches,
 /// ZERO `gpu.flush()` — writes `DF_DRAFT_IDS` in VRAM for immediate consumption by `push_target_body`!).
+#[allow(clippy::too_many_arguments)]
 fn push_df_draft_b16(
     gpu: &mut GpuExec<'_>,
     hdr: &GlimmerHeader,
@@ -1479,6 +1595,7 @@ fn push_df_draft_b16(
     inv_temp: f32,
     sampling: SamplingConfig,
     rng_seed: u64,
+    tree_size: Option<u32>,
 ) -> Result<(), CcsError> {
     let dfh = &hdr.dflash2;
     let h = HIDDEN_SIZE as u32;
@@ -1528,18 +1645,33 @@ fn push_df_draft_b16(
             1u64, // mode 1 = RAW unary top-16
         ],
     )?;
-    push_df_selector_tail(
-        gpu,
-        dfh,
-        anchor_tok,
-        DF_ZE_OUT_MULT,
-        0.0,
-        inv_temp,
-        sampling,
-        rng_seed,
-        seq_pos,
-        lm_grid,
-    )
+    if let Some(ts) = tree_size {
+        push_df_tree_tail(
+            gpu,
+            dfh,
+            anchor_tok,
+            ts,
+            DF_ZE_OUT_MULT,
+            inv_temp,
+            sampling,
+            rng_seed,
+            seq_pos,
+            lm_grid,
+        )
+    } else {
+        push_df_selector_tail(
+            gpu,
+            dfh,
+            anchor_tok,
+            DF_ZE_OUT_MULT,
+            0.0,
+            inv_temp,
+            sampling,
+            rng_seed,
+            seq_pos,
+            lm_grid,
+        )
+    }
 }
 
 pub(crate) fn bench_df2_layer0_ops(
@@ -2336,6 +2468,177 @@ pub(crate) fn push_df_selector_tail_at(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_df_tree_from_cands(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    anchor_tok: u32,
+    n_drafts: u32,
+    tree_size: u32,
+    x_f16_va: u64,
+    out_mult: f32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    rng_seed: u64,
+    base_pos: u32,
+) -> Result<(), CcsError> {
+    let h = HIDDEN_SIZE as u32;
+    let rank = dfh.selector_rank;
+    gpu.push_op(
+        kslot::DF_HIDDEN_PROJ,
+        [ceil_div(rank, 2), 1, 1],
+        &[
+            scr_va(scratch::DF_SEL_H),
+            x_f16_va,
+            wt_va(dfh.sel_hidden_proj),
+            pack_u32x2(n_drafts, h),
+            rank as u64,
+        ],
+    )?;
+    gpu.push_op(
+        kslot::DF_PAIR_SCORES,
+        [n_drafts, 16, 1],
+        &[
+            scr_va(scratch::DF_PAIR_SCORES),
+            scr_va(scratch::DF_CAND_VALS),
+            scr_va(scratch::DF_CAND_IDS),
+            scr_va(scratch::DF_SEL_H),
+            wt_va(dfh.sel_pred_codebook),
+            wt_va(dfh.sel_succ_codebook),
+            pack_u32x2(anchor_tok, n_drafts),
+            rank as u64,
+        ],
+    )?;
+    let eff_slots = (tree_size.saturating_sub(1)).min(n_drafts);
+    gpu.push_op(
+        kslot::DF_TREE_BUILD,
+        [1, 1, 1],
+        &[
+            scr_va(scratch::DF_DRAFT_IDS),
+            scr_va(scratch::DF_TREE_PARENT),
+            scr_va(scratch::DF_TREE_DEPTH),
+            scr_va(scratch::DF_TREE_ANC_MASK),
+            scr_va(scratch::DF_PAIR_SCORES),
+            scr_va(scratch::DF_CAND_IDS),
+            pack_u32x2(anchor_tok, eff_slots),
+            pack_u32x2(tree_size, out_mult.to_bits()),
+            pack_u32x2(inv_temp.to_bits(), sampling.top_k),
+            rng_seed,
+            base_pos as u64,
+            pack_u32x2(sampling.top_p.to_bits(), sampling.min_p.to_bits()),
+        ],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_df_tree_tail(
+    gpu: &mut GpuExec<'_>,
+    dfh: &glimmer_proto::GlimmerDFlash2Offsets,
+    anchor_tok: u32,
+    tree_size: u32,
+    out_mult: f32,
+    inv_temp: f32,
+    sampling: SamplingConfig,
+    rng_seed: u64,
+    base_pos: u32,
+    lm_grid: u32,
+) -> Result<(), CcsError> {
+    let n_drafts = DF_NUM_DRAFTS as u32;
+    gpu.push_op(
+        kslot::LM_HEAD_M16_REDUCE,
+        [n_drafts, 1, 1],
+        &[
+            scr_va(scratch::DF_CAND_VALS),
+            scr_va(scratch::DF_CAND_IDS),
+            scr_va(scratch::DF_LM_PART_VALS),
+            scr_va(scratch::DF_LM_PART_IDS),
+            pack_u32x2(lm_grid, 1),
+        ],
+    )?;
+    push_df_tree_from_cands(
+        gpu,
+        dfh,
+        anchor_tok,
+        n_drafts,
+        tree_size,
+        scr_va(scratch::X_F16),
+        out_mult,
+        inv_temp,
+        sampling,
+        rng_seed,
+        base_pos,
+    )
+}
+
+/// Walk the accepted path in a Verify-16 tree (`parent[c] < c`) and return `(acc, emitted, acc_nodes, need_compact)`.
+pub(crate) fn walk_accepted_tree_path(
+    tree_tok: &[u32; DF_BLOCK_SIZE],
+    tree_parent: &[u32; DF_BLOCK_SIZE],
+    target_toks: &[u32; DF_BLOCK_SIZE],
+    b_ver: usize,
+    cap: usize,
+) -> (usize, [u32; DF_BLOCK_SIZE], [u32; DF_BLOCK_SIZE], bool) {
+    let mut emitted = [0u32; DF_BLOCK_SIZE];
+    let mut acc_nodes = [0u32; DF_BLOCK_SIZE];
+    emitted[0] = target_toks[0];
+    acc_nodes[0] = 0;
+    let mut acc = 1usize;
+    let mut cur = 0u32;
+    while acc < cap {
+        let want = target_toks[cur as usize];
+        let mut found = None;
+        for c in (cur as usize + 1)..b_ver {
+            if tree_parent[c] == cur && tree_tok[c] == want {
+                found = Some(c as u32);
+                break;
+            }
+        }
+        if let Some(child) = found {
+            acc_nodes[acc] = child;
+            emitted[acc] = target_toks[child as usize];
+            cur = child;
+            acc += 1;
+        } else {
+            break;
+        }
+    }
+    let need_compact = (0..acc).any(|k| acc_nodes[k] as usize != k);
+    (acc, emitted, acc_nodes, need_compact)
+}
+
+/// Queue 1-dispatch GPU compaction of accepted non-spine tree KV rows (all 39 SWA + 13 Global layers)
+/// and optionally `DF_TAPS` (`compact_taps = !is_eos`) into contiguous `[base_pos .. base_pos + acc)`.
+pub(crate) fn push_tree_kv_compact(
+    gpu: &mut GpuExec<'_>,
+    acc_nodes: &[u32; DF_BLOCK_SIZE],
+    acc: usize,
+    base_pos: u32,
+    max_seq_len: u32,
+    compact_taps: bool,
+) -> Result<(), CcsError> {
+    let mut map_bytes = [0u8; DF_BLOCK_SIZE * 4];
+    for i in 0..acc {
+        map_bytes[i * 4..i * 4 + 4].copy_from_slice(&acc_nodes[i].to_le_bytes());
+    }
+    gpu.rt
+        .write_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_TREE_ACC_MAP, &map_bytes[..acc * 4])?;
+    let grid_x = if compact_taps { 57u32 } else { 52u32 };
+    let taps_va = if compact_taps { scr_va(scratch::DF_TAPS) } else { 0u64 };
+    gpu.push_op(
+        kslot::TREE_KV_COMPACT,
+        [grid_x, 1, 1],
+        &[
+            ACTIVE_KV_BASE_VA.load(Ordering::Relaxed),
+            taps_va,
+            scr_va(scratch::DF_TREE_ACC_MAP),
+            pack_u32x2(base_pos, acc as u32),
+            pack_u32x2(max_seq_len, if use_kv_q8() { 1u32 } else { 0u32 }),
+            SWA_KV_BYTES + DF_KV_RING_BYTES,
+        ],
+    )
+}
+
 /// Run a full DFlash-2 `B=16` speculative step in ONE GPU sync:
 /// (optional queued prev commit) -> draft 15 tokens -> verify 16 tokens in target reading `DF_DRAFT_IDS`
 /// directly on GPU -> ONE `gpu.flush()` -> accept exact lossless prefix -> queue `df_commit_taps` for
@@ -2376,8 +2679,19 @@ pub fn speculative_step(
         return Ok((1, out));
     }
 
-    // 1. Draft 15 speculative tokens via DFlash-2 + CandidateSelector with Zero-Entropy coupled Gumbel-Max!
-    push_df_draft_b16(gpu, hdr, anchor_tok, seq_pos, ctx_len, inv_temp, sampling, rng_seed)?;
+    // 1. Draft up to 15 speculative tokens via Verify-16 ZE+PASTree tree (or chain when b_ver < 3).
+    let use_tree = b_ver >= 3 && use_tree_draft();
+    push_df_draft_b16(
+        gpu,
+        hdr,
+        anchor_tok,
+        seq_pos,
+        ctx_len,
+        inv_temp,
+        sampling,
+        rng_seed,
+        if use_tree { Some(b_ver as u32) } else { None },
+    )?;
 
     // 2. Verify all `b_ver` (16) tokens in ONE batched target forward pass reading `DF_DRAFT_IDS` directly on GPU!
     push_target_body(
@@ -2392,6 +2706,7 @@ pub fn speculative_step(
         true,
         true,
         true,
+        use_tree,
     )?;
 
     // 3. Batched full-vocab target LM head over all `b_ver` (16) rows in ONE GDDR6 pass (reads X_F16 directly!).
@@ -2428,6 +2743,7 @@ pub fn speculative_step(
             sampling,
             rng_seed,
             seq_pos,
+            if use_tree { scr_va(scratch::DF_TREE_DEPTH) } else { 0u64 },
         )?;
     } else {
         gpu.push_op(
@@ -2484,18 +2800,44 @@ pub fn speculative_step(
         ]);
     }
 
-    // 4. Lossless prefix acceptance (`1..=min(b_ver, max_emit)`):
+    // 4. Lossless prefix / tree-path acceptance (`1..=min(b_ver, max_emit)`):
     let cap = b_ver.min(max_emit);
-    let mut emitted = [0u32; DF_BLOCK_SIZE];
-    emitted[0] = target_toks[0];
-    let mut acc = 1usize;
-    while acc < cap && target_toks[acc - 1] == draft_ids[acc] {
-        emitted[acc] = target_toks[acc];
-        acc += 1;
-    }
+    let (acc, emitted, acc_nodes, need_compact) = if use_tree {
+        let mut raw_par = [0u8; DF_BLOCK_SIZE * 4];
+        gpu.rt
+            .read_vram_bytes(VRAM_SCRATCH_BASE + scratch::DF_TREE_PARENT, &mut raw_par[..b_ver * 4])?;
+        let mut tree_parent = [0u32; DF_BLOCK_SIZE];
+        for i in 0..b_ver {
+            tree_parent[i] = u32::from_le_bytes([
+                raw_par[i * 4],
+                raw_par[i * 4 + 1],
+                raw_par[i * 4 + 2],
+                raw_par[i * 4 + 3],
+            ]);
+        }
+        walk_accepted_tree_path(&draft_ids, &tree_parent, &target_toks, b_ver, cap)
+    } else {
+        let mut em = [0u32; DF_BLOCK_SIZE];
+        em[0] = target_toks[0];
+        let mut a = 1usize;
+        while a < cap && target_toks[a - 1] == draft_ids[a] {
+            em[a] = target_toks[a];
+            a += 1;
+        }
+        (a, em, [0u32; DF_BLOCK_SIZE], false)
+    };
+    let last_tok = emitted[acc - 1];
+    let is_eos = last_tok == glimmer_proto::EOS_TOKEN_ID
+        || last_tok == glimmer_proto::EOT_TOKEN_ID
+        || last_tok == glimmer_proto::EOM_TOKEN_ID;
 
-    // 5. Queue accepted tap commit into the command ring (executes seamlessly ahead of the next step!).
-    df_commit_taps(gpu, hdr, acc as u32, seq_pos)?;
+    // 5. Queue optional 1-dispatch tree KV+tap compaction and accepted tap commit!
+    if need_compact {
+        push_tree_kv_compact(gpu, &acc_nodes, acc, seq_pos, max_seq_len, !is_eos)?;
+    }
+    if !is_eos {
+        df_commit_taps(gpu, hdr, acc as u32, seq_pos)?;
+    }
 
     Ok((acc, emitted))
 }
@@ -3224,7 +3566,7 @@ pub fn bench_breakdown(
         })?;
         // Single-shot timing of full DFlash-2 draft + commit stages.
         let t_df = time::now_us();
-        push_df_draft_b16(gpu, hdr, 1, 128, 128, 0.0, SamplingConfig::GREEDY, 1)?;
+        push_df_draft_b16(gpu, hdr, 1, 128, 128, 0.0, SamplingConfig::GREEDY, 1, None)?;
         gpu.flush()?;
         let df_us = time::now_us().saturating_sub(t_df);
         let t_cm = time::now_us();

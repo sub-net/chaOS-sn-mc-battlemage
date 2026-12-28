@@ -44,7 +44,9 @@ __kernel void gl_lm_head_m16_reduce(
     __global const float *part_vals = (__global const float *)desc[2];
     __global const uint *part_ids   = (__global const uint *)desc[3];
     uint grid_x                     = (uint)(desc[4] & 0xFFFFFFFFul);
-    uint mode                       = (uint)(desc[4] >> 32);
+    uint mode_raw                   = (uint)(desc[4] >> 32);
+    uint has_tree_depth             = (mode_raw >> 31) & 1u;
+    uint mode                       = mode_raw & 0x7FFFFFFFu;
 
     uint s    = get_group_id(0);
     uint lane = get_sub_group_local_id();
@@ -204,7 +206,8 @@ __kernel void gl_lm_head_m16_reduce(
         float min_thresh = (min_p > 0.0f) ? (min_p * p0) : 0.0f;
         float top_p_eff  = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
 
-        ulong rseed = base_seed ^ ((base_pos + (ulong)s) * 0x517CC1B727220A95ul);
+        ulong pos_off = (has_tree_depth != 0u) ? (ulong)((__global const uint *)desc[12])[s] : (ulong)s;
+        ulong rseed = base_seed ^ ((base_pos + pos_off) * 0x517CC1B727220A95ul);
         float best_g = -1.0e30f;
         uint  best_i = s_i[0];
         float best_l = s_v[0];

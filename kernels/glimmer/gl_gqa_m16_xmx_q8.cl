@@ -42,6 +42,8 @@ __kernel void gl_gqa_m16_xmx_q8(
     uint n_splits                   = (n_splits_raw > 1u) ? n_splits_raw : 1u;
 
     uint out_is_f16 = (flags >> 1) & 1u;
+    uint is_tree    = (flags >> 2) & 1u;
+    __global const uint *tree_anc = (is_tree != 0u) ? (__global const uint *)desc[7] : 0;
     __global const float *kv_scales = (__global const float *)(kv_data + (ulong)max_seq_len * 512ul);
 
     uint qh   = get_group_id(0);          // 0..31
@@ -127,6 +129,8 @@ __kernel void gl_gqa_m16_xmx_q8(
 
     uint qpos_a = base_pos + r0 + r_a;
     uint qpos_b = base_pos + r0 + r_b;
+    uint anc_a  = (is_tree != 0u && r_a < m_blk) ? tree_anc[r_a] : 0u;
+    uint anc_b  = (is_tree != 0u && r_b < m_blk) ? tree_anc[r_b] : 0u;
 
     float m_a = -1.0e30f, l_a = 0.0f;
     float m_b = -1.0e30f, l_b = 0.0f;
@@ -218,7 +222,18 @@ __kernel void gl_gqa_m16_xmx_q8(
             uint o_a = r_a * 16u + lane;
             int acc_i = s_red_i[o_a] + s_red_i[256u + o_a] + s_red_i[512u + o_a] + s_red_i[768u + o_a];
             float sc = (float)acc_i * (qsc_a * ksc_t);
-            bool valid = (r_a < m_blk) && (t_col <= qpos_a);
+            bool valid;
+            if (is_tree != 0u) {
+                if (r_a >= m_blk || t_col >= max_end_t) {
+                    valid = false;
+                } else if (t_col < base_pos) {
+                    valid = true;
+                } else {
+                    valid = ((anc_a >> (t_col - base_pos)) & 1u) != 0u;
+                }
+            } else {
+                valid = (r_a < m_blk) && (t_col <= qpos_a);
+            }
             sc = valid ? sc : -1.0e30f;
             float tmax = sub_group_reduce_max(sc);
             float corr = 1.0f;
@@ -237,7 +252,18 @@ __kernel void gl_gqa_m16_xmx_q8(
             uint o_b = r_b * 16u + lane;
             int acc_i = s_red_i[o_b] + s_red_i[256u + o_b] + s_red_i[512u + o_b] + s_red_i[768u + o_b];
             float sc = (float)acc_i * (qsc_b * ksc_t);
-            bool valid = (r_b < m_blk) && (t_col <= qpos_b);
+            bool valid;
+            if (is_tree != 0u) {
+                if (r_b >= m_blk || t_col >= max_end_t) {
+                    valid = false;
+                } else if (t_col < base_pos) {
+                    valid = true;
+                } else {
+                    valid = ((anc_b >> (t_col - base_pos)) & 1u) != 0u;
+                }
+            } else {
+                valid = (r_b < m_blk) && (t_col <= qpos_b);
+            }
             sc = valid ? sc : -1.0e30f;
             float tmax = sub_group_reduce_max(sc);
             float corr = 1.0f;

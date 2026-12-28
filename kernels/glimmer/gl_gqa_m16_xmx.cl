@@ -44,6 +44,9 @@ __kernel void gl_gqa_m16_xmx(
 
     uint is_swa     = flags & 1u;
     uint out_is_f16 = (flags >> 1) & 1u;
+    uint is_tree    = (flags >> 2) & 1u;
+    __global const uint *tree_anc   = (is_tree != 0u) ? (__global const uint *)desc[7] : 0;
+    __global const uint *tree_depth = (is_tree != 0u) ? (__global const uint *)desc[8] : 0;
 
     uint qh   = get_group_id(0);          // 0..31
     uint r0   = get_group_id(1) * 16u;    // 0, 16, ...
@@ -81,8 +84,10 @@ __kernel void gl_gqa_m16_xmx(
 
     uint r_a = sg * 2u;
     uint r_b = r_a + 1u;
-    uint qpos_a = base_pos + r0 + r_a;
-    uint qpos_b = base_pos + r0 + r_b;
+    uint qpos_a = (is_tree != 0u && r_a < m_blk) ? (base_pos + tree_depth[r_a]) : (base_pos + r0 + r_a);
+    uint qpos_b = (is_tree != 0u && r_b < m_blk) ? (base_pos + tree_depth[r_b]) : (base_pos + r0 + r_b);
+    uint anc_a  = (is_tree != 0u && r_a < m_blk) ? tree_anc[r_a] : 0u;
+    uint anc_b  = (is_tree != 0u && r_b < m_blk) ? tree_anc[r_b] : 0u;
     uint rstart_a = (is_swa != 0u && qpos_a >= swa_window) ? (qpos_a - swa_window + 1u) : 0u;
     uint rstart_b = (is_swa != 0u && qpos_b >= swa_window) ? (qpos_b - swa_window + 1u) : 0u;
 
@@ -173,7 +178,18 @@ __kernel void gl_gqa_m16_xmx(
             uint o_a = r_a * 16u + lane;
             float sc = s_red[o_a] + s_red[256u + o_a] + s_red[512u + o_a] + s_red[768u + o_a]
                      + s_red[1024u + o_a] + s_red[1280u + o_a] + s_red[1536u + o_a] + s_red[1792u + o_a];
-            bool valid = (r_a < m_blk) && (t_col >= rstart_a) && (t_col <= qpos_a);
+            bool valid;
+            if (is_tree != 0u) {
+                if (r_a >= m_blk || t_col >= max_end_t) {
+                    valid = false;
+                } else if (t_col < base_pos) {
+                    valid = (t_col >= rstart_a);
+                } else {
+                    valid = ((anc_a >> (t_col - base_pos)) & 1u) != 0u;
+                }
+            } else {
+                valid = (r_a < m_blk) && (t_col >= rstart_a) && (t_col <= qpos_a);
+            }
             sc = valid ? sc : -1.0e30f;
             float tmax = sub_group_reduce_max(sc);
             float corr = 1.0f;
@@ -192,7 +208,18 @@ __kernel void gl_gqa_m16_xmx(
             uint o_b = r_b * 16u + lane;
             float sc = s_red[o_b] + s_red[256u + o_b] + s_red[512u + o_b] + s_red[768u + o_b]
                      + s_red[1024u + o_b] + s_red[1280u + o_b] + s_red[1536u + o_b] + s_red[1792u + o_b];
-            bool valid = (r_b < m_blk) && (t_col >= rstart_b) && (t_col <= qpos_b);
+            bool valid;
+            if (is_tree != 0u) {
+                if (r_b >= m_blk || t_col >= max_end_t) {
+                    valid = false;
+                } else if (t_col < base_pos) {
+                    valid = (t_col >= rstart_b);
+                } else {
+                    valid = ((anc_b >> (t_col - base_pos)) & 1u) != 0u;
+                }
+            } else {
+                valid = (r_b < m_blk) && (t_col >= rstart_b) && (t_col <= qpos_b);
+            }
             sc = valid ? sc : -1.0e30f;
             float tmax = sub_group_reduce_max(sc);
             float corr = 1.0f;
