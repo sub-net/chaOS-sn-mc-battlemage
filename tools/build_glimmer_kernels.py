@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and verify all 12 Muse-Glimmer 1.5 Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL kernels
+"""Compile and verify all 79 Muse-Glimmer 1.5 Xe2-HPG (`bmg_g21` / `bmg_g31`) OpenCL kernels
 via `ocloc` with the hard ZEBin v1.73 zero-spill, exact GRF, <=32 B inline payload, single-.text,
 and zero-implicit-args gate.
 
@@ -61,7 +61,7 @@ KERNELS: list[tuple[str, str, int, bool]] = [
     ("gl_nvfp4_prefill_gate_up_swiglu", LARGE_GRF_OPTS, 256, True),
 ]
 
-# 29 GSQ-RCO (`CHGL3RCO`) kernels: (out_name, src_stem, extra_opts, exp_grf, exp_dpas)
+# 46 GSQ-RCO (`CHGL3RCO`) kernels: (out_name, src_stem, extra_opts, exp_grf, exp_dpas)
 RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
     ("gl_embed_bf16", "gl_embed_bf16", BASE_OPTS, 128, False),
     *[
@@ -236,8 +236,8 @@ def main() -> int:
         help="ocloc target device (default: bmg_g31; use bmg_g21 for Arc Pro B60)",
     )
     ap.add_argument("--out-dir", required=True, help="Output directory for verified ZEBin .bin files")
-    ap.add_argument("--rco-only", action="store_true", help="Compile only the 29 GSQ-RCO GGML kernels")
-    ap.add_argument("--nvfp4-only", action="store_true", help="Compile only the 32 NVFP4 kernels")
+    ap.add_argument("--rco-only", action="store_true", help="Compile only the 46 GSQ-RCO GGML + Q2-LM kernels")
+    ap.add_argument("--nvfp4-only", action="store_true", help="Compile only the 33 NVFP4 + shared attention kernels")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
