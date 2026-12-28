@@ -200,41 +200,37 @@ __kernel void gl_nvfp4_prefill_gate_up_swiglu(
 
     __attribute__((opencl_unroll_hint(1)))
     for (uint k64 = 0u; k64 < k64_tot; ++k64) {
-        uint4 w0 = pw0, w1 = pw1, w2 = pw2, w3 = pw3;
-        ulong off1 = (ulong)(k64 * 128u + 64u);
-        pw0 = intel_sub_group_block_read4(wt0 + off1);
-        pw1 = intel_sub_group_block_read4(wt1 + off1);
-        pw2 = intel_sub_group_block_read4(wt2 + off1);
-        pw3 = intel_sub_group_block_read4(wt3 + off1);
-
-        int kx0 = (int)(k64 << 6);
-        COMPUTE_K32(kx0, w0, w1, w2, w3,
-            sc0 & 0x7Fu, (sc0 >> 8) & 0x7Fu,
-            sc1 & 0x7Fu, (sc1 >> 8) & 0x7Fu,
-            sc2 & 0x7Fu, (sc2 >> 8) & 0x7Fu,
-            sc3 & 0x7Fu, (sc3 >> 8) & 0x7Fu);
-
-        w0 = pw0; w1 = pw1; w2 = pw2; w3 = pw3;
         uint cur_sc0 = sc0, cur_sc1 = sc1, cur_sc2 = sc2, cur_sc3 = sc3;
-        if (k64 + 1u < k64_tot) {
-            uint nk = k64 + 1u;
-            ulong noff = (ulong)(nk * 128u);
-            ulong nsoff = (ulong)(nk * 16u);
-            pw0 = intel_sub_group_block_read4(wt0 + noff);
-            pw1 = intel_sub_group_block_read4(wt1 + noff);
-            pw2 = intel_sub_group_block_read4(wt2 + noff);
-            pw3 = intel_sub_group_block_read4(wt3 + noff);
-            sc0 = intel_sub_group_block_read(st0 + nsoff);
-            sc1 = intel_sub_group_block_read(st1 + nsoff);
-            sc2 = intel_sub_group_block_read(st2 + nsoff);
-            sc3 = intel_sub_group_block_read(st3 + nsoff);
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            uint4 w0 = pw0, w1 = pw1, w2 = pw2, w3 = pw3;
+            if (sub == 0u) {
+                ulong off1 = (ulong)(k64 * 128u + 64u);
+                pw0 = intel_sub_group_block_read4(wt0 + off1);
+                pw1 = intel_sub_group_block_read4(wt1 + off1);
+                pw2 = intel_sub_group_block_read4(wt2 + off1);
+                pw3 = intel_sub_group_block_read4(wt3 + off1);
+            } else if (k64 + 1u < k64_tot) {
+                uint nk = k64 + 1u;
+                ulong noff = (ulong)(nk * 128u);
+                ulong nsoff = (ulong)(nk * 16u);
+                pw0 = intel_sub_group_block_read4(wt0 + noff);
+                pw1 = intel_sub_group_block_read4(wt1 + noff);
+                pw2 = intel_sub_group_block_read4(wt2 + noff);
+                pw3 = intel_sub_group_block_read4(wt3 + noff);
+                sc0 = intel_sub_group_block_read(st0 + nsoff);
+                sc1 = intel_sub_group_block_read(st1 + nsoff);
+                sc2 = intel_sub_group_block_read(st2 + nsoff);
+                sc3 = intel_sub_group_block_read(st3 + nsoff);
+            }
+            uint sh = sub * 16u;
+            int kx = (int)((k64 << 6) + sub * 32u);
+            COMPUTE_K32(kx, w0, w1, w2, w3,
+                (cur_sc0 >> sh) & 0x7Fu, (cur_sc0 >> (sh + 8u)) & 0x7Fu,
+                (cur_sc1 >> sh) & 0x7Fu, (cur_sc1 >> (sh + 8u)) & 0x7Fu,
+                (cur_sc2 >> sh) & 0x7Fu, (cur_sc2 >> (sh + 8u)) & 0x7Fu,
+                (cur_sc3 >> sh) & 0x7Fu, (cur_sc3 >> (sh + 8u)) & 0x7Fu);
         }
-
-        COMPUTE_K32(kx0 + 32, w0, w1, w2, w3,
-            (cur_sc0 >> 16) & 0x7Fu, (cur_sc0 >> 24) & 0x7Fu,
-            (cur_sc1 >> 16) & 0x7Fu, (cur_sc1 >> 24) & 0x7Fu,
-            (cur_sc2 >> 16) & 0x7Fu, (cur_sc2 >> 24) & 0x7Fu,
-            (cur_sc3 >> 16) & 0x7Fu, (cur_sc3 >> 24) & 0x7Fu);
     }
     #undef COMPUTE_K32
 

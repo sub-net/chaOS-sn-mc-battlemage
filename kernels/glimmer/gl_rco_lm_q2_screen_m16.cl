@@ -90,24 +90,44 @@ __kernel void gl_rco_lm_q2_screen_m16(
         c11 = intel_sub_group_f16_f16_matrix_mad_k16(_x1h, _b1, c11); \
     } while (0)
 
+    __global const uint *wp0_cur = (__global const uint *)wt0;
+    __global const uint *wp1_cur = (__global const uint *)wt1;
+    uint4 dv0 = intel_sub_group_block_read4(wp0_cur);
+    uint4 dv1 = intel_sub_group_block_read4(wp1_cur);
+
     __attribute__((opencl_unroll_hint(1)))
     for (uint nb = 0u; nb < nb_tot; ++nb) {
         int kx_base = (int)(nb << 8);
-        __global const uint *wp0 = (__global const uint *)(wt0 + (ulong)nb * Q2_TILE_BYTES);
-        __global const uint *wp1 = (__global const uint *)(wt1 + (ulong)nb * Q2_TILE_BYTES);
-        uint4 dv0 = intel_sub_group_block_read4(wp0);
-        uint4 dv1 = intel_sub_group_block_read4(wp1);
+        uint2 q0_cur = intel_sub_group_block_read2(wp0_cur + 4u * 16u);
+        uint2 q1_cur = intel_sub_group_block_read2(wp1_cur + 4u * 16u);
+        uint2 q0_nxt = intel_sub_group_block_read2(wp0_cur + 6u * 16u);
+        uint2 q1_nxt = intel_sub_group_block_read2(wp1_cur + 6u * 16u);
+
+        __global const uint *wp0_next = (__global const uint *)(wt0 + (ulong)(nb + 1u) * Q2_TILE_BYTES);
+        __global const uint *wp1_next = (__global const uint *)(wt1 + (ulong)(nb + 1u) * Q2_TILE_BYTES);
+        uint4 dv0_next = dv0, dv1_next = dv1;
 
         __attribute__((opencl_unroll_hint(1)))
         for (uint ib = 0u; ib < 8u; ++ib) {
-            uint2 q0 = intel_sub_group_block_read2(wp0 + (4u + ib * 2u) * 16u);
-            uint2 q1 = intel_sub_group_block_read2(wp1 + (4u + ib * 2u) * 16u);
+            uint2 q0_f = q0_nxt, q1_f = q1_nxt;
+            if (ib + 2u < 8u) {
+                ulong qoff = (ulong)(4u + (ib + 2u) * 2u) * 16ul;
+                q0_f = intel_sub_group_block_read2(wp0_cur + qoff);
+                q1_f = intel_sub_group_block_read2(wp1_cur + qoff);
+            } else if (ib == 6u && nb + 1u < nb_tot) {
+                dv0_next = intel_sub_group_block_read4(wp0_next);
+                dv1_next = intel_sub_group_block_read4(wp1_next);
+            }
             uint d0w = (ib < 4u) ? ((ib < 2u) ? dv0.s0 : dv0.s1) : ((ib < 6u) ? dv0.s2 : dv0.s3);
             uint d1w = (ib < 4u) ? ((ib < 2u) ? dv1.s0 : dv1.s1) : ((ib < 6u) ? dv1.s2 : dv1.s3);
             half dl0 = as_half((ushort)((ib & 1u) ? (d0w >> 16) : (d0w & 0xFFFFu)));
             half dl1 = as_half((ushort)((ib & 1u) ? (d1w >> 16) : (d1w & 0xFFFFu)));
-            DPAS_Q2_SUB(kx_base + (int)(ib * 32u), q0.s0, q0.s1, dl0, q1.s0, q1.s1, dl1);
+            DPAS_Q2_SUB(kx_base + (int)(ib * 32u), q0_cur.s0, q0_cur.s1, dl0, q1_cur.s0, q1_cur.s1, dl1);
+            q0_cur = q0_nxt; q1_cur = q1_nxt;
+            q0_nxt = q0_f;   q1_nxt = q1_f;
         }
+        wp0_cur = wp0_next; wp1_cur = wp1_next;
+        dv0 = dv0_next;     dv1 = dv1_next;
     }
     #undef DPAS_Q2_SUB
 

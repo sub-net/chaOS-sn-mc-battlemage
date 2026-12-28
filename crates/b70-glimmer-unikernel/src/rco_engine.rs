@@ -19,20 +19,21 @@ use crate::engine::{
     push_df_draft_batch_body, push_df_selector_from_cands_at, push_df_selector_tail,
     push_df_selector_tail_at, push_gqa_prefill_m128, push_lm_head_m16_sample,
     push_lm_head_m16_sample_at, repack_dflash2_tile16, scr_va, swa_layer_va, token_counts_va_for,
-    wt_va,
+    use_kv_q8, wt_va,
 };
 use crate::gpu_exec::{GpuExec, ceil_div, pack_u32x2};
 
-static LM_Q2_VA: AtomicU64 = AtomicU64::new(0);
+static LM_Q2_OFF: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-pub fn set_lm_q2_va(va: u64) {
-    LM_Q2_VA.store(va, Ordering::Relaxed);
+pub fn set_lm_q2_off(off: u64) {
+    LM_Q2_OFF.store(off, Ordering::Relaxed);
 }
 
 #[inline]
 fn lm_q2_va() -> u64 {
-    LM_Q2_VA.load(Ordering::Relaxed)
+    let off = LM_Q2_OFF.load(Ordering::Relaxed);
+    if off == 0 { 0 } else { wt_va(off) }
 }
 
 #[inline]
@@ -95,14 +96,14 @@ fn expand_rco_tables_fp16(gpu: &mut GpuExec<'_>, hdr: &RcoHeader) -> Result<(), 
 
 pub fn finalize_rco_weights(gpu: &mut GpuExec<'_>, hdr: &RcoHeader) -> Result<(), CcsError> {
     expand_rco_tables_fp16(gpu, hdr)?;
-    let q2_va = lm_q2_va();
-    if q2_va != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
+    let q2_off = LM_Q2_OFF.load(Ordering::Relaxed);
+    if q2_off != 0 && hdr.lm_head_qtype == rco_qtype::IQ4_XS {
         let h = HIDDEN_SIZE as u32;
         gpu.push_op(
             kslot::RCO_LM_IQ4XS_TO_Q2,
             [ceil_div(hdr.vocab_size, 128), 1, 1],
             &[
-                q2_va,
+                wt_va(q2_off),
                 wt_va(hdr.lm_head_off),
                 pack_u32x2(hdr.vocab_size, h),
             ],
@@ -329,36 +330,39 @@ fn push_rco_target_body(
         push_rco_linear_ex(gpu, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_v, tables_va, b, kv_dim, h, qkvg_sk, q_dim + kv_dim, qkvg_dim, true)?;
         push_rco_linear_ex(gpu, scr_va(scratch::QKVG), scr_va(scratch::X_F16), l.w_gate, tables_va, b, q_dim, h, qkvg_sk, q_dim + 2 * kv_dim, qkvg_dim, false)?;
 
+        let q8_global = is_swa == 0 && use_kv_q8();
+        let qk_slot = if q8_global { kslot::QK_NORM_ROPE_KV_Q8 } else { kslot::QK_NORM_ROPE_KV };
+        let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
         if qkvg_sk > 1 {
             gpu.push_op(
-                kslot::QK_NORM_ROPE_KV,
+                qk_slot,
                 [34, b, 1],
                 &[
                     scr_va(scratch::Q_ROT),
                     kv_va,
                     scr_va(scratch::QKVG),
                     pack_u32x2(base_pos, is_swa),
-                    pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                    pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                     pack_u32x2(RMS_NORM_EPS.to_bits(), qkvg_sk),
                     (b * qkvg_dim) as u64,
                 ],
             )?;
         } else {
             gpu.push_op(
-                kslot::QK_NORM_ROPE_KV,
+                qk_slot,
                 [34, b, 1],
                 &[
                     scr_va(scratch::Q_ROT),
                     kv_va,
                     scr_va(scratch::QKVG),
                     pack_u32x2(base_pos, is_swa),
-                    pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                    pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                     RMS_NORM_EPS.to_bits() as u64,
                 ],
             )?;
         }
 
-        let use_xmx_attn = b >= 3;
+        let use_xmx_attn = b >= 3 || q8_global;
         if b == 1 {
             let eff_len = if is_swa != 0 {
                 (base_pos + 1).min(SWA_WINDOW as u32)
@@ -366,7 +370,7 @@ fn push_rco_target_body(
                 base_pos + 1
             };
             let n_splits = select_gqa_splitk_splits(eff_len, 4, xe_cores).min(32);
-            if n_splits <= 1 {
+            if n_splits <= 1 && !q8_global {
                 gpu.push_op(
                     kslot::GQA_PREFILL,
                     [4, 1, 1],
@@ -380,15 +384,17 @@ fn push_rco_target_body(
                     ],
                 )?;
             } else {
+                let sp = n_splits.max(1);
+                let part_slot = if q8_global { kslot::GQA_SPLITK_PART_Q8 } else { kslot::GQA_SPLITK_PART };
                 gpu.push_op(
-                    kslot::GQA_SPLITK_PART,
-                    [n_splits * 4, 1, 1],
+                    part_slot,
+                    [sp * 4, 1, 1],
                     &[
                         scr_va(scratch::GQA_PART),
                         scr_va(scratch::Q_ROT),
                         kv_va,
                         pack_u32x2(base_pos, is_swa),
-                        pack_u32x2(SWA_WINDOW as u32, n_splits),
+                        pack_u32x2(win_or_seq, sp),
                         QK_ATTN_SCALE_LOG2E.to_bits() as u64,
                     ],
                 )?;
@@ -399,7 +405,7 @@ fn push_rco_target_body(
                         scr_va(scratch::X_F16),
                         scr_va(scratch::GQA_PART),
                         scr_va(scratch::QKVG),
-                        (n_splits | (1u32 << 31)) as u64,
+                        (sp | (1u32 << 31)) as u64,
                     ],
                 )?;
             }
@@ -410,8 +416,9 @@ fn push_rco_target_body(
                 base_pos + b
             };
             if b > 16 && has_gqa_m128_xmx() {
-                push_gqa_prefill_m128(gpu, kv_va, base_pos, b, is_swa, eff_len, xe_cores)?;
+                push_gqa_prefill_m128(gpu, kv_va, base_pos, b, is_swa, max_seq_len, eff_len, xe_cores)?;
             } else {
+                let m16_slot = if q8_global { kslot::GQA_M16_XMX_Q8 } else { kslot::GQA_M16_XMX };
                 let gqa_m16_splits = if b <= 16 && eff_len >= 512 {
                     if xe_cores <= 24 {
                         if eff_len >= 4096 { 10u32 } else { 5u32 }
@@ -425,7 +432,7 @@ fn push_rco_target_body(
                 };
                 if gqa_m16_splits > 1 {
                     gpu.push_op(
-                        kslot::GQA_M16_XMX,
+                        m16_slot,
                         [32, 1, gqa_m16_splits],
                         &[
                             scr_va(scratch::GATE_UP),
@@ -433,7 +440,7 @@ fn push_rco_target_body(
                             kv_va,
                             scr_va(scratch::QKVG),
                             pack_u32x2(base_pos, is_swa | 2),
-                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                             pack_u32x2(b, gqa_m16_splits),
                         ],
                     )?;
@@ -449,7 +456,7 @@ fn push_rco_target_body(
                     )?;
                 } else {
                     gpu.push_op(
-                        kslot::GQA_M16_XMX,
+                        m16_slot,
                         [32, ceil_div(b, 16), 1],
                         &[
                             scr_va(scratch::X_F16),
@@ -457,7 +464,7 @@ fn push_rco_target_body(
                             kv_va,
                             scr_va(scratch::QKVG),
                             pack_u32x2(base_pos, is_swa | 2),
-                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                             b as u64,
                         ],
                     )?;
@@ -993,7 +1000,13 @@ pub fn speculative_step_rco(
         emitted[acc] = target_toks[acc];
         acc += 1;
     }
-    df_commit_taps_dfh(gpu, dfh, acc as u32, seq_pos)?;
+    let last_tok = emitted[acc - 1];
+    let is_eos = last_tok == glimmer_proto::EOS_TOKEN_ID
+        || last_tok == glimmer_proto::EOT_TOKEN_ID
+        || last_tok == glimmer_proto::EOM_TOKEN_ID;
+    if !is_eos {
+        df_commit_taps_dfh(gpu, dfh, acc as u32, seq_pos)?;
+    }
     Ok((acc, emitted))
 }
 
@@ -1415,7 +1428,11 @@ pub fn decode_batch_rco(
         }
         out[ui].acc = acc as u32;
         out[ui].new_pos = p.seq_pos.saturating_add(acc as u32);
-        accs[ui] = acc as u32;
+        let last_tok = out[ui].tokens[acc - 1];
+        let finished = last_tok == glimmer_proto::EOS_TOKEN_ID
+            || last_tok == glimmer_proto::EOT_TOKEN_ID
+            || last_tok == glimmer_proto::EOM_TOKEN_ID;
+        accs[ui] = if finished { 0 } else { acc as u32 };
     }
     if any_df_taps {
         df_commit_taps_batch(gpu, dfh, plans, &accs[..plans.len()], total_b)?;
@@ -1787,6 +1804,68 @@ pub fn bench_breakdown_rco(
     measure(gpu, "rco_m16_post_norm", 6 * 16 * (h as u64) * 4, 1, |g| {
         g.push_op(kslot::POST_ADD_PRE_NORM, [16, 1, 1], &[scr_va(scratch::RES), scr_va(scratch::X_F16), scr_va(scratch::SPLIT_DELTA), wt_va(l.post_attn_norm), wt_va(l.pre_ffn_norm), pack_u32x2(h, 2), pack_u32x2(POST_NORM_EPS.to_bits(), RMS_NORM_EPS.to_bits()), pack_u32x2(6, 16 * h)])
     })?;
+    {
+        let q8 = use_kv_q8();
+        let g_seq = if q8 { glimmer_proto::DEFAULT_MAX_SEQ_LEN_Q8 } else { glimmer_proto::DEFAULT_MAX_SEQ_LEN };
+        let g_kv = global_layer_va(0, g_seq);
+        let row_b = if q8 { glimmer_proto::KV_ROW_BYTES_Q8 as u64 } else { glimmer_proto::KV_ROW_BYTES as u64 };
+        let ctx = 65_536u32;
+        let win_or_seq = if q8 { g_seq } else { SWA_WINDOW as u32 };
+        let sp_b1 = select_gqa_splitk_splits(ctx, 4, gpu.rt.xe_cores()).min(32);
+        let part_slot = if q8 { kslot::GQA_SPLITK_PART_Q8 } else { kslot::GQA_SPLITK_PART };
+        let m16_slot = if q8 { kslot::GQA_M16_XMX_Q8 } else { kslot::GQA_M16_XMX };
+        let tag_b1 = if q8 { "gqa_64k_b1_q8dp4a" } else { "gqa_64k_b1_bf16  " };
+        let tag_m16 = if q8 { "gqa_64k_m16_q8   " } else { "gqa_64k_m16_bf16 " };
+        measure(gpu, tag_b1, (ctx as u64) * row_b, 2 * (ctx as u64) * 32 * 128 * 2, |g| {
+            g.push_op(
+                part_slot,
+                [sp_b1 * 4, 1, 1],
+                &[
+                    scr_va(scratch::GQA_PART),
+                    scr_va(scratch::Q_ROT),
+                    g_kv,
+                    pack_u32x2(ctx - 1, 0),
+                    pack_u32x2(win_or_seq, sp_b1),
+                    QK_ATTN_SCALE_LOG2E.to_bits() as u64,
+                ],
+            )?;
+            g.push_op(
+                kslot::GQA_REDUCE_GATE,
+                [4, 1, 1],
+                &[
+                    scr_va(scratch::X_F16),
+                    scr_va(scratch::GQA_PART),
+                    scr_va(scratch::QKVG),
+                    (sp_b1 | (1u32 << 31)) as u64,
+                ],
+            )
+        })?;
+        measure(gpu, tag_m16, (ctx as u64) * row_b, 32 * (ctx as u64) * 32 * 128 * 2, |g| {
+            g.push_op(
+                m16_slot,
+                [32, 1, 8],
+                &[
+                    scr_va(scratch::GATE_UP),
+                    scr_va(scratch::Q_ROT),
+                    g_kv,
+                    scr_va(scratch::QKVG),
+                    pack_u32x2(ctx - 16, 2),
+                    pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
+                    pack_u32x2(16, 8),
+                ],
+            )?;
+            g.push_op(
+                kslot::GQA_REDUCE_GATE,
+                [4, 16, 1],
+                &[
+                    scr_va(scratch::X_F16),
+                    scr_va(scratch::GATE_UP),
+                    scr_va(scratch::QKVG),
+                    pack_u32x2(8u32 | (1u32 << 31), 16),
+                ],
+            )
+        })?;
+    }
     if has_dflash2_rco(hdr) {
         let dfh = &hdr.dflash2;
         bench_df2_layer0_ops(gpu, dfh)?;

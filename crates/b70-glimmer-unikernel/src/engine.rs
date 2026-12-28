@@ -7,8 +7,10 @@ use chaos::bmg::ccs::CcsError;
 use glimmer_proto::{
     BatchSlotResp, DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_KV_DIM, DF_KV_RING_BYTES,
     DF_KV_RING_LAYER_BYTES, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_QKV_DIM, GATE_UP_DIM,
-    GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, HIDDEN_SIZE,
-    INTERMEDIATE_SIZE, KV_ROW_BYTES, LAYER_KIND_SWA, MAX_KV_SLOTS, MAX_PREFILL_BATCH,
+    GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GPU_VA_WEIGHTS_UC_BASE,
+    GlimmerHeader, HIDDEN_SIZE,
+    INTERMEDIATE_SIZE, KV_ROW_BYTES, KV_ROW_BYTES_Q8, LAYER_KIND_SWA, MAX_KV_SLOTS,
+    MAX_PREFILL_BATCH,
     POST_NORM_EPS, Q_DIM, QK_ATTN_SCALE_LOG2E, QKVG_DIM, RMS_NORM_EPS, ROPE_INV_STEP_500K,
     SWA_KV_BYTES, SWA_RING_SLOTS, SWA_WINDOW, SamplingConfig, VRAM_SCRATCH_BASE, kslot, scratch,
 };
@@ -26,10 +28,28 @@ pub(crate) const fn wt_va(off: u64) -> u64 {
     GPU_VA_WEIGHTS_BASE + off
 }
 
+static USE_UC_WEIGHTS: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+pub fn set_use_uc_weights(enabled: bool) {
+    USE_UC_WEIGHTS.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn wt_uc_va(off: u64) -> u64 {
+    if USE_UC_WEIGHTS.load(Ordering::Relaxed) {
+        GPU_VA_WEIGHTS_UC_BASE + off
+    } else {
+        GPU_VA_WEIGHTS_BASE + off
+    }
+}
+
 static ACTIVE_KV_BASE_VA: AtomicU64 = AtomicU64::new(GPU_VA_KV_BASE);
 static ACTIVE_TOKEN_COUNTS_OFF: AtomicU64 = AtomicU64::new(scratch::TOKEN_COUNTS);
 static SLOT_KV_BYTES_STORED: AtomicU64 = AtomicU64::new(0);
 static HAS_GQA_M128_XMX: AtomicBool = AtomicBool::new(false);
+static HAS_KV_Q8_KERNELS: AtomicBool = AtomicBool::new(false);
+static USE_KV_Q8: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub fn set_has_gqa_m128_xmx(loaded: bool) {
@@ -41,9 +61,39 @@ pub(crate) fn has_gqa_m128_xmx() -> bool {
     HAS_GQA_M128_XMX.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn set_has_kv_q8_kernels(loaded: bool) {
+    HAS_KV_Q8_KERNELS.store(loaded, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn has_kv_q8_kernels() -> bool {
+    HAS_KV_Q8_KERNELS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_use_kv_q8(enabled: bool) {
+    USE_KV_Q8.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn use_kv_q8() -> bool {
+    USE_KV_Q8.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn global_kv_row_bytes() -> u64 {
+    if use_kv_q8() {
+        KV_ROW_BYTES_Q8 as u64
+    } else {
+        KV_ROW_BYTES as u64
+    }
+}
+
 /// Dispatch the `Q_TILE=128, K_TILE=32` pipelined native BF16 XMX GQA prefill kernel
 /// (`b > 16`, `b <= 128`) with core-balanced Split-K (`n_splits=5` on 20-core B60 at `>=4K` ctx
 /// for exact 4-wave balance, `n_splits=2` on 32-core B70 / SWA-2048 for 100% 2-WG/core occupancy).
+/// Routes Global-NoPE layers to `GQA_M128_XMX_Q8` when `bmg_kv_q8=1`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_gqa_prefill_m128(
     gpu: &mut GpuExec<'_>,
@@ -51,9 +101,13 @@ pub(crate) fn push_gqa_prefill_m128(
     base_pos: u32,
     b: u32,
     is_swa: u32,
+    max_seq_len: u32,
     eff_len: u32,
     xe_cores: u32,
 ) -> Result<(), CcsError> {
+    let q8_global = is_swa == 0 && use_kv_q8();
+    let kslot_m128 = if q8_global { kslot::GQA_M128_XMX_Q8 } else { kslot::GQA_M128_XMX };
+    let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
     let m128_splits = if eff_len < 512 {
         1u32
     } else if xe_cores <= 24 {
@@ -63,7 +117,7 @@ pub(crate) fn push_gqa_prefill_m128(
     };
     if m128_splits > 1 {
         gpu.push_op(
-            kslot::GQA_M128_XMX,
+            kslot_m128,
             [32, 1, m128_splits],
             &[
                 scr_va(scratch::GATE_UP),
@@ -71,7 +125,7 @@ pub(crate) fn push_gqa_prefill_m128(
                 kv_va,
                 scr_va(scratch::QKVG),
                 pack_u32x2(base_pos, is_swa | 2),
-                pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                 pack_u32x2(b, m128_splits),
             ],
         )?;
@@ -87,7 +141,7 @@ pub(crate) fn push_gqa_prefill_m128(
         )?;
     } else {
         gpu.push_op(
-            kslot::GQA_M128_XMX,
+            kslot_m128,
             [32, ceil_div(b, 128), 1],
             &[
                 scr_va(scratch::X_F16),
@@ -95,7 +149,7 @@ pub(crate) fn push_gqa_prefill_m128(
                 kv_va,
                 scr_va(scratch::QKVG),
                 pack_u32x2(base_pos, is_swa | 2),
-                pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                 b as u64,
             ],
         )?;
@@ -128,7 +182,7 @@ pub(crate) fn global_layer_va_for(slot_id: usize, global_idx: u32, max_seq_len: 
     slot_kv_base_va(slot_id)
         + SWA_KV_BYTES
         + DF_KV_RING_BYTES
-        + (global_idx as u64) * ((max_seq_len as u64) * (KV_ROW_BYTES as u64))
+        + (global_idx as u64) * ((max_seq_len as u64) * global_kv_row_bytes())
 }
 
 #[inline]
@@ -174,7 +228,7 @@ pub(crate) fn global_layer_va(global_idx: u32, max_seq_len: u32) -> u64 {
     ACTIVE_KV_BASE_VA.load(Ordering::Relaxed)
         + SWA_KV_BYTES
         + DF_KV_RING_BYTES
-        + (global_idx as u64) * ((max_seq_len as u64) * (KV_ROW_BYTES as u64))
+        + (global_idx as u64) * ((max_seq_len as u64) * global_kv_row_bytes())
 }
 
 #[inline]
@@ -211,10 +265,18 @@ fn push_linear_m16_pre(
 ) -> Result<(), CcsError> {
     push_f32_to_f16(gpu, scr_va(scratch::X_F16), x_va, m * k, x_pre)?;
     let w_s2_eff = w_s2 / x_pre;
+    // Live B70 A/B: `PAT_IDX_VRAM_UC` on `w_data` (+ WB `w_scale`) beats WB by -18 us on large
+    // 1-use matrices (`w_down`, `w_gu`, `df.fc`: `n * k >= 64M`), while small matrices (`w_qkv`, `w_o`)
+    // benefit from L2 residency across split-K slices.
+    let data_va = if (n as u64) * (k as u64) >= 64 * 1024 * 1024 {
+        wt_uc_va(w_data_off)
+    } else {
+        wt_va(w_data_off)
+    };
     let desc = [
         out_va,
         scr_va(scratch::X_F16),
-        wt_va(w_data_off),
+        data_va,
         wt_va(w_scale_off),
         pack_u32x2(m, n),
         pack_u32x2(k, w_s2_eff.to_bits()),
@@ -244,7 +306,7 @@ fn push_m16_gate_up_swiglu_f16(
         &[
             out_f16_va,
             x_f16_va,
-            wt_va(w_data_off),
+            wt_uc_va(w_data_off),
             wt_va(w_scale_off),
             pack_u32x2(m, inter),
             pack_u32x2(k, w_s2.to_bits()),
@@ -266,12 +328,17 @@ fn push_linear_f16_sk(
     k: u32,
     split_k: u32,
 ) -> Result<(), CcsError> {
+    let data_va = if (n as u64) * (k as u64) >= 64 * 1024 * 1024 {
+        wt_uc_va(w_data_off)
+    } else {
+        wt_va(w_data_off)
+    };
     if m <= 2 {
         let grid_x = ceil_div(n, 256);
         let desc = [
             out_va,
             x_f16_va,
-            wt_va(w_data_off),
+            data_va,
             wt_va(w_scale_off),
             pack_u32x2(n, k),
             pack_u32x2(w_s2.to_bits(), grid_x),
@@ -282,7 +349,7 @@ fn push_linear_f16_sk(
         let desc = [
             out_va,
             x_f16_va,
-            wt_va(w_data_off),
+            data_va,
             wt_va(w_scale_off),
             pack_u32x2(m, n),
             pack_u32x2(k, w_s2.to_bits()),
@@ -423,30 +490,33 @@ fn push_target_body(
             qkvg_sk,
         )?;
 
+        let q8_global = is_swa == 0 && use_kv_q8();
+        let qk_slot = if q8_global { kslot::QK_NORM_ROPE_KV_Q8 } else { kslot::QK_NORM_ROPE_KV };
+        let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
         if qkvg_sk > 1 {
             gpu.push_op(
-                kslot::QK_NORM_ROPE_KV,
+                qk_slot,
                 [34, b, 1],
                 &[
                     scr_va(scratch::Q_ROT),
                     kv_va,
                     scr_va(scratch::QKVG),
                     pack_u32x2(base_pos, is_swa),
-                    pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                    pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                     pack_u32x2(RMS_NORM_EPS.to_bits(), qkvg_sk),
                     (b * qkvg_dim) as u64,
                 ],
             )?;
         } else {
             gpu.push_op(
-                kslot::QK_NORM_ROPE_KV,
+                qk_slot,
                 [34, b, 1],
                 &[
                     scr_va(scratch::Q_ROT),
                     kv_va,
                     scr_va(scratch::QKVG),
                     pack_u32x2(base_pos, is_swa),
-                    pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                    pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                     RMS_NORM_EPS.to_bits() as u64,
                 ],
             )?;
@@ -459,7 +529,7 @@ fn push_target_body(
                 base_pos + 1
             };
             let n_splits = select_gqa_splitk_splits(eff_len, 32, xe_cores);
-            if n_splits <= 1 {
+            if n_splits <= 1 && !q8_global {
                 gpu.push_op(
                     kslot::GQA_PREFILL,
                     [4, 1, 1],
@@ -473,15 +543,17 @@ fn push_target_body(
                     ],
                 )?;
             } else {
+                let sp = n_splits.max(1);
+                let part_slot = if q8_global { kslot::GQA_SPLITK_PART_Q8 } else { kslot::GQA_SPLITK_PART };
                 gpu.push_op(
-                    kslot::GQA_SPLITK_PART,
-                    [n_splits * 4, 1, 1],
+                    part_slot,
+                    [sp * 4, 1, 1],
                     &[
                         scr_va(scratch::GQA_PART),
                         scr_va(scratch::Q_ROT),
                         kv_va,
                         pack_u32x2(base_pos, is_swa),
-                        pack_u32x2(SWA_WINDOW as u32, n_splits),
+                        pack_u32x2(win_or_seq, sp),
                         QK_ATTN_SCALE_LOG2E.to_bits() as u64,
                     ],
                 )?;
@@ -492,19 +564,20 @@ fn push_target_body(
                         scr_va(scratch::X_F16),
                         scr_va(scratch::GQA_PART),
                         scr_va(scratch::QKVG),
-                        (n_splits | (1u32 << 31)) as u64,
+                        (sp | (1u32 << 31)) as u64,
                     ],
                 )?;
             }
-        } else if use_xmx_attn {
+        } else if use_xmx_attn || q8_global {
             let eff_len = if is_swa != 0 {
                 (base_pos + b).min(SWA_WINDOW as u32)
             } else {
                 base_pos + b
             };
             if b > 16 && has_gqa_m128_xmx() {
-                push_gqa_prefill_m128(gpu, kv_va, base_pos, b, is_swa, eff_len, xe_cores)?;
+                push_gqa_prefill_m128(gpu, kv_va, base_pos, b, is_swa, max_seq_len, eff_len, xe_cores)?;
             } else {
+                let m16_slot = if q8_global { kslot::GQA_M16_XMX_Q8 } else { kslot::GQA_M16_XMX };
                 let gqa_m16_splits = if b <= 16 && eff_len >= 512 {
                     if xe_cores <= 24 {
                         if eff_len >= 4096 { 10u32 } else { 5u32 }
@@ -518,7 +591,7 @@ fn push_target_body(
                 };
                 if gqa_m16_splits > 1 {
                     gpu.push_op(
-                        kslot::GQA_M16_XMX,
+                        m16_slot,
                         [32, 1, gqa_m16_splits],
                         &[
                             scr_va(scratch::GATE_UP),
@@ -526,7 +599,7 @@ fn push_target_body(
                             kv_va,
                             scr_va(scratch::QKVG),
                             pack_u32x2(base_pos, is_swa | 2),
-                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                             pack_u32x2(b, gqa_m16_splits),
                         ],
                     )?;
@@ -542,7 +615,7 @@ fn push_target_body(
                     )?;
                 } else {
                     gpu.push_op(
-                        kslot::GQA_M16_XMX,
+                        m16_slot,
                         [32, ceil_div(b, 16), 1],
                         &[
                             scr_va(scratch::X_F16),
@@ -550,7 +623,7 @@ fn push_target_body(
                             kv_va,
                             scr_va(scratch::QKVG),
                             pack_u32x2(base_pos, is_swa | 2),
-                            pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                            pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                             b as u64,
                         ],
                     )?;
@@ -1093,6 +1166,9 @@ pub(crate) fn push_batch_qk_and_gqa(
         };
         let q_rot_va = scr_va(scratch::Q_ROT) + (p.row_off as u64) * (q_dim as u64) * 4;
         let qkvg_va = scr_va(scratch::QKVG) + (p.row_off as u64) * (qkvg_dim as u64) * 4;
+        let q8_global = is_swa == 0 && use_kv_q8();
+        let qk_slot = if q8_global { kslot::QK_NORM_ROPE_KV_Q8 } else { kslot::QK_NORM_ROPE_KV };
+        let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
         let nb = ui + 1 < n_users;
         if qkvg_sk > 1 {
             let desc = [
@@ -1100,14 +1176,14 @@ pub(crate) fn push_batch_qk_and_gqa(
                 kv_va,
                 qkvg_va,
                 pack_u32x2(p.seq_pos, is_swa),
-                pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                 pack_u32x2(RMS_NORM_EPS.to_bits(), qkvg_sk),
                 (total_b * qkvg_dim) as u64,
             ];
             if nb {
-                gpu.push_op_nobarrier(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+                gpu.push_op_nobarrier(qk_slot, [34, p.len, 1], &desc)?;
             } else {
-                gpu.push_op(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+                gpu.push_op(qk_slot, [34, p.len, 1], &desc)?;
             }
         } else {
             let desc = [
@@ -1115,19 +1191,22 @@ pub(crate) fn push_batch_qk_and_gqa(
                 kv_va,
                 qkvg_va,
                 pack_u32x2(p.seq_pos, is_swa),
-                pack_u32x2(SWA_WINDOW as u32, ROPE_INV_STEP_500K.to_bits()),
+                pack_u32x2(win_or_seq, ROPE_INV_STEP_500K.to_bits()),
                 RMS_NORM_EPS.to_bits() as u64,
             ];
             if nb {
-                gpu.push_op_nobarrier(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+                gpu.push_op_nobarrier(qk_slot, [34, p.len, 1], &desc)?;
             } else {
-                gpu.push_op(kslot::QK_NORM_ROPE_KV, [34, p.len, 1], &desc)?;
+                gpu.push_op(qk_slot, [34, p.len, 1], &desc)?;
             }
         }
     }
 
     // 2. Concurrent GQA Attention Pass 1 (all users in parallel; split-K users use disjoint 4 MiB slices of GATE_UP).
+    let q8_global = is_swa == 0 && use_kv_q8();
+    let win_or_seq = if q8_global { max_seq_len } else { SWA_WINDOW as u32 };
     let mut split_counts = [1u32; MAX_KV_SLOTS];
+    let mut needs_reduce = [false; MAX_KV_SLOTS];
     let mut any_split = false;
     for (ui, p) in plans.iter().enumerate() {
         let eff_len = if is_swa != 0 {
@@ -1137,7 +1216,7 @@ pub(crate) fn push_batch_qk_and_gqa(
         };
         let sp = if p.len == 1 {
             select_gqa_splitk_splits(eff_len, 4, xe_cores).min(32)
-        } else if p.len >= 3 && eff_len >= 512 {
+        } else if (p.len >= 3 || q8_global) && eff_len >= 512 {
             if xe_cores <= 24 {
                 if eff_len >= 4096 { 10u32 } else { 5u32 }
             } else if eff_len >= 2048 {
@@ -1148,8 +1227,10 @@ pub(crate) fn push_batch_qk_and_gqa(
         } else {
             1u32
         };
-        split_counts[ui] = sp;
-        if sp > 1 {
+        split_counts[ui] = sp.max(1);
+        let nr = sp > 1 || (p.len == 1 && q8_global);
+        needs_reduce[ui] = nr;
+        if nr {
             any_split = true;
         }
     }
@@ -1169,7 +1250,7 @@ pub(crate) fn push_batch_qk_and_gqa(
         let nb = ui + 1 < n_users;
 
         if p.len == 1 {
-            if sp <= 1 {
+            if sp <= 1 && !q8_global {
                 let desc = [
                     out_va,
                     q_rot_va,
@@ -1184,21 +1265,23 @@ pub(crate) fn push_batch_qk_and_gqa(
                     gpu.push_op(kslot::GQA_PREFILL, [4, 1, 1], &desc)?;
                 }
             } else {
+                let part_slot = if q8_global { kslot::GQA_SPLITK_PART_Q8 } else { kslot::GQA_SPLITK_PART };
                 let desc = [
                     part_va,
                     q_rot_va,
                     kv_va,
                     pack_u32x2(p.seq_pos, is_swa),
-                    pack_u32x2(SWA_WINDOW as u32, sp),
+                    pack_u32x2(win_or_seq, sp),
                     QK_ATTN_SCALE_LOG2E.to_bits() as u64,
                 ];
                 if nb {
-                    gpu.push_op_nobarrier(kslot::GQA_SPLITK_PART, [sp * 4, 1, 1], &desc)?;
+                    gpu.push_op_nobarrier(part_slot, [sp * 4, 1, 1], &desc)?;
                 } else {
-                    gpu.push_op(kslot::GQA_SPLITK_PART, [sp * 4, 1, 1], &desc)?;
+                    gpu.push_op(part_slot, [sp * 4, 1, 1], &desc)?;
                 }
             }
-        } else if p.len >= 3 {
+        } else if p.len >= 3 || q8_global {
+            let m16_slot = if q8_global { kslot::GQA_M16_XMX_Q8 } else { kslot::GQA_M16_XMX };
             if sp > 1 {
                 let desc = [
                     part_va,
@@ -1206,13 +1289,13 @@ pub(crate) fn push_batch_qk_and_gqa(
                     kv_va,
                     qkvg_va,
                     pack_u32x2(p.seq_pos, is_swa | 2),
-                    pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                    pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                     pack_u32x2(p.len, sp),
                 ];
                 if nb {
-                    gpu.push_op_nobarrier(kslot::GQA_M16_XMX, [32, 1, sp], &desc)?;
+                    gpu.push_op_nobarrier(m16_slot, [32, 1, sp], &desc)?;
                 } else {
-                    gpu.push_op(kslot::GQA_M16_XMX, [32, 1, sp], &desc)?;
+                    gpu.push_op(m16_slot, [32, 1, sp], &desc)?;
                 }
             } else {
                 let desc = [
@@ -1221,13 +1304,13 @@ pub(crate) fn push_batch_qk_and_gqa(
                     kv_va,
                     qkvg_va,
                     pack_u32x2(p.seq_pos, is_swa | 2),
-                    pack_u32x2(SWA_WINDOW as u32, QK_ATTN_SCALE_LOG2E.to_bits()),
+                    pack_u32x2(win_or_seq, QK_ATTN_SCALE_LOG2E.to_bits()),
                     p.len as u64,
                 ];
                 if nb {
-                    gpu.push_op_nobarrier(kslot::GQA_M16_XMX, [32, 1, 1], &desc)?;
+                    gpu.push_op_nobarrier(m16_slot, [32, 1, 1], &desc)?;
                 } else {
-                    gpu.push_op(kslot::GQA_M16_XMX, [32, 1, 1], &desc)?;
+                    gpu.push_op(m16_slot, [32, 1, 1], &desc)?;
                 }
             }
         } else {
@@ -1247,14 +1330,14 @@ pub(crate) fn push_batch_qk_and_gqa(
         }
     }
 
-    // 3. Concurrent GQA Split-K Reduce Pass 2 (only for users with `sp > 1`).
+    // 3. Concurrent GQA Split-K Reduce Pass 2 (for users with `sp > 1` or Q8_0 B=1).
     if any_split {
-        let last_sp_ui = (0..n_users).rev().find(|&i| split_counts[i] > 1).unwrap_or(0);
+        let last_sp_ui = (0..n_users).rev().find(|&i| needs_reduce[i]).unwrap_or(0);
         for (ui, p) in plans.iter().enumerate() {
-            let sp = split_counts[ui];
-            if sp <= 1 {
+            if !needs_reduce[ui] {
                 continue;
             }
+            let sp = split_counts[ui];
             let out_va = scr_va(scratch::X_F16) + (p.row_off as u64) * (q_dim as u64) * 2;
             let qkvg_va = scr_va(scratch::QKVG) + (p.row_off as u64) * (qkvg_dim as u64) * 4;
             let part_va = scr_va(scratch::GATE_UP) + (ui as u64) * GQA_PART_SLICE_BYTES;

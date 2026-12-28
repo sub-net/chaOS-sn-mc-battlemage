@@ -25,11 +25,13 @@ use glimmer_proto::{
     BATCH_FLAG_USE_SPEC, BATCH_SLOT_REQ_BYTES, BATCH_SLOT_RESP_BYTES, BatchSlotReq,
     CMD_BENCH, CMD_DECODE_SPEC, CMD_DECODE_SPEC_BATCH, CMD_DECODE_STEP, CMD_HEALTH, CMD_PREFILL,
     CMD_RESET, CMD_SELECT_SLOT, CMD_SET_SAMPLING, CMD_TRUNCATE, DEFAULT_MAX_SEQ_LEN,
-    DESC_RING_BYTES, DF_BLOCK_SIZE, DF_KV_RING_BYTES, GLIMMER_BULK_MAX, GPU_VA_DESC_RING_BASE,
-    GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE, GlimmerHeader, MAX_KV_SLOTS,
+    DEFAULT_MAX_SEQ_LEN_Q8, DESC_RING_BYTES, DF_BLOCK_SIZE, DF_KV_RING_BYTES, GLIMMER_BULK_MAX,
+    GPU_VA_DESC_RING_BASE, GPU_VA_KV_BASE, GPU_VA_SCRATCH_BASE, GPU_VA_WEIGHTS_BASE,
+    GPU_VA_WEIGHTS_UC_BASE, GlimmerHeader, KV_ROW_BYTES_Q8, MAX_KV_SLOTS,
     MAX_PREFILL_BATCH, MIN_USABLE_VRAM_BYTES, RcoHeader, SCRATCH_ARENA_BYTES, SWA_KV_BYTES,
     SamplingConfig, VOCAB_SIZE, VRAM_DESC_RING_BASE, VRAM_KV_BASE, VRAM_SCRATCH_BASE,
-    VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, kslot, kv_slot_bytes, rco_qtype, scratch,
+    VRAM_WEIGHTS_BASE, WEIGHTS_ARENA_MAX_BYTES, kslot, kv_slot_bytes, kv_slot_bytes_q8, rco_qtype,
+    scratch,
 };
 
 use crate::gpu_exec::GpuExec;
@@ -173,6 +175,24 @@ fn parse_bar2_cap_mib(cmdline: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn parse_uc_weights(cmdline: &str) -> bool {
+    for tok in cmdline.split_ascii_whitespace() {
+        if let Some(val) = tok.strip_prefix("bmg_uc_weights=") {
+            return val != "0" && val != "false";
+        }
+    }
+    true
+}
+
+fn parse_kv_q8(cmdline: &str) -> bool {
+    for tok in cmdline.split_ascii_whitespace() {
+        if let Some(val) = tok.strip_prefix("bmg_kv_q8=") {
+            return val == "1" || val == "true";
+        }
+    }
+    false
 }
 
 fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static str> {
@@ -852,12 +872,71 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
     } else {
         engine::set_has_gqa_m128_xmx(false);
     }
+    if let (Some(qk_b), Some(sp_b), Some(m16_b), Some(m128_b)) = (
+        find_tar_entry(initrd, "gl_qk_norm_rope_kv_q8.bin"),
+        find_tar_entry(initrd, "gl_gqa_splitk_part_q8.bin"),
+        find_tar_entry(initrd, "gl_gqa_m16_xmx_q8.bin"),
+        find_tar_entry(initrd, "gl_gqa_m128_xmx_q8.bin"),
+    ) {
+        let qk_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 64,
+            num_barriers_enc: 1,
+            threads_per_tg: 8,
+            max_threads: 2047,
+            local_size: [128, 1, 1],
+        };
+        let sp_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: false,
+            slm_bytes: 0,
+            num_barriers_enc: 0,
+            threads_per_tg: 8,
+            max_threads: 2047,
+            local_size: [128, 1, 1],
+        };
+        let m16_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 21216,
+            num_barriers_enc: 1,
+            threads_per_tg: 8,
+            max_threads: 2047,
+            local_size: [128, 1, 1],
+        };
+        let m128_cfg = KernelConfig {
+            simd: SimdWidth::Simd16,
+            large_grf: true,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 24832,
+            num_barriers_enc: 1,
+            threads_per_tg: 16,
+            max_threads: 2047,
+            local_size: [256, 1, 1],
+        };
+        let _ = rt.load_kernel(kslot::QK_NORM_ROPE_KV_Q8, qk_b, qk_cfg).map_err(|_| "gl_qk_norm_rope_kv_q8.bin")?;
+        let _ = rt.load_kernel(kslot::GQA_SPLITK_PART_Q8, sp_b, sp_cfg).map_err(|_| "gl_gqa_splitk_part_q8.bin")?;
+        let _ = rt.load_kernel(kslot::GQA_M16_XMX_Q8, m16_b, m16_cfg).map_err(|_| "gl_gqa_m16_xmx_q8.bin")?;
+        let _ = rt.load_kernel(kslot::GQA_M128_XMX_Q8, m128_b, m128_cfg).map_err(|_| "gl_gqa_m128_xmx_q8.bin")?;
+        engine::set_has_kv_q8_kernels(true);
+        kprintln!("[kld]  loaded 4 Q8_0 Global KV + dp4a GQA kernels (slots 79..82) OK");
+    } else {
+        engine::set_has_kv_q8_kernels(false);
+    }
     Ok(())
 }
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.31.0-muse-glimmer-rco-q2lm-m128gqa";
+    const VERSION: &'static str = "0.32.0-muse-glimmer-xe2-esimd-kvq8";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1074,29 +1153,40 @@ impl Module for B70GlimmerModule {
         rt.map_vram_region(GPU_VA_SCRATCH_BASE, VRAM_SCRATCH_BASE, SCRATCH_ARENA_BYTES, true)
             .expect("map SCRATCH");
 
+        let cmdline = ctx.cmdline.unwrap_or("");
+        let kv_q8 = parse_kv_q8(cmdline) && engine::has_kv_q8_kernels();
+        engine::set_use_kv_q8(kv_q8);
+        let target_seq = if kv_q8 { DEFAULT_MAX_SEQ_LEN_Q8 } else { DEFAULT_MAX_SEQ_LEN };
+        let row_bytes = if kv_q8 { KV_ROW_BYTES_Q8 } else { glimmer_proto::KV_ROW_BYTES };
+        let slot_fn = if kv_q8 { kv_slot_bytes_q8 } else { kv_slot_bytes };
+
         let kv_avail = vram.usable_bytes.saturating_sub(VRAM_KV_BASE);
-        let full_slot_bytes = kv_slot_bytes(DEFAULT_MAX_SEQ_LEN);
+        let full_slot_bytes = slot_fn(target_seq);
         let (num_kv_slots, max_seq_len) = if kv_avail >= full_slot_bytes {
             let n = ((kv_avail / full_slot_bytes) as usize).clamp(1, MAX_KV_SLOTS);
-            (n, DEFAULT_MAX_SEQ_LEN)
+            (n, target_seq)
         } else {
             let g_avail = kv_avail.saturating_sub(SWA_KV_BYTES + DF_KV_RING_BYTES);
-            let seq = DEFAULT_MAX_SEQ_LEN.min(
-                (g_avail / ((glimmer_proto::NUM_GLOBAL_LAYERS * glimmer_proto::KV_ROW_BYTES) as u64)) as u32,
+            let seq = target_seq.min(
+                (g_avail / ((glimmer_proto::NUM_GLOBAL_LAYERS * row_bytes) as u64)) as u32,
             );
             (1usize, seq)
         };
-        let slot_kv_bytes = kv_slot_bytes(max_seq_len);
+        let slot_kv_bytes = slot_fn(max_seq_len);
         let kv_map_bytes = (slot_kv_bytes as usize) * num_kv_slots;
         rt.map_vram_region(GPU_VA_KV_BASE, VRAM_KV_BASE, kv_map_bytes, true)
             .expect("map KV");
         engine::set_active_kv_slot(0, slot_kv_bytes);
+        let uc_weights = parse_uc_weights(cmdline);
+        engine::set_use_uc_weights(uc_weights);
         kprintln!(
-            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB ({} slots x {}MiB, max_seq={} tok/slot, pt_pages={})",
+            "[mmu]  mapped DESC_RING=16MiB SCRATCH=128MiB KV={}MiB ({} slots x {}MiB, max_seq={} tok/slot, kv_q8={}, uc_weights={}, pt_pages={})",
             kv_map_bytes / (1024 * 1024),
             num_kv_slots,
             slot_kv_bytes / (1024 * 1024),
             max_seq_len,
+            kv_q8,
+            uc_weights,
             rt.pt_pages_used()
         );
 
@@ -1171,7 +1261,9 @@ impl Module for B70GlimmerModule {
                     if (aligned as u64) > WEIGHTS_ARENA_MAX_BYTES {
                         Message::new(MsgType::ErrorResponse, msg.seq, &[1])
                     } else {
-                        match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true) {
+                        match gpu.rt.map_vram_region(GPU_VA_WEIGHTS_BASE, VRAM_WEIGHTS_BASE, aligned, true)
+                            .and_then(|()| gpu.rt.map_vram_region(GPU_VA_WEIGHTS_UC_BASE, VRAM_WEIGHTS_BASE, aligned, false))
+                        {
                             Ok(()) => {
                                 weights_mapped_bytes = aligned as u64;
                                 slots = [SlotState::EMPTY; MAX_KV_SLOTS];
@@ -1245,16 +1337,20 @@ impl Module for B70GlimmerModule {
                         let q2_raw = ((h.vocab_size as u64) / 16) * ((h.hidden_size as u64) / 256) * 1280;
                         let q2_aligned = q2_raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024);
                         if weights_mapped_bytes + q2_aligned <= WEIGHTS_ARENA_MAX_BYTES {
-                            let q2_va = GPU_VA_WEIGHTS_BASE + weights_mapped_bytes;
-                            let q2_vram = VRAM_WEIGHTS_BASE + weights_mapped_bytes;
-                            if gpu.rt.map_vram_region(q2_va, q2_vram, q2_aligned as usize, true).is_ok() {
-                                rco_engine::set_lm_q2_va(q2_va);
+                            let q2_off = weights_mapped_bytes;
+                            let q2_va = GPU_VA_WEIGHTS_BASE + q2_off;
+                            let q2_uc_va = GPU_VA_WEIGHTS_UC_BASE + q2_off;
+                            let q2_vram = VRAM_WEIGHTS_BASE + q2_off;
+                            if gpu.rt.map_vram_region(q2_va, q2_vram, q2_aligned as usize, true).is_ok()
+                                && gpu.rt.map_vram_region(q2_uc_va, q2_vram, q2_aligned as usize, false).is_ok()
+                            {
+                                rco_engine::set_lm_q2_off(q2_off);
                                 weights_mapped_bytes += q2_aligned;
                             } else {
-                                rco_engine::set_lm_q2_va(0);
+                                rco_engine::set_lm_q2_off(0);
                             }
                         } else {
-                            rco_engine::set_lm_q2_va(0);
+                            rco_engine::set_lm_q2_off(0);
                         }
                         if let Err(e) = rco_engine::finalize_rco_weights(&mut gpu, h) {
                             kprintln!("[mdl]  ERROR: CHGL3RCO DFlash-2 repack failed: {:?}", e);

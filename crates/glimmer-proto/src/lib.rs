@@ -133,8 +133,12 @@ pub const MAX_PREFILL_BATCH: usize = 128;
 pub const MAX_KV_SLOTS: usize = 4;
 /// Default lossless BF16 KV context length per slot (`1.86 GiB` per 128K slot).
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
+/// Default Q8_0 Global KV context length per slot when `bmg_kv_q8=1` (`1.91 GiB` per 256K slot -> `4 x 256K = 1M` on B70!).
+pub const DEFAULT_MAX_SEQ_LEN_Q8: u32 = 262_144;
 /// Per-token lossless BF16 KV row bytes (`K[256] + V[256]` BF16 = `1,024 B`).
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2;
+/// Per-token Q8_0 Global KV row bytes (`K[256] + V[256]` i8 = `512 B` + `4` f32 scales = `16 B` = `528 B`, 48.4% less DRAM).
+pub const KV_ROW_BYTES_Q8: usize = 2 * KV_DIM + 4 * 4;
 /// Total SWA-2048 BF16 KV bytes across all 39 SWA layers x 4096 ring slots (`156.0 MiB`, rounded up to `160 MiB`).
 pub const SWA_KV_BYTES: u64 = 160 * 1024 * 1024;
 /// Stage-1 LM head grid size (`256` WGs x `16` SGs x `4` rows = `16,384` rows/iter over 202,048 vocab).
@@ -153,6 +157,10 @@ pub const GPU_VA_DESC_RING_BASE: u64 = 0x0000_0006_0000_0000;
 pub const VRAM_WEIGHTS_BASE: u64 = 0x0400_0000;
 pub const WEIGHTS_ARENA_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
 pub const GPU_VA_WEIGHTS_BASE: u64 = 0x0000_0008_0000_0000;
+/// Dual-VA PPGTT alias of `VRAM_WEIGHTS_BASE` mapped with `PAT_IDX_VRAM_UC` (`l3_cached = false`)
+/// so 1-use `M <= 16` decode/verify, DFlash-2, and LM-head weight sweeps bypass B70/B60 L2 cache
+/// instead of evicting hot KV cache, activations, and FP16 codebook LUTs.
+pub const GPU_VA_WEIGHTS_UC_BASE: u64 = 0x0000_0018_0000_0000;
 
 /// `128 MiB` activation & DFlash-2 scratch arena starting at `17.0 GiB`.
 pub const VRAM_SCRATCH_BASE: u64 = 0x0000_0004_4000_0000;
@@ -217,7 +225,12 @@ pub mod kslot {
     pub const RCO_LM_RESCORE_IQ4XS: usize = 77;
     /// Optional 256-GRF `Q_TILE=128, K_TILE=32` pipelined native BF16 XMX GQA prefill + Split-K.
     pub const GQA_M128_XMX: usize = 78;
-    pub const COUNT: usize = 79;
+    /// Optional Q8_0 Global-NoPE KV cache + hardware `dp4a` attention kernels (`bmg_kv_q8=1`).
+    pub const QK_NORM_ROPE_KV_Q8: usize = 79;
+    pub const GQA_SPLITK_PART_Q8: usize = 80;
+    pub const GQA_M16_XMX_Q8: usize = 81;
+    pub const GQA_M128_XMX_Q8: usize = 82;
+    pub const COUNT: usize = 83;
 }
 
 /// Scratch arena sub-offsets (relative to `VRAM_SCRATCH_BASE` / `GPU_VA_SCRATCH_BASE`, 64 MiB total).
@@ -608,10 +621,23 @@ pub const fn global_kv_bytes(max_seq_len: u32) -> u64 {
     raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024)
 }
 
+/// Compute Global-NoPE Q8_0 KV arena bytes for `max_seq_len` (2 MiB aligned).
+#[inline]
+pub const fn global_kv_bytes_q8(max_seq_len: u32) -> u64 {
+    let raw = (NUM_GLOBAL_LAYERS as u64) * (max_seq_len as u64) * (KV_ROW_BYTES_Q8 as u64);
+    raw.div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024)
+}
+
 /// Total lossless BF16 KV bytes for one full slot (SWA-2048 4096-ring + DFlash-2 4096-ring + Global `max_seq_len`).
 #[inline]
 pub const fn kv_slot_bytes(max_seq_len: u32) -> u64 {
     SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes(max_seq_len)
+}
+
+/// Total KV bytes for one slot with Q8_0 Global layers (SWA-2048 + DFlash-2 remain lossless BF16).
+#[inline]
+pub const fn kv_slot_bytes_q8(max_seq_len: u32) -> u64 {
+    SWA_KV_BYTES + DF_KV_RING_BYTES + global_kv_bytes_q8(max_seq_len)
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +771,12 @@ mod tests {
         assert_eq!(one_slot, 1904 * MIB);
         assert!(VRAM_KV_BASE + 3 * one_slot <= 24_464 * MIB);
         assert!(VRAM_KV_BASE + (MAX_KV_SLOTS as u64) * one_slot <= 32_656 * MIB);
+
+        // With `bmg_kv_q8=1` (528 B/row global KV): 3 x 256K (768K) fits 24 GiB B60; 4 x 256K (1M!) fits 32 GiB B70.
+        let one_slot_q8 = kv_slot_bytes_q8(DEFAULT_MAX_SEQ_LEN_Q8);
+        assert_eq!(one_slot_q8, 1956 * MIB);
+        assert!(VRAM_KV_BASE + 3 * one_slot_q8 <= 24_464 * MIB);
+        assert!(VRAM_KV_BASE + (MAX_KV_SLOTS as u64) * one_slot_q8 <= 32_656 * MIB);
         assert!(MIN_USABLE_VRAM_BYTES <= 23 * GIB);
         assert!(scratch::X_F16 + (MAX_PREFILL_BATCH as u64) * (5 * HIDDEN_SIZE as u64) * 2 <= scratch::TOKEN_COUNTS);
         assert!(scratch::token_counts_off(MAX_KV_SLOTS) <= SCRATCH_ARENA_BYTES as u64);

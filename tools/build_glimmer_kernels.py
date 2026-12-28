@@ -82,7 +82,100 @@ RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
     ("gl_rco_lm_q2_screen_b1", "gl_rco_lm_q2_screen_b1", BASE_OPTS, 128, False),
     ("gl_rco_lm_q2_screen_m16", "gl_rco_lm_q2_screen_m16", BASE_OPTS, 128, True),
     ("gl_rco_lm_rescore_iq4xs", "gl_rco_lm_rescore_iq4xs", f"{BASE_OPTS} -DQTYPE=2", 128, False),
+    # Optional Q8_0 Global-NoPE KV cache + hardware dp4a attention (`bmg_kv_q8=1`, 4 x 256K = 1M KV on B70).
+    ("gl_qk_norm_rope_kv_q8", "gl_qk_norm_rope_kv_q8", BASE_OPTS, 128, False),
+    ("gl_gqa_splitk_part_q8", "gl_gqa_splitk_part_q8", BASE_OPTS, 128, False),
+    ("gl_gqa_m16_xmx_q8", "gl_gqa_m16_xmx_q8", BASE_OPTS, 128, True),
+    ("gl_gqa_m128_xmx_q8", "gl_gqa_m128_xmx_q8", LARGE_GRF_OPTS, 256, True),
 ]
+
+
+# Optional Xe2 ESIMD (`icpx -vc-codegen`) drop-in replacements for hot decode/verify kernels.
+# Compiled with `--esimd` when Intel oneAPI `icpx` is available on the build host.
+ESIMD_KERNELS: list[tuple[str, int, bool]] = [
+    ("gl_rco_lm_q2_screen_m16", 128, True),
+    ("gl_ggml_m16_q7", 128, True),
+]
+
+
+def compile_esimd_remote(
+    esimd_jobs: list[tuple[str, int, bool]],
+    esimd_cpp: Path,
+    out_dir: Path,
+    ssh_host: str,
+    device: str,
+    max_workers: int,
+) -> dict[str, str]:
+    """Compile ESIMD drop-in kernels via `icpx -vc-codegen` on `ssh_host` and extract ZEBin ELF blobs."""
+    remote_dir = f"/tmp/b70_gl_esimd_{os.getpid()}"
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}/out"],
+        check=True,
+    )
+    subprocess.run(["scp", "-q", str(esimd_cpp), f"{ssh_host}:{remote_dir}/gl_esimd.cpp"], check=True)
+    knames = ",".join(k for k, _, _ in esimd_jobs)
+    remote_py = f"""
+import concurrent.futures, json, os, re, struct, subprocess
+os.makedirs("{remote_dir}/out", exist_ok=True)
+env = os.environ.copy()
+env["PATH"] = "/opt/intel/oneapi/compiler/latest/bin:" + env.get("PATH", "")
+ks = "{knames}".split(",")
+def one(k):
+    cmd = [
+        "icpx", "-fsycl", "-fsycl-targets=spir64_gen", f"-DK_{{k}}",
+        "-Xs", "-device {device} -options -vc-codegen -internal_options -ze-intel-128-GRF-per-thread",
+        "-O3", "-shared", "-fPIC", "{remote_dir}/gl_esimd.cpp", "-o", f"{remote_dir}/{{k}}.so"
+    ]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        return (k, f"icpx failed:\\n{{r.stdout[-500:]}}\\n{{r.stderr[-500:]}}")
+    comb = f"{{r.stdout}}\\n{{r.stderr}}"
+    m = re.search(r"(Spill memory used\\s*=\\s*[1-9]\\d*|spilled around)", comb, re.I)
+    if m:
+        return (k, f"icpx reported hidden register spill ({{m.group(0)}})")
+    so = open(f"{remote_dir}/{{k}}.so", "rb").read()
+    pos = 0
+    best = None
+    while True:
+        idx = so.find(b"\\x7fELF\\x02\\x01\\x01", pos)
+        if idx < 0: break
+        pos = idx + 4
+        if idx + 64 > len(so): continue
+        if struct.unpack_from("<H", so, idx + 18)[0] != 0xcd: continue
+        shoff = struct.unpack_from("<Q", so, idx + 40)[0]
+        shent, shnum, shstr = struct.unpack_from("<HHH", so, idx + 58)
+        end = idx + shoff + shnum * shent
+        if end > len(so): continue
+        blob = so[idx:end]
+        if b".ze_info" in blob:
+            best = blob
+    if best is None:
+        return (k, "no EM_INTELGT ZEBin ELF found in .so")
+    open(f"{remote_dir}/out/{{k}}.bin", "wb").write(best)
+    return (k, "")
+with concurrent.futures.ThreadPoolExecutor(max_workers=min({max_workers}, len(ks))) as ex:
+    res = dict(ex.map(one, ks))
+print(json.dumps(res))
+"""
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, "python3 -"],
+            input=remote_py,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        import json
+        errs = json.loads(r.stdout)
+        out_tar = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"tar cf - -C {remote_dir}/out ."],
+            capture_output=True,
+            check=True,
+        ).stdout
+        subprocess.run(["tar", "xf", "-", "-C", str(out_dir)], input=out_tar, check=True)
+        return {k: v for k, v in errs.items() if v}
+    finally:
+        subprocess.run(["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -rf {remote_dir}"], check=False)
 
 
 def audit_macro_self_shadowing(cl_path: Path) -> None:
@@ -227,6 +320,76 @@ def compile_one(
             shutil.copy2(f"{out_stem}.bin", out_bin)
 
 
+def compile_remote_batch(
+    jobs: list[tuple[str, str, str, int, bool]],
+    kdir: Path,
+    out_dir: Path,
+    ssh_host: str,
+    device: str,
+    max_workers: int,
+) -> dict[str, str]:
+    """Upload all OpenCL sources in one tarball, compile in parallel on `ssh_host`, and fetch all `.bin` files."""
+    remote_dir = f"/tmp/b70_gl_batch_{os.getpid()}"
+    src_tar = subprocess.run(
+        ["tar", "czf", "-", "-C", str(kdir), "."],
+        capture_output=True,
+        check=True,
+    ).stdout
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}/src {remote_dir}/out && tar xzf - -C {remote_dir}/src"],
+        input=src_tar,
+        check=True,
+    )
+    tsv = "\n".join(f"{out_name}\t{src_stem}\t{opts}" for out_name, src_stem, opts, _, _ in jobs)
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", ssh_host, f"cat > {remote_dir}/jobs.tsv"],
+        input=tsv.encode("utf-8"),
+        check=True,
+    )
+    remote_py = f"""
+import concurrent.futures, json, re, subprocess
+jobs = [l.split("\\t") for l in open("{remote_dir}/jobs.tsv").read().splitlines() if l.strip()]
+def one(j):
+    out_name, src_stem, opts = j
+    cl = f"{remote_dir}/src/{{src_stem}}.cl"
+    out = f"{remote_dir}/out/{{out_name}}"
+    r = subprocess.run(
+        ["ocloc", "compile", "-file", cl, "-device", "{device}",
+         "-options", f"{{opts}} -I{remote_dir}/src", "-output", out, "-output_no_suffix"],
+        capture_output=True, text=True
+    )
+    if r.returncode != 0:
+        return (out_name, f"ocloc failed:\\n{{r.stdout}}\\n{{r.stderr}}")
+    comb = f"{{r.stdout}}\\n{{r.stderr}}"
+    m = re.search(r"(Spill memory used\\s*=\\s*[1-9]\\d*|spilled around)", comb, re.I)
+    if m:
+        return (out_name, f"ocloc reported hidden register spill ({{m.group(0)}})")
+    return (out_name, "")
+with concurrent.futures.ThreadPoolExecutor(max_workers={max_workers}) as ex:
+    res = dict(ex.map(one, jobs))
+print(json.dumps(res))
+"""
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, "python3 -"],
+            input=remote_py,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        import json
+        errs = json.loads(r.stdout)
+        out_tar = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"tar cf - -C {remote_dir}/out ."],
+            capture_output=True,
+            check=True,
+        ).stdout
+        subprocess.run(["tar", "xf", "-", "-C", str(out_dir)], input=out_tar, check=True)
+        return {k: v for k, v in errs.items() if v}
+    finally:
+        subprocess.run(["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -rf {remote_dir}"], check=False)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ssh", default=None, help="Compile remotely via SSH host with ocloc")
@@ -238,6 +401,13 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True, help="Output directory for verified ZEBin .bin files")
     ap.add_argument("--rco-only", action="store_true", help="Compile only the 46 GSQ-RCO GGML + Q2-LM kernels")
     ap.add_argument("--nvfp4-only", action="store_true", help="Compile only the 33 NVFP4 + shared attention kernels")
+    ap.add_argument("--only", default=None, help="Comma-separated subset of kernel names to compile")
+    ap.add_argument("--jobs", type=int, default=12, help="Parallel remote compiler workers (default: 12)")
+    ap.add_argument(
+        "--esimd",
+        action="store_true",
+        help="Also compile ESIMD (icpx -vc-codegen) drop-in replacements for hot RCO/Q2 kernels",
+    )
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -250,61 +420,111 @@ def main() -> int:
         jobs.extend([(n, n, opts, grf, dpas) for (n, opts, grf, dpas) in KERNELS])
     if not args.nvfp4_only:
         jobs.extend(RCO_KERNELS)
+    if args.only:
+        wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+        jobs = [j for j in jobs if j[0] in wanted]
 
-    remote_inc_dir: str | None = None
-    if args.ssh:
-        remote_inc_dir = f"/tmp/b70_gl_inc_{os.getpid()}"
-        subprocess.run(["ssh", args.ssh, f"mkdir -p {remote_inc_dir}"], check=True)
-        for hdr in kdir.glob("*.h"):
-            subprocess.run(["scp", "-q", str(hdr), f"{args.ssh}:{remote_inc_dir}/{hdr.name}"], check=True)
+    for out_name, src_stem, _, _, _ in jobs:
+        if src_stem == out_name:
+            audit_macro_self_shadowing(kdir / f"{src_stem}.cl")
+
+    remote_errs: dict[str, str] = {}
+    if args.ssh and jobs:
+        remote_errs = compile_remote_batch(jobs, kdir, out_dir, args.ssh, args.device, args.jobs)
 
     print(
-        f"{'KERNEL':<28} {'ISA':>6} {'GRF':>4} {'SIMD':>4} {'SLM':>5} "
+        f"{'KERNEL':<30} {'ISA':>6} {'L1I':>4} {'GRF':>4} {'SIMD':>4} {'SLM':>5} "
         f"{'SPILL':>5} {'SCR':>5} {'INL':>4} {'DPAS':>5} {'IMPL':>4}"
     )
     failed = False
-    try:
-        for out_name, src_stem, opts, exp_grf, exp_dpas in jobs:
-            cl_path = kdir / f"{src_stem}.cl"
-            if src_stem == out_name:
-                audit_macro_self_shadowing(cl_path)
-            out_bin = out_dir / f"{out_name}.bin"
-            try:
-                compile_one(cl_path, opts, out_bin, args.ssh, args.device, out_name, remote_inc_dir)
-                info = parse_zebin_info(out_bin.read_bytes())
-            except Exception as e:
-                print(f"  FAIL {out_name}: {e}", file=sys.stderr)
-                failed = True
-                continue
-            print(
-                f"{out_name:<28} {info['isa_bytes']:6d} {info['grf_count']:4d} {info['simd_size']:4d} "
-                f"{info['slm_size']:5d} {info['spill_size']:5d} {info['scratch_size']:5d} "
-                f"{info['inline_bytes']:4d} {str(info['has_dpas']):>5} {len(info['implicit_args']):4d}",
-                flush=True,
+    for out_name, src_stem, opts, exp_grf, exp_dpas in jobs:
+        cl_path = kdir / f"{src_stem}.cl"
+        out_bin = out_dir / f"{out_name}.bin"
+        try:
+            if args.ssh:
+                if out_name in remote_errs:
+                    raise RuntimeError(remote_errs[out_name])
+            else:
+                compile_one(cl_path, opts, out_bin, None, args.device, out_name, None)
+            info = parse_zebin_info(out_bin.read_bytes())
+        except Exception as e:
+            print(f"  FAIL {out_name}: {e}", file=sys.stderr)
+            failed = True
+            continue
+        l1i = "OVER" if info["isa_bytes"] > 32768 else ("WARN" if info["isa_bytes"] > 24576 else "ok")
+        print(
+            f"{out_name:<30} {info['isa_bytes']:6d} {l1i:>4} {info['grf_count']:4d} {info['simd_size']:4d} "
+            f"{info['slm_size']:5d} {info['spill_size']:5d} {info['scratch_size']:5d} "
+            f"{info['inline_bytes']:4d} {str(info['has_dpas']):>5} {len(info['implicit_args']):4d}",
+            flush=True,
+        )
+        errs = []
+        if info["spill_size"] != 0 or info["scratch_size"] != 0:
+            errs.append(f"spill={info['spill_size']} scratch={info['scratch_size']}")
+        if info["grf_count"] != exp_grf:
+            errs.append(f"grf={info['grf_count']} != {exp_grf}")
+        if info["inline_bytes"] > 32:
+            errs.append(f"inline={info['inline_bytes']} > 32")
+        if info["implicit_args"]:
+            errs.append(f"implicit_args={info['implicit_args']}")
+        if len(info["text_sections"]) != 1:
+            errs.append(f"text_sections={info['text_sections']}")
+        if exp_dpas and not info["has_dpas"]:
+            errs.append("missing DPAS instructions")
+        if info["slm_size"] > 32768:
+            errs.append(f"slm={info['slm_size']} > 32768 (Xe2 occupancy cliff)")
+        if info["isa_bytes"] > 65536:
+            errs.append(f"isa={info['isa_bytes']} > 65536 (CcsRuntime 64 KiB slot stride)")
+        if errs:
+            print(f"  FAIL {out_name}: {'; '.join(errs)}", file=sys.stderr)
+            failed = True
+
+    if args.esimd and args.ssh:
+        esimd_cpp = kdir / "gl_esimd.cpp"
+        esimd_jobs = list(ESIMD_KERNELS)
+        if args.only:
+            wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+            esimd_jobs = [j for j in esimd_jobs if j[0] in wanted]
+        if esimd_jobs:
+            esimd_errs = compile_esimd_remote(
+                esimd_jobs, esimd_cpp, out_dir, args.ssh, args.device, args.jobs
             )
-            errs = []
-            if info["spill_size"] != 0 or info["scratch_size"] != 0:
-                errs.append(f"spill={info['spill_size']} scratch={info['scratch_size']}")
-            if info["grf_count"] != exp_grf:
-                errs.append(f"grf={info['grf_count']} != {exp_grf}")
-            if info["inline_bytes"] > 32:
-                errs.append(f"inline={info['inline_bytes']} > 32")
-            if info["implicit_args"]:
-                errs.append(f"implicit_args={info['implicit_args']}")
-            if len(info["text_sections"]) != 1:
-                errs.append(f"text_sections={info['text_sections']}")
-            if exp_dpas and not info["has_dpas"]:
-                errs.append("missing DPAS instructions")
-            if info["slm_size"] > 32768:
-                errs.append(f"slm={info['slm_size']} > 32768 (Xe2 occupancy cliff)")
-            if info["isa_bytes"] > 65536:
-                errs.append(f"isa={info['isa_bytes']} > 65536 (CcsRuntime 64 KiB slot stride)")
-            if errs:
-                print(f"  FAIL {out_name}: {'; '.join(errs)}", file=sys.stderr)
-                failed = True
-    finally:
-        if args.ssh and remote_inc_dir:
-            subprocess.run(["ssh", args.ssh, f"rm -rf {remote_inc_dir}"], check=False)
+            print("\n--- ESIMD drop-in overrides (icpx -vc-codegen, simd=1) ---")
+            for out_name, exp_grf, exp_dpas in esimd_jobs:
+                out_bin = out_dir / f"{out_name}.bin"
+                try:
+                    if out_name in esimd_errs:
+                        raise RuntimeError(esimd_errs[out_name])
+                    info = parse_zebin_info(out_bin.read_bytes())
+                except Exception as e:
+                    print(f"  FAIL ESIMD {out_name}: {e}", file=sys.stderr)
+                    failed = True
+                    continue
+                l1i = "OVER" if info["isa_bytes"] > 32768 else ("WARN" if info["isa_bytes"] > 24576 else "ok")
+                print(
+                    f"{out_name:<30} {info['isa_bytes']:6d} {l1i:>4} {info['grf_count']:4d} {info['simd_size']:4d} "
+                    f"{info['slm_size']:5d} {info['spill_size']:5d} {info['scratch_size']:5d} "
+                    f"{info['inline_bytes']:4d} {str(info['has_dpas']):>5} {len(info['implicit_args']):4d}",
+                    flush=True,
+                )
+                errs = []
+                if info["spill_size"] != 0 or info["scratch_size"] != 0:
+                    errs.append(f"spill={info['spill_size']} scratch={info['scratch_size']}")
+                if info["grf_count"] != exp_grf:
+                    errs.append(f"grf={info['grf_count']} != {exp_grf}")
+                if info["simd_size"] != 1:
+                    errs.append(f"simd={info['simd_size']} != 1")
+                if len(info["text_sections"]) != 1:
+                    errs.append(f"text_sections={info['text_sections']}")
+                if exp_dpas and not info["has_dpas"]:
+                    errs.append("missing DPAS instructions")
+                if info["slm_size"] > 32768:
+                    errs.append(f"slm={info['slm_size']} > 32768")
+                if info["isa_bytes"] > 65536 or info["isa_bytes"] < 1024:
+                    errs.append(f"isa={info['isa_bytes']} out of bounds (1024..65536)")
+                if errs:
+                    print(f"  FAIL ESIMD {out_name}: {'; '.join(errs)}", file=sys.stderr)
+                    failed = True
 
     return 1 if failed else 0
 
