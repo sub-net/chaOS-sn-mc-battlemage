@@ -969,7 +969,7 @@ fn load_all_kernels(rt: &mut CcsRuntime, initrd: &[u8]) -> Result<(), &'static s
 
 impl Module for B70GlimmerModule {
     const NAME: &'static str = "b70-glimmer-unikernel";
-    const VERSION: &'static str = "0.34.0-muse-glimmer-xe2-pastree16";
+    const VERSION: &'static str = "0.35.0-muse-glimmer-xe2-pastree16";
 
     fn run(ctx: &mut BootContext) -> ! {
         kprintln!("=== chaOS b70-glimmer-unikernel (Muse Glimmer 1.5 30B NVFP4 on Xe2 B60/B70) ===");
@@ -1573,15 +1573,18 @@ impl Module for B70GlimmerModule {
                                         chunk_buf[i] = rd_u32(raw, o);
                                     }
                                     let is_last = done + n == count;
+                                    // DFlash-2 ring holds 4096 slots (2048 window + 2048 prefix-cache rollback);
+                                    // skip redundant tap capture+commit on earlier chunks of >4K prefills.
+                                    let commit_df = (done + n + 4096) > count;
                                     let cur_pos = slots[active_slot].seq_pos;
                                     let res = match hdr {
                                         LoadedModel::Nvfp4(h) => engine::forward_chunk(
                                             &mut gpu, h, &chunk_buf[..n], cur_pos, max_seq_len,
-                                            sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
+                                            sample_last && is_last, commit_df, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                         LoadedModel::Rco(h) => rco_engine::forward_chunk_rco(
                                             &mut gpu, h, &chunk_buf[..n], cur_pos, max_seq_len,
-                                            sample_last && is_last, true, inv_temp, sampling_cfg, rng_seed,
+                                            sample_last && is_last, commit_df, inv_temp, sampling_cfg, rng_seed,
                                         ),
                                     };
                                     match res {

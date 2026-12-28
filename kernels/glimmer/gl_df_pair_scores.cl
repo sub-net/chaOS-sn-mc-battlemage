@@ -1,18 +1,10 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 CandidateSelector Bilinear Pair Scores.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Vectorized DFlash-2 CandidateSelector Bilinear Pair Scores.
  *
  * Computes `scores[e, p, c] = cand_vals[e, c] + dot(pred_cb[pred(e, p)] * sel_h[e], succ_cb[cand_ids[e, c]])`
- * where `pred(0, p) = anchor_tok` and `pred(e > 0, p) = cand_ids[e - 1, p]`.
+ * using 256B coalesced `intel_sub_group_block_read_us8` (2 block reads for `rank = 256` instead of 16 32B loads!).
  *
  * Launch grid: groups_x = 15, groups_y = 16, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 9 x u64):
- *   desc[0]: scores_out_ptr   (float [15, 16, 16])
- *   desc[1]: cand_vals_ptr    (float [15, 16])
- *   desc[2]: cand_ids_ptr     (uint  [15, 16])
- *   desc[3]: sel_h_ptr        (float [15, 256])
- *   desc[4]: pred_cb_bf16_ptr (ushort [V, 256])
- *   desc[5]: succ_cb_bf16_ptr (ushort [V, 256])
- *   desc[6]: (ulong)anchor_tok | ((ulong)num_slots << 32)
- *   desc[7]: (ulong)rank
+ * Descriptor: unchanged ABI.
  */
 
 static inline float bf16_to_f32(ushort h) {
@@ -56,9 +48,30 @@ __kernel void gl_df_pair_scores(
     uint cand_tok = cand_id[(ulong)e * 16ul + (ulong)c];
     __global const ushort *succ_row = succ_cb + (ulong)cand_tok * (ulong)rank;
     float dot_v = 0.0f;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint k = lane; k < rank; k += 16u) {
-        dot_v = fma(s_ph[k], bf16_to_f32(succ_row[k]), dot_v);
+    if (rank == 256u) {
+        ushort8 v0 = intel_sub_group_block_read_us8(succ_row);
+        ushort8 v1 = intel_sub_group_block_read_us8(succ_row + 128u);
+        dot_v = fma(s_ph[  0u + lane], bf16_to_f32(v0.s0), dot_v);
+        dot_v = fma(s_ph[ 16u + lane], bf16_to_f32(v0.s1), dot_v);
+        dot_v = fma(s_ph[ 32u + lane], bf16_to_f32(v0.s2), dot_v);
+        dot_v = fma(s_ph[ 48u + lane], bf16_to_f32(v0.s3), dot_v);
+        dot_v = fma(s_ph[ 64u + lane], bf16_to_f32(v0.s4), dot_v);
+        dot_v = fma(s_ph[ 80u + lane], bf16_to_f32(v0.s5), dot_v);
+        dot_v = fma(s_ph[ 96u + lane], bf16_to_f32(v0.s6), dot_v);
+        dot_v = fma(s_ph[112u + lane], bf16_to_f32(v0.s7), dot_v);
+        dot_v = fma(s_ph[128u + lane], bf16_to_f32(v1.s0), dot_v);
+        dot_v = fma(s_ph[144u + lane], bf16_to_f32(v1.s1), dot_v);
+        dot_v = fma(s_ph[160u + lane], bf16_to_f32(v1.s2), dot_v);
+        dot_v = fma(s_ph[176u + lane], bf16_to_f32(v1.s3), dot_v);
+        dot_v = fma(s_ph[192u + lane], bf16_to_f32(v1.s4), dot_v);
+        dot_v = fma(s_ph[208u + lane], bf16_to_f32(v1.s5), dot_v);
+        dot_v = fma(s_ph[224u + lane], bf16_to_f32(v1.s6), dot_v);
+        dot_v = fma(s_ph[240u + lane], bf16_to_f32(v1.s7), dot_v);
+    } else {
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint k = lane; k < rank; k += 16u) {
+            dot_v = fma(s_ph[k], bf16_to_f32(succ_row[k]), dot_v);
+        }
     }
     dot_v = sub_group_reduce_add(dot_v);
     if (lane == 0u) {

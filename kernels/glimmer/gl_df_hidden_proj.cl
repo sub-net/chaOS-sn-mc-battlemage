@@ -1,17 +1,20 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 4x-Occupancy Direct-FP16 DFlash-2 CandidateSelector Hidden Projection.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Transposed XMX FP16 DPAS DFlash-2 CandidateSelector Hidden Projection.
  *
- * Computes `out[15, 256] = X_f16[15, 6656] @ W_bf16[256, 6656]^T` directly from `X_F16` (already written by
- * layer-4 `gl_df_conv2_post_add_norm`!), cutting activation traffic 2x and quadrupling occupancy (`32 -> 128` WGs):
- *   - `local = (128, 1, 1)` (`8` SGs/WG = `2` output rows x `4` K-splits -> `128` WGs = `1,024` SGs!)
- *   - `480 B` SLM (`s_red[120]` floats), 1 barrier, `128-GRF`, `0` spills, `0` scratch.
+ * Computes `out[num_slots, rank] = X_f16[num_slots, H] @ W_bf16[rank, H]^T` via hardware Xe2 XMX FP16 DPAS:
+ *   - Transposed formulation `C[2, 16] = W[2, K] @ X^T[K, 16]` maps the 15 draft slots directly onto the
+ *     16 SIMD lanes (N=16) and the 2 output rows onto M=0..1 -> ONE `f16_f16_matrix_mad_k16` computes
+ *     ALL 2 rows x ALL 15 slots x 16 K-dims (480 FMAs) in 1 instruction with ZERO subgroup reductions!
+ *   - All 8 SGs split K=6656 into 8 contiguous chunks (`52` K16 blocks = `26` K32 pairs per SG), using
+ *     64B coalesced `block_read_us2` on W and contiguous `vload8` on L1-hot `X_f16` (VNNI-native!).
  *
- * Launch grid: groups_x = ceil(rank / 2) (128), groups_y = 1, groups_z = 1, local = (128, 1, 1).
+ * Launch grid: groups_x = ceil(rank / 2) (128), groups_y = 1, groups_z = 1, local = (128, 1, 1) (128-GRF, 0 B spill).
+ * Descriptor: unchanged ABI.
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
-static inline float bf16_to_f32(ushort h) {
-    return as_float((uint)h << 16);
+static inline ushort bf16_to_f16_u(ushort h) {
+    return as_ushort((half)as_float((uint)h << 16));
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -21,58 +24,69 @@ __kernel void gl_df_hidden_proj(
 ) {
     __global float *out_f32       = (__global float *)desc[0];
     __global const uint *x_u32    = (__global const uint *)desc[1];
-    __global const uint *w_u32    = (__global const uint *)desc[2];
+    __global const ushort *w_bf16 = (__global const ushort *)desc[2];
     uint num_slots                = (uint)(desc[3] & 0xFFFFFFFFul);
     uint hidden_size              = (uint)(desc[3] >> 32);
     uint rank                     = (uint)(desc[4] & 0xFFFFFFFFul);
 
-    uint sg     = get_sub_group_id();       // 0..7
-    uint lane   = get_sub_group_local_id(); // 0..15
-    uint sg_row = sg >> 2;                  // 0 or 1
-    uint k_sl   = sg & 3u;                  // 0..3
-    uint row    = get_group_id(0) * 2u + sg_row;
+    uint sg   = get_sub_group_id();       // 0..7 -> 8 K-splits
+    uint lane = get_sub_group_local_id(); // 0..15 -> draft slot 0..14
+    uint row0 = get_group_id(0) * 2u;
+    uint row1 = row0 + 1u;
 
-    __local float s_red[120]; // 2 rows x 4 k_splits x 15 slots = 480 B
+    __local float s_red[2][8][16]; // 1,024 B
 
-    float acc[15];
-    #pragma unroll
-    for (uint s = 0u; s < 15u; ++s) acc[s] = 0.0f;
+    float8 acc = (float8)(0.0f);
 
-    if (row < rank) {
-        uint h_u32 = hidden_size >> 1;
-        __global const uint *wr = w_u32 + (ulong)row * (ulong)h_u32;
-        uint n4 = hidden_size >> 2;
+    if (row0 < rank) {
+        uint h_u32   = hidden_size >> 1;
+        uint k16_tot = hidden_size >> 4;
+        uint k16_per = (k16_tot + 7u) >> 3;
+        uint k16_beg = sg * k16_per;
+        uint k16_end = min(k16_beg + k16_per, k16_tot);
+
+        __global const ushort *wr0 = w_bf16 + (ulong)row0 * (ulong)hidden_size;
+        __global const ushort *wr1 = (row1 < rank) ? (w_bf16 + (ulong)row1 * (ulong)hidden_size) : wr0;
+        __global const uint *xs    = (lane < num_slots) ? (x_u32 + (ulong)lane * (ulong)h_u32) : x_u32;
+
+        uint k16 = k16_beg;
         __attribute__((opencl_unroll_hint(1)))
-        for (uint i = k_sl * 16u + lane; i < n4; i += 64u) {
-            uint2 wb = vload2(i, wr);
-            float w0 = bf16_to_f32((ushort)(wb.s0 & 0xFFFFu));
-            float w1 = bf16_to_f32((ushort)(wb.s0 >> 16));
-            float w2 = bf16_to_f32((ushort)(wb.s1 & 0xFFFFu));
-            float w3 = bf16_to_f32((ushort)(wb.s1 >> 16));
-            #pragma unroll
-            for (uint s = 0u; s < 15u; ++s) {
-                if (s < num_slots) {
-                    uint2 xu = vload2(i, x_u32 + (ulong)s * (ulong)h_u32);
-                    half2 h0 = as_half2(xu.s0);
-                    half2 h1 = as_half2(xu.s1);
-                    acc[s] = fma((float)h0.s0, w0, fma((float)h0.s1, w1, fma((float)h1.s0, w2, fma((float)h1.s1, w3, acc[s]))));
-                }
-            }
+        for (; k16 + 1u < k16_end; k16 += 2u) {
+            uint k = k16 << 4;
+            ushort2 w0p = intel_sub_group_block_read_us2(wr0 + (ulong)k);
+            ushort2 w1p = (row1 < rank) ? intel_sub_group_block_read_us2(wr1 + (ulong)k) : (ushort2)(0u);
+
+            uint8 xv0 = (lane < num_slots) ? vload8(0, xs + (ulong)(k16 * 8u)) : (uint8)(0u);
+            uint8 xv1 = (lane < num_slots) ? vload8(0, xs + (ulong)((k16 + 1u) * 8u)) : (uint8)(0u);
+
+            short8 a0 = as_short8((ushort8)(
+                bf16_to_f16_u(w0p.s0), bf16_to_f16_u(w1p.s0), 0u, 0u, 0u, 0u, 0u, 0u
+            ));
+            short8 a1 = as_short8((ushort8)(
+                bf16_to_f16_u(w0p.s1), bf16_to_f16_u(w1p.s1), 0u, 0u, 0u, 0u, 0u, 0u
+            ));
+            acc = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(xv0), acc);
+            acc = intel_sub_group_f16_f16_matrix_mad_k16(a1, as_int8(xv1), acc);
+        }
+        if (k16 < k16_end) {
+            uint k = k16 << 4;
+            ushort w0s = wr0[(ulong)(k + lane)];
+            ushort w1s = (row1 < rank) ? wr1[(ulong)(k + lane)] : 0u;
+            uint8 xv0 = (lane < num_slots) ? vload8(0, xs + (ulong)(k16 * 8u)) : (uint8)(0u);
+            short8 a0 = as_short8((ushort8)(
+                bf16_to_f16_u(w0s), bf16_to_f16_u(w1s), 0u, 0u, 0u, 0u, 0u, 0u
+            ));
+            acc = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(xv0), acc);
         }
     }
 
-    #pragma unroll
-    for (uint s = 0u; s < 15u; ++s) {
-        float v = sub_group_reduce_add(acc[s]);
-        if (lane == 0u) {
-            s_red[(sg_row * 4u + k_sl) * 15u + s] = v;
-        }
-    }
+    s_red[0][sg][lane] = acc.s0;
+    s_red[1][sg][lane] = acc.s1;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (k_sl == 0u && row < rank && lane < num_slots) {
-        uint base = sg_row * 60u + lane;
-        float tot = s_red[base] + s_red[base + 15u] + s_red[base + 30u] + s_red[base + 45u];
-        out_f32[(ulong)lane * (ulong)rank + (ulong)row] = tot;
+    if (sg < 2u && (row0 + sg) < rank && lane < num_slots) {
+        float tot = s_red[sg][0][lane] + s_red[sg][1][lane] + s_red[sg][2][lane] + s_red[sg][3][lane]
+                  + s_red[sg][4][lane] + s_red[sg][5][lane] + s_red[sg][6][lane] + s_red[sg][7][lane];
+        out_f32[(ulong)lane * (ulong)rank + (ulong)(row0 + sg)] = tot;
     }
 }

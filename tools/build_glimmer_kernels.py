@@ -97,9 +97,16 @@ RCO_KERNELS: list[tuple[str, str, str, int, bool]] = [
 # Compiled with `--esimd` when Intel oneAPI `icpx` is available on the build host.
 ESIMD_KERNELS: list[tuple[str, int, bool]] = [
     ("gl_rco_lm_q2_screen_m16", 128, True),
+    ("gl_rco_lm_q2_screen_b1", 128, True),
+    ("gl_ggml_m16_q1", 128, True),
+    ("gl_ggml_m16_q2", 128, True),
+    ("gl_ggml_m16_q6", 128, True),
     ("gl_ggml_m16_q7", 128, True),
     ("gl_ggml_m16_q8", 128, True),
+    ("gl_ggml_m16_q9", 128, True),
     ("gl_ggml_m16_q10", 128, True),
+    ("gl_ggml_m16_q11", 128, True),
+    ("gl_ggml_m16_q12", 128, True),
 ]
 
 

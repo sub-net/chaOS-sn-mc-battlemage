@@ -1,13 +1,10 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm + Fused Aux Out.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier 512-Thread DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm.
  *
- * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]` instead of `buf[7]`), doubling per-core occupancy
- * on all 10 DFlash-2 drafter norm launches!
- * High 2 bits of `desc[7]` low 32b (`aux_mode = split_k_raw >> 30`):
- *   - `0`: FP32 `h_out` only (`desc[8]` not read)
- *   - `1`: also writes BF16 `aux_out[r, c]` (`desc[8]`) for zero-barrier `gl_df_conv2_proj_pre`
- *   - `2`: also writes FP16 `aux_out[r - 1, c]` (`desc[8]`) for `r >= 1` (feeds `LM_HEAD_M16_PART` directly!)
+ * Keeps SLM-cached `s_c2`/`s_c3` and low-pressure `buf[4]` (avoiding L1 thrashing on `sk=4/6`), while cutting
+ * RMS reduction from 2 barriers -> 1 barrier across all 32 SGs (3 -> 2 total WG barriers per launch)!
  *
  * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (512, 1, 1) (128-GRF, 0 B spill).
+ * Descriptor: unchanged ABI.
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -110,13 +107,9 @@ __kernel void gl_df_conv2_post_add_norm(
     float sg_s = sub_group_reduce_add(sum_sq);
     if (lane == 0u) s_sg[sg] = sg_s;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
-        if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
+    float inv = rsqrt(tot / (float)hidden_size + eps);
 
-    float inv = s_sg[0];
     __global float *ho = h_out + (ulong)r * (ulong)hidden_size;
     __global ushort *ao_bf16 = (aux_mode == 1u) ? (aux_out + (ulong)r * (ulong)hidden_size) : (__global ushort *)0;
     __global ushort *ao_f16  = (aux_mode == 2u && r >= 1u) ? (aux_out + (ulong)(r - 1u) * (ulong)hidden_size) : (__global ushort *)0;

@@ -1,7 +1,7 @@
 /* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
  *
- * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]` instead of `buf[7]`), doubling per-core occupancy
- * and halving per-thread loop trips on 16-WG DFlash-2 norm launches!
+ * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]`), 2-barrier reduction (eliminating broadcast barriers
+ * via dual `s_sg0`/`s_sg1` SLM buffers), and inverted split-K loop (4x MLP across `buf[0..3]`).
  * `write_pre` modes:
  *   - 0: skip pre-norm
  *   - 1: write FP32 pre-norm to `desc[1]` (`NORM_OUT`)
@@ -40,33 +40,35 @@ __kernel void gl_post_add_pre_norm(
     __global float *ho        = h_out + (ulong)r * (ulong)hidden_size;
     __global ushort *ho16     = h_out_f16 + (ulong)r * (ulong)hidden_size;
 
-    __local float s_sg[32];
+    __local float s_sg0[32];
+    __local float s_sg1[32];
     uint n4 = hidden_size >> 2;
 
     float4 buf[4];
-    float sum_d = 0.0f;
     #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
         uint i = tid + j * 512u;
-        if (i < n4) {
-            float4 d = vload4(i, del);
-            for (uint s = 1u; s < split_k; ++s) {
-                d += vload4(i, del + (ulong)s * (ulong)split_stride);
+        buf[j] = (i < n4) ? vload4(i, del) : (float4)(0.0f);
+    }
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint s = 1u; s < split_k; ++s) {
+        __global const float *ds = del + (ulong)s * (ulong)split_stride;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = tid + j * 512u;
+            if (i < n4) {
+                buf[j] += vload4(i, ds);
             }
-            buf[j] = d;
-            sum_d += dot(d, d);
         }
     }
+    float sum_d = dot(buf[0], buf[0]) + dot(buf[1], buf[1])
+                + dot(buf[2], buf[2]) + dot(buf[3], buf[3]);
 
     float sg_d = sub_group_reduce_add(sum_d);
-    if (lane == 0u) s_sg[sg] = sg_d;
+    if (lane == 0u) s_sg0[sg] = sg_d;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
-        if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps_post);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_post = s_sg[0];
+    float tot_d = sub_group_reduce_add(s_sg0[lane] + s_sg0[lane + 16u]);
+    float inv_post = rsqrt(tot_d / (float)hidden_size + eps_post);
 
     float sum_r = 0.0f;
     #pragma unroll
@@ -85,14 +87,10 @@ __kernel void gl_post_add_pre_norm(
     if (write_pre == 0u) return;
 
     float sg_r = sub_group_reduce_add(sum_r);
-    if (lane == 0u) s_sg[sg] = sg_r;
+    if (lane == 0u) s_sg1[sg] = sg_r;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane] + s_sg[lane + 16u]);
-        if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps_pre);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_pre = s_sg[0];
+    float tot_r = sub_group_reduce_add(s_sg1[lane] + s_sg1[lane + 16u]);
+    float inv_pre = rsqrt(tot_r / (float)hidden_size + eps_pre);
 
     if (write_pre == 2u) {
         #pragma unroll

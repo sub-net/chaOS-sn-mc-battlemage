@@ -1,18 +1,10 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Hardware `dp4a` Split-K GQA Decode Part 1 on Q8_0 Global KV (`Q=32, KV=2, D=128`).
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Hardware `dp4a` Split-K GQA Decode Part 1 on Q8_0 Global KV.
  *
- * Cuts Global-NoPE KV DRAM traffic by 48.4% (`256 B` vs `512 B` per token per KV head) and uses native
- * Xe2 signed-int8 dot-product-accumulate (`__builtin_IB_dp4a_ss`) for `Q @ K^T` scores.
- * Output layout (`Part_O`, `Part_MS`) is 100% ABI-identical to `gl_gqa_splitk_part.cl`, reusing
- * `gl_gqa_reduce_gate.cl` unchanged!
+ * Software-pipelines `K`, `V`, `k_sc`, and `v_sc` loads for token `t + 1` behind current-token `dp4a`/softmax/FMA,
+ * hiding DRAM/L2 latency on 64K-256K Q8_0 B=1 decode!
  *
  * Launch grid: groups_x = n_splits * 4, groups_y = 1, groups_z = 1, local = (128, 1, 1).
- * Descriptor (`__global const ulong *desc`, 6 x u64):
- *   desc[0]: part_out_ptr  (float)
- *   desc[1]: q_rot_ptr     (float [1, 4096])
- *   desc[2]: kv_layer_ptr  (char [max_seq_len * 512] followed by float [max_seq_len * 4])
- *   desc[3]: (ulong)q_pos | (0ul << 32)
- *   desc[4]: (ulong)max_seq_len | ((ulong)n_splits << 32)
- *   desc[5]: (ulong)as_uint(attn_scale_log2e)
+ * Descriptor: unchanged ABI.
  */
 
 int __builtin_IB_dp4a_ss(int acc, int a, int b) __attribute__((const));
@@ -56,8 +48,6 @@ __kernel void gl_gqa_splitk_part_q8(
     uint t_start = sp * chunk;
     uint t_end   = min(t_start + chunk, end_t);
 
-    // Load Q[qh, 0..127] aligned to `intel_sub_group_block_read2` uint2 byte order:
-    // lane L owns dims [4*L .. 4*L+3] and [64 + 4*L .. 64 + 4*L+3]!
     __global const float *q_head = q_rot + (ulong)qh * 128ul;
     float4 q_lo = vload4(lane, q_head);
     float4 q_hi = vload4(lane + 16u, q_head);
@@ -78,37 +68,49 @@ __kernel void gl_gqa_splitk_part_q8(
     float4 o_lo  = (float4)(0.0f);
     float4 o_hi  = (float4)(0.0f);
 
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint t = t_start; t < t_end; ++t) {
-        __global const char *k_row = kv_data + (ulong)t * 512ul + (ulong)(kvh * 128u);
-        __global const char *v_row = k_row + 256ul;
+    if (t_start < t_end) {
+        __global const char *kv0 = kv_data + (ulong)t_start * 512ul + (ulong)(kvh * 128u);
+        uint2 ku_next = intel_sub_group_block_read2((__global const uint *)kv0);
+        uint2 vu_next = intel_sub_group_block_read2((__global const uint *)(kv0 + 256ul));
+        float ksc_next = kv_scales[(ulong)t_start * 4ul + (ulong)kvh];
+        float vsc_next = kv_scales[(ulong)t_start * 4ul + 2ul + (ulong)kvh];
 
-        uint2 ku = intel_sub_group_block_read2((__global const uint *)k_row);
-        int dot = __builtin_IB_dp4a_ss(0, qp0, (int)ku.s0);
-        dot     = __builtin_IB_dp4a_ss(dot, qp1, (int)ku.s1);
-        float k_sc = kv_scales[(ulong)t * 4ul + (ulong)kvh];
-        float sc   = (float)sub_group_reduce_add(dot) * (q_sc_l2e * k_sc);
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint t = t_start; t < t_end; ++t) {
+            uint2 ku = ku_next;
+            uint2 vu = vu_next;
+            float k_sc = ksc_next;
+            float v_sc = vsc_next;
+            if (t + 1u < t_end) {
+                uint nt = t + 1u;
+                __global const char *nkv = kv_data + (ulong)nt * 512ul + (ulong)(kvh * 128u);
+                ku_next  = intel_sub_group_block_read2((__global const uint *)nkv);
+                vu_next  = intel_sub_group_block_read2((__global const uint *)(nkv + 256ul));
+                ksc_next = kv_scales[(ulong)nt * 4ul + (ulong)kvh];
+                vsc_next = kv_scales[(ulong)nt * 4ul + 2ul + (ulong)kvh];
+            }
 
-        float p_wt;
-        if (sc > m_max) {
-            float corr = (l_sum > 0.0f) ? native_exp2(m_max - sc) : 0.0f;
-            l_sum = l_sum * corr + 1.0f;
-            o_lo *= corr;
-            o_hi *= corr;
-            m_max = sc;
-            p_wt = 1.0f;
-        } else {
-            p_wt = native_exp2(sc - m_max);
-            l_sum += p_wt;
+            int dot = __builtin_IB_dp4a_ss(0, qp0, (int)ku.s0);
+            dot     = __builtin_IB_dp4a_ss(dot, qp1, (int)ku.s1);
+            float sc = (float)sub_group_reduce_add(dot) * (q_sc_l2e * k_sc);
+
+            float p_wt;
+            if (sc > m_max) {
+                float corr = (l_sum > 0.0f) ? native_exp2(m_max - sc) : 0.0f;
+                l_sum = l_sum * corr + 1.0f;
+                o_lo *= corr;
+                o_hi *= corr;
+                m_max = sc;
+                p_wt = 1.0f;
+            } else {
+                p_wt = native_exp2(sc - m_max);
+                l_sum += p_wt;
+            }
+
+            float pv = p_wt * v_sc;
+            o_lo = fma((float4)(pv), convert_float4(as_char4(vu.s0)), o_lo);
+            o_hi = fma((float4)(pv), convert_float4(as_char4(vu.s1)), o_hi);
         }
-
-        uint2 vu = intel_sub_group_block_read2((__global const uint *)v_row);
-        float v_sc = kv_scales[(ulong)t * 4ul + 2ul + (ulong)kvh];
-        float pv = p_wt * v_sc;
-        char4 vc0 = as_char4(vu.s0);
-        char4 vc1 = as_char4(vu.s1);
-        o_lo = fma((float4)(pv), convert_float4(vc0), o_lo);
-        o_hi = fma((float4)(pv), convert_float4(vc1), o_hi);
     }
 
     ulong idx = (ulong)sp * 32ul + (ulong)qh;

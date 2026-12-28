@@ -1,6 +1,7 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) FP32/FP16/BF16-Aux RMSNorm + optional Split-K Reduce (`H = 6656`).
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier FP32/FP16/BF16-Aux RMSNorm + Split-K Reduce (`H = 6656`).
  *
  * Computes `out[r, i] = sum_s(x[s, r, i]) * rsqrt(mean(sum_s^2) + eps) * w[i]`.
+ * - 1-barrier reduction across all 16 SGs + inverted split-K loop (7x MLP on `df_commit_taps` `sk=5`).
  * - Bit 31 of `split_k`: direct FP16 output to `desc[0]` (`X_F16`).
  * - Bit 30 of `split_k`: writes FP32 to `desc[0]` AND BF16 to `desc[5]` (feeds layer-0 `gl_df_conv2_proj_pre`).
  * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).
@@ -47,30 +48,34 @@ __kernel void gl_rms_norm(
     uint sk = (split_k > 1u) ? split_k : 1u;
 
     float4 buf[7];
-    float sum_sq = 0.0f;
     #pragma unroll
     for (uint j = 0u; j < 7u; ++j) {
         uint i = tid + j * 256u;
-        if (i < n4) {
-            float4 v = vload4(i, xr);
-            for (uint s = 1u; s < sk; ++s) {
-                v += vload4(i, xr + (ulong)s * (ulong)split_stride);
+        buf[j] = (i < n4) ? vload4(i, xr) : (float4)(0.0f);
+    }
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint s = 1u; s < sk; ++s) {
+        __global const float *xs = xr + (ulong)s * (ulong)split_stride;
+        #pragma unroll
+        for (uint j = 0u; j < 7u; ++j) {
+            uint i = tid + j * 256u;
+            if (i < n4) {
+                buf[j] += vload4(i, xs);
             }
-            buf[j] = v;
-            sum_sq += dot(v, v);
         }
+    }
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        sum_sq += dot(buf[j], buf[j]);
     }
 
     float sg_s = sub_group_reduce_add(sum_sq);
     if (lane == 0u) s_sg[sg] = sg_s;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0u) {
-        float tot = sub_group_reduce_add(s_sg[lane]);
-        if (lane == 0u) s_sg[0] = rsqrt(tot / (float)hidden_size + eps);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot = sub_group_reduce_add(s_sg[lane]);
+    float inv = rsqrt(tot / (float)hidden_size + eps);
 
-    float inv = s_sg[0];
     if (out_is_f16 != 0u) {
         #pragma unroll
         for (uint j = 0u; j < 7u; ++j) {

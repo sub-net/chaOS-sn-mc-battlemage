@@ -5,10 +5,11 @@ use chaos::bmg::ccs::{CcsError, CcsRuntime, ChainStep};
 use chaos::time;
 use glimmer_proto::{DESC_RING_BYTES, GPU_VA_DESC_RING_BASE, VRAM_DESC_RING_BASE};
 
-/// Maximum chained walkers per CCS0 batch (fits inside 128 KiB CCS_BATCH_BYTES = 32,768 dwords ->
-/// ONE single submission for an entire DFlash-2 step, B=1 token, or 128T prefill chunk!).
-pub const MAX_CHAIN: usize = 640;
-const MAX_BATCH_DWORDS: usize = 32_500; // < CCS_BATCH_BYTES / 4 (32,768 dwords)
+/// Maximum chained walkers per CCS0 batch (`31,744` dwords = `124 KiB`, leaving a full `4 KiB`
+/// mapped zero-`MI_NOOP` guard page before the end of `128 KiB` `CCS_BATCH_BYTES` so Xe2's
+/// Command Streamer prefetcher never reads past `0x20000` into unmapped PPGTT space!).
+pub const MAX_CHAIN: usize = 720;
+const MAX_BATCH_DWORDS: usize = 31_744; // 124 KiB (< 128 KiB CCS_BATCH_BYTES; 4 KiB CS prefetch guard)
 const DESC_STRIDE: u64 = 128; // 16 x u64 per descriptor
 const DESC_RING_MASK: u64 = (DESC_RING_BYTES as u64 / DESC_STRIDE) - 1;
 /// CTB control-event spin cap (actual CCS0 fence wait uses `CcsRuntime`'s wall-clock timeout).
@@ -100,16 +101,23 @@ impl<'a> GpuExec<'a> {
             glimmer_proto::kslot::NVFP4_GEMM_PREFILL
                 | glimmer_proto::kslot::NVFP4_GEMM_PREFILL_256
                 | glimmer_proto::kslot::NVFP4_PREFILL_GATE_UP_SWIGLU
+                | glimmer_proto::kslot::RCO_LM_IQ4XS_TO_Q2
                 | glimmer_proto::kslot::GQA_M128_XMX
                 | glimmer_proto::kslot::GQA_M128_XMX_Q8
         ) || (glimmer_proto::kslot::RCO_M64_BASE
             ..glimmer_proto::kslot::RCO_M64_BASE + glimmer_proto::rco_qtype::COUNT)
             .contains(&slot);
-        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 4 } else { 0 };
-        if self.step_count >= MAX_CHAIN || self.est_dwords + op_dw > MAX_BATCH_DWORDS {
+        let pipe_change = self.last_large_grf != Some(is_large_grf);
+        let op_dw = 40 + if no_barrier { 0 } else { 6 } + if pipe_change { 39 } else { 0 };
+        let base_dw = if self.step_count == 0 { 48 } else { self.est_dwords };
+        if self.step_count >= MAX_CHAIN || base_dw + op_dw > MAX_BATCH_DWORDS {
             self.flush()?;
         }
-        let op_dw = 48 + if self.last_large_grf != Some(is_large_grf) { 4 } else { 0 };
+        let pipe_change = self.last_large_grf != Some(is_large_grf);
+        let op_dw = 40 + if no_barrier { 0 } else { 6 } + if pipe_change { 39 } else { 0 };
+        if self.step_count == 0 {
+            self.est_dwords = 48;
+        }
         self.est_dwords += op_dw;
         self.last_large_grf = Some(is_large_grf);
         let idx = self.desc_cursor & DESC_RING_MASK;

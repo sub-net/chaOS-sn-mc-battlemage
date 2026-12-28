@@ -1,22 +1,12 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) QK Scaleless RMSNorm + Q8_0 Global KV Write + Fused Split-K Gate Reduce.
+/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier QK RMSNorm + Q8_0 Global KV Write + Overlapped Gate Reduce.
  *
- * Used for the 13 Global-NoPE layers when `bmg_kv_q8=1` (cuts Global KV VRAM & bandwidth by 48.4%:
- * `528 B/row` vs `1,024 B/row` BF16 -> unlocks `4 x 256K = 1M` total KV tokens on 32 GiB B70 and
- * `3 x 256K = 768K` on 24 GiB B60!). SWA-2048 and DFlash-2 rings remain lossless BF16.
- *
- * Planar Q8_0 Global KV layout per layer (`kv_layer`, total `max_seq_len * 528 B`):
- *   - `kv_data`   at `kv_layer + pos * 512`: `char[512]` = `K_h0[128], K_h1[128], V_h0[128], V_h1[128]`
- *   - `kv_scales` at `kv_layer + max_seq_len * 512 + pos * 16`: `float[4]` = `(k0_sc, k1_sc, v0_sc, v1_sc)`
+ * Splits the 8 SIMD16 subgroups (`local = (128, 1, 1)`):
+ *   - `h < 32`: `sg 0..3` reduces/normalizes Q `(d0, d0+64)` while `sg 4..7` reduces Gate concurrently!
+ *   - `h = 32..33`: `sg 0..3` computes BOTH `sum(k^2)` and `max(|k|)` while `sg 4..7` computes `max(|v|)`;
+ *     uses exact IEEE-754 identity `max(|k * inv|) == max(|k|) * inv` (`inv > 0`) to cut K+V barriers 2 -> 1!
  *
  * Launch grid: groups_x = 34, groups_y = B, groups_z = 1, local = (128, 1, 1).
- * Descriptor (`__global const ulong *desc`, 6 or 7 x u64):
- *   desc[0]: q_rot_out_ptr  (float [B, 4096])
- *   desc[1]: kv_layer_ptr   (char [max_seq_len * 512] followed by float [max_seq_len * 4])
- *   desc[2]: qkvg_inout_ptr (float [split_k, B, 8704])
- *   desc[3]: (ulong)pos | (0ul << 32)
- *   desc[4]: (ulong)max_seq_len | (0ul << 32)
- *   desc[5]: (ulong)as_uint(eps) | ((ulong)split_k << 32)
- *   desc[6]: split_stride_f32 (only read when split_k > 1; equals B * 8704)
+ * Descriptor: unchanged ABI.
  */
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -38,86 +28,132 @@ __kernel void gl_qk_norm_rope_kv_q8(
     uint r    = get_group_id(1);
     uint sg   = get_sub_group_id();       // 0..7
     uint lane = get_sub_group_local_id(); // 0..15
-    uint d    = sg * 16u + lane;          // 0..127
+    uint d0   = (sg & 3u) * 16u + lane;   // 0..63
+    uint d1   = d0 + 64u;                 // 64..127
 
     uint pos = base_pos + r;
     __global float *row_in = qkvg_inout + (ulong)r * 8704ul;
 
     __local float s_sg0[8];
     __local float s_sg1[8];
+    __local float s_sg2[8];
 
     if (h < 32u) {
-        ulong off = (ulong)(h * 128u + d);
-        float val = row_in[off];
-        for (uint s = 1u; s < sk; ++s) {
-            val += row_in[(ulong)s * sk_stride + off];
-        }
-        float sq = sub_group_reduce_add(val * val);
-        if (lane == 0u) s_sg0[sg] = sq;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float tot = s_sg0[0] + s_sg0[1] + s_sg0[2] + s_sg0[3]
-                  + s_sg0[4] + s_sg0[5] + s_sg0[6] + s_sg0[7];
-        float inv = rsqrt(tot * (1.0f / 128.0f) + eps);
-        q_rot_out[(ulong)r * 4096ul + (ulong)(h * 128u + d)] = val * inv;
-
-        if (sk > 1u) {
-            ulong goff = 4608ul + (ulong)(h * 128u + d);
-            float gsum = row_in[goff];
+        float q0 = 0.0f, q1 = 0.0f;
+        if (sg < 4u) {
+            ulong off0 = (ulong)(h * 128u + d0);
+            ulong off1 = (ulong)(h * 128u + d1);
+            q0 = row_in[off0];
+            q1 = row_in[off1];
+            __attribute__((opencl_unroll_hint(1)))
             for (uint s = 1u; s < sk; ++s) {
-                gsum += row_in[(ulong)s * sk_stride + goff];
+                __global const float *rs = row_in + (ulong)s * sk_stride;
+                q0 += rs[off0];
+                q1 += rs[off1];
             }
-            row_in[goff] = gsum;
+            float sq0 = sub_group_reduce_add(q0 * q0);
+            float sq1 = sub_group_reduce_add(q1 * q1);
+            if (lane == 0u) {
+                s_sg0[sg]      = sq0;
+                s_sg0[sg + 4u] = sq1;
+            }
+        } else if (sk > 1u) {
+            ulong goff0 = 4608ul + (ulong)(h * 128u + d0);
+            ulong goff1 = 4608ul + (ulong)(h * 128u + d1);
+            float g0 = row_in[goff0];
+            float g1 = row_in[goff1];
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint s = 1u; s < sk; ++s) {
+                __global const float *rs = row_in + (ulong)s * sk_stride;
+                g0 += rs[goff0];
+                g1 += rs[goff1];
+            }
+            row_in[goff0] = g0;
+            row_in[goff1] = g1;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < 4u) {
+            float tot = s_sg0[0] + s_sg0[1] + s_sg0[2] + s_sg0[3]
+                      + s_sg0[4] + s_sg0[5] + s_sg0[6] + s_sg0[7];
+            float inv = rsqrt(tot * (1.0f / 128.0f) + eps);
+            ulong qbase = (ulong)r * 4096ul + (ulong)(h * 128u);
+            q_rot_out[qbase + (ulong)d0] = q0 * inv;
+            q_rot_out[qbase + (ulong)d1] = q1 * inv;
         }
     } else if (h < 34u) {
         uint kvh = h - 32u; // 0..1
-        ulong koff = 4096ul + (ulong)(kvh * 128u + d);
-        ulong voff = 4096ul + 256ul + (ulong)(kvh * 128u + d);
-        float kval = row_in[koff];
-        float vval = row_in[voff];
-        for (uint s = 1u; s < sk; ++s) {
-            kval += row_in[(ulong)s * sk_stride + koff];
-            vval += row_in[(ulong)s * sk_stride + voff];
-        }
-
-        // Fuse K RMS sum-of-squares AND V absmax into the same single barrier!
-        float sq = sub_group_reduce_add(kval * kval);
-        float vmax_sg = sub_group_reduce_max(fabs(vval));
-        if (lane == 0u) {
-            s_sg0[sg] = sq;
-            s_sg1[sg] = vmax_sg;
+        float a0 = 0.0f, a1 = 0.0f;
+        if (sg < 4u) {
+            ulong koff0 = 4096ul + (ulong)(kvh * 128u + d0);
+            ulong koff1 = 4096ul + (ulong)(kvh * 128u + d1);
+            a0 = row_in[koff0];
+            a1 = row_in[koff1];
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint s = 1u; s < sk; ++s) {
+                __global const float *rs = row_in + (ulong)s * sk_stride;
+                a0 += rs[koff0];
+                a1 += rs[koff1];
+            }
+            float sq0 = sub_group_reduce_add(a0 * a0);
+            float sq1 = sub_group_reduce_add(a1 * a1);
+            float km0 = sub_group_reduce_max(fabs(a0));
+            float km1 = sub_group_reduce_max(fabs(a1));
+            if (lane == 0u) {
+                s_sg0[sg]      = sq0;
+                s_sg0[sg + 4u] = sq1;
+                s_sg2[sg]      = km0;
+                s_sg2[sg + 4u] = km1;
+            }
+        } else {
+            ulong voff0 = 4096ul + 256ul + (ulong)(kvh * 128u + d0);
+            ulong voff1 = 4096ul + 256ul + (ulong)(kvh * 128u + d1);
+            a0 = row_in[voff0];
+            a1 = row_in[voff1];
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint s = 1u; s < sk; ++s) {
+                __global const float *rs = row_in + (ulong)s * sk_stride;
+                a0 += rs[voff0];
+                a1 += rs[voff1];
+            }
+            float vm0 = sub_group_reduce_max(fabs(a0));
+            float vm1 = sub_group_reduce_max(fabs(a1));
+            if (lane == 0u) {
+                s_sg1[sg - 4u] = vm0;
+                s_sg1[sg]      = vm1;
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-
-        float tot = s_sg0[0] + s_sg0[1] + s_sg0[2] + s_sg0[3]
-                  + s_sg0[4] + s_sg0[5] + s_sg0[6] + s_sg0[7];
-        float kn = kval * rsqrt(tot * (1.0f / 128.0f) + eps);
-
-        float vmax = fmax(fmax(fmax(s_sg1[0], s_sg1[1]), fmax(s_sg1[2], s_sg1[3])),
-                          fmax(fmax(s_sg1[4], s_sg1[5]), fmax(s_sg1[6], s_sg1[7])));
-
-        // Compute normalized K absmax (1 more barrier).
-        float kmax_sg = sub_group_reduce_max(fabs(kn));
-        if (lane == 0u) s_sg0[sg] = kmax_sg;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float kmax = fmax(fmax(fmax(s_sg0[0], s_sg0[1]), fmax(s_sg0[2], s_sg0[3])),
-                          fmax(fmax(s_sg0[4], s_sg0[5]), fmax(s_sg0[6], s_sg0[7])));
-
-        float k_sc  = fmax(kmax, 1.0e-12f) * (1.0f / 127.0f);
-        float k_inv = (kmax > 1.0e-12f) ? (127.0f / kmax) : 0.0f;
-        float v_sc  = fmax(vmax, 1.0e-12f) * (1.0f / 127.0f);
-        float v_inv = (vmax > 1.0e-12f) ? (127.0f / vmax) : 0.0f;
-
-        int kq = clamp(convert_int_rte(kn * k_inv), -127, 127);
-        int vq = clamp(convert_int_rte(vval * v_inv), -127, 127);
 
         __global char *kv_dst = kv_data + (ulong)pos * 512ul;
-        kv_dst[kvh * 128u + d]        = (char)kq;
-        kv_dst[256u + kvh * 128u + d] = (char)vq;
+        __global float *kv_scales = (__global float *)(kv_data + (ulong)max_seq_len * 512ul);
 
-        if (d == 0u) {
-            __global float *kv_scales = (__global float *)(kv_data + (ulong)max_seq_len * 512ul);
-            kv_scales[(ulong)pos * 4ul + (ulong)kvh]        = k_sc;
-            kv_scales[(ulong)pos * 4ul + 2ul + (ulong)kvh]  = v_sc;
+        if (sg < 4u) {
+            float tot = s_sg0[0] + s_sg0[1] + s_sg0[2] + s_sg0[3]
+                      + s_sg0[4] + s_sg0[5] + s_sg0[6] + s_sg0[7];
+            float inv = rsqrt(tot * (1.0f / 128.0f) + eps);
+            float kn0 = a0 * inv;
+            float kn1 = a1 * inv;
+            float kmax_raw = fmax(fmax(fmax(s_sg2[0], s_sg2[1]), fmax(s_sg2[2], s_sg2[3])),
+                                  fmax(fmax(s_sg2[4], s_sg2[5]), fmax(s_sg2[6], s_sg2[7])));
+            float kmax  = kmax_raw * inv;
+            float k_sc  = fmax(kmax, 1.0e-12f) * (1.0f / 127.0f);
+            float k_inv = (kmax > 1.0e-12f) ? (127.0f / kmax) : 0.0f;
+            kv_dst[kvh * 128u + d0] = (char)clamp(convert_int_rte(kn0 * k_inv), -127, 127);
+            kv_dst[kvh * 128u + d1] = (char)clamp(convert_int_rte(kn1 * k_inv), -127, 127);
+            if (sg == 0u && lane == 0u) {
+                kv_scales[(ulong)pos * 4ul + (ulong)kvh] = k_sc;
+            }
+        } else {
+            float vmax  = fmax(fmax(fmax(s_sg1[0], s_sg1[1]), fmax(s_sg1[2], s_sg1[3])),
+                               fmax(fmax(s_sg1[4], s_sg1[5]), fmax(s_sg1[6], s_sg1[7])));
+            float v_sc  = fmax(vmax, 1.0e-12f) * (1.0f / 127.0f);
+            float v_inv = (vmax > 1.0e-12f) ? (127.0f / vmax) : 0.0f;
+            kv_dst[256u + kvh * 128u + d0] = (char)clamp(convert_int_rte(a0 * v_inv), -127, 127);
+            kv_dst[256u + kvh * 128u + d1] = (char)clamp(convert_int_rte(a1 * v_inv), -127, 127);
+            if (sg == 4u && lane == 0u) {
+                kv_scales[(ulong)pos * 4ul + 2ul + (ulong)kvh] = v_sc;
+            }
         }
     }
 }

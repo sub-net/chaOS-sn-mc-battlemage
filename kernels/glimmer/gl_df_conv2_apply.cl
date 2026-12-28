@@ -1,20 +1,9 @@
 /* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-0 Dynamic 2-Tap Group-16 Conv Apply + Optional FP16 Out.
  *
- * 1. Reduces `split_k` partials `coeff_part[sk, 16, 1664]` -> `coeff_out[r, 1664]` (and caches side-0
- *    coeffs `[0..416)` and `[416..832)` in SLM).
- * 2. Applies causal 2-tap group-16 dynamic conv across draft block positions `r = 0..15`:
- *      `conv_out[r, c] = (bf16(base[0, c]) + coeff[r, 0, g]) * x[r, c]`
- *                      `+ (r > 0 ? (bf16(base[1, c]) + coeff[r, 1, g]) * x[r - 1, c] : 0)`
- *    Bit 31 of `split_k` (`desc[5] >> 32`) writes direct FP16 output (eliminating 10 `F32_TO_F16` launches!).
+ * Compact `~3.2 KiB` L1-I: inverted 4x-MLP `coeff_part` split-K reduction + rolled `n4` conv loop.
  *
  * Launch grid: groups_x = 16, groups_y = 1, groups_z = 1, local = (512, 1, 1) (128-GRF, 0 B spill).
- * Descriptor (`__global const ulong *desc`, 6 x u64):
- *   desc[0]: conv_out_ptr   (ushort [16, 6656] if out_is_f16 else float [16, 6656])
- *   desc[1]: coeff_out_ptr  (float [16, 1664])
- *   desc[2]: coeff_part_ptr (float [split_k, 16, 1664])
- *   desc[3]: x_in_ptr       (float [16, 6656])
- *   desc[4]: base_bf16_ptr  (ushort [4, 6656])
- *   desc[5]: (ulong)hidden_size | ((ulong)(split_k | (out_is_f16 << 31)) << 32)
+ * Descriptor: unchanged ABI.
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -50,17 +39,35 @@ __kernel void gl_df_conv2_apply(
     __local float s_c1[416];
 
     __global float *co = coeff_out + (ulong)r * (ulong)pdim;
+    __global const float *cp_r = coeff_part + (ulong)r * (ulong)pdim;
+
+    float sums[4];
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
+        sums[j] = (i < pdim) ? cp_r[i] : 0.0f;
+    }
     __attribute__((opencl_unroll_hint(1)))
-    for (uint i = tid; i < pdim; i += 512u) {
-        float sum = coeff_part[(ulong)r * (ulong)pdim + (ulong)i];
-        for (uint s = 1u; s < split_k; ++s) {
-            sum += coeff_part[(ulong)s * (ulong)pstr + (ulong)r * (ulong)pdim + (ulong)i];
+    for (uint s = 1u; s < split_k; ++s) {
+        __global const float *cps = cp_r + (ulong)s * (ulong)pstr;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = tid + j * 512u;
+            if (i < pdim) {
+                sums[j] += cps[i];
+            }
         }
-        co[i] = sum;
-        if (i < groups) {
-            s_c0[i] = sum;
-        } else if (i < 2u * groups) {
-            s_c1[i - groups] = sum;
+    }
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = tid + j * 512u;
+        if (i < pdim) {
+            co[i] = sums[j];
+            if (i < groups) {
+                s_c0[i] = sums[j];
+            } else if (i < 2u * groups) {
+                s_c1[i - groups] = sums[j];
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -69,11 +76,12 @@ __kernel void gl_df_conv2_apply(
     __global const float *x_prev = (r > 0u) ? (x_in + (ulong)(r - 1u) * (ulong)hidden_size) : x_cur;
     ulong dst_off = (ulong)r * (ulong)hidden_size;
 
-    __global const uint *base_u32 = (__global const uint *)base_bf16;
+    __global const uint *base_u32  = (__global const uint *)base_bf16;
+    __global const uint *base1_u32 = base_u32 + (ulong)(hidden_size >> 1);
     uint n4 = hidden_size >> 2;
     __attribute__((opencl_unroll_hint(1)))
     for (uint i = tid; i < n4; i += 512u) {
-        uint g = i >> 2; // 4 contiguous elements share the same group-16!
+        uint g = i >> 2;
         float sc0 = s_c0[g];
         uint2 b0 = vload2(i, base_u32);
         float4 w0 = (float4)(
@@ -83,7 +91,7 @@ __kernel void gl_df_conv2_apply(
         float4 o = w0 * vload4(i, x_cur);
         if (r > 0u) {
             float sc1 = s_c1[g];
-            uint2 b1 = vload2(i, base_u32 + (ulong)(hidden_size >> 1));
+            uint2 b1 = vload2(i, base1_u32);
             float4 w1 = (float4)(
                 bf16_to_f32((ushort)(b1.s0 & 0xFFFFu)) + sc1, bf16_to_f32((ushort)(b1.s0 >> 16)) + sc1,
                 bf16_to_f32((ushort)(b1.s1 & 0xFFFFu)) + sc1, bf16_to_f32((ushort)(b1.s1 >> 16)) + sc1
