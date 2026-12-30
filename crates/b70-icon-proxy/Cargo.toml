@@ -2,7 +2,7 @@
 name = "b70-icon-proxy"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Linux IPv6 HTTP/PNG host proxy for chaOS Ring-0 B70 FLUX.2-klein-base-4B + AlphaVAE"
 
 [[bin]]

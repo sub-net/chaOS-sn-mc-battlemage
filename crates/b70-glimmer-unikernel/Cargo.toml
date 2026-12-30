@@ -2,7 +2,7 @@
 name = "b70-glimmer-unikernel"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "chaOS Ring-0 PVH unikernel for Meta Muse Glimmer 1.5 30B NVFP4 on Intel Arc Pro B60 (24 GiB, with or without ReBAR) and B70 (32 GiB)"
 
 [[bin]]

@@ -2,7 +2,7 @@
 name = "b70-icon-unikernel"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "chaOS Ring-0 PVH unikernel for FLUX.2-klein-base-4B + AlphaVAE on Intel Arc Pro B70"
 
 [[bin]]

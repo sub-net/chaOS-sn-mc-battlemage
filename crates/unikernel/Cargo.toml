@@ -2,7 +2,7 @@
 name = "chaos-sn-mc-battlemage"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "chaOS inference/compute module for Intel Arc Pro B70 / Battlemage (BMG-G31 / Xe2-HPG)"
 
 [[bin]]
