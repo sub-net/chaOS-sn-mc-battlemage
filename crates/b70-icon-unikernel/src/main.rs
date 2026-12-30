@@ -666,12 +666,20 @@ impl Module for B70IconModule {
         let mut last_infer_ms: u32 = 0;
 
         let mut gpu = GpuExec::new(&mut rt);
+        let mut idle_spins: u32 = 0;
 
         loop {
             let Some(msg) = shm.h2g.try_pop() else {
-                core::hint::spin_loop();
+                if idle_spins < 2_000_000 {
+                    idle_spins += 1;
+                    core::hint::spin_loop();
+                } else {
+                    // Sleep in Ring-0 HLT via LAPIC one-shot timer (10 ms) for sub-1% idle host CPU.
+                    let _ = chaos::idle_us(10_000);
+                }
                 continue;
             };
+            idle_spins = 0;
 
             let model_hdr_ref: Option<&Flux2Header> = unsafe { (&raw const MODEL_HDR).as_ref().and_then(|o| o.as_ref()) };
             let i8_ref: Option<&Int8WeightsTable> = unsafe { (&raw const INT8_TBL).as_ref().and_then(|o| o.as_ref()) };
