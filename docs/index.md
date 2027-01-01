@@ -53,3 +53,5 @@ Source repository: [git.exil.es/chaos/chaOS-sn-mc-battlemage](https://git.exil.e
 ./scripts/run-qemu.sh
 ./scripts/run-qemu-pvh.sh
 ```
+
+See [Battlemage Workloads](/chaos/battlemage-workloads) for ZEBin gates, no-ReBAR paging, `CHGL3RCO` quants, and proxy routes.
