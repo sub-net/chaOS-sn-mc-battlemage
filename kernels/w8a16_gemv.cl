@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) W8A16 VNNI XMX Decode GEMV/GEMM kernel (Milestone 4).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) W8A16 VNNI XMX Decode GEMV/GEMM kernel (Milestone 4).
  *
  * Computes row-major Y[M, N] (FP16) = X[M, K] (FP16) * (W_i8[N, K] * W_sc[N])^T for M = 1..8
  * using strictly M-invariant 128-GRF XMX DPAS (same accumulation for M=1 and M=2..8 so

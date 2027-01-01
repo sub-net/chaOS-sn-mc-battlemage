@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) FLUX.2 4D interleaved-pair RoPE kernel (D = 128).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) FLUX.2 4D interleaved-pair RoPE kernel (D = 128).
  *
  * Applies FLUX.2 adjacent-pair RoPE (`pairs (2k, 2k + 1)`) using precomputed F32 cos/sin tables
  * `[seq_len, 128]` (where `cos[s, 2k] == cos[s, 2k+1]`) in-place to Q and K heads (`D = 128`).

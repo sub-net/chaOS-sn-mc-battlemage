@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) AI Crowd Flow & Tactical Density compute kernel (v2: up to 2,048 agents).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) AI Crowd Flow & Tactical Density compute kernel (v2: up to 2,048 agents).
  *
  * Exact multi-workgroup SLM-tiled O(N^2) crowd repulsion + tactical enemy/ally density kernel
  * matching `ai_flow_cpu_ref` in `crates/unikernel/src/b70_proto.rs` bit-for-bit.

@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Qwen3 1D half-split RoPE kernel (D = 128).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) Qwen3 1D half-split RoPE kernel (D = 128).
  *
  * Applies Qwen3 half-split RoPE (`pairs (d, d + 64)`, `theta = 1_000_000.0`) in-place to
  * fused QKV `[seq_len, qkv_stride]` (Q heads `0..Hq-1` at `q_off`, K heads `0..Hkv-1` at `k_off`).

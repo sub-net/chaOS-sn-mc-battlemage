@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Symmetric INT8 Quantization kernel (Activations & Weights).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) Symmetric INT8 Quantization kernel (Activations & Weights).
  *
  * Dispatched by `op`:
  *   op = 0: Dynamic per-token activation quantization:

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF Split-K 128x128x64 Prefill GEMM.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF Split-K 128x128x64 Prefill GEMM.
  *
  * Breakthrough `Tile16x32` prefill GEMM:
  *   - **ZERO `s_x` SLM! ZERO `s_w` SLM! ZERO WG BARRIERS IN THE ENTIRE K-LOOP!!**

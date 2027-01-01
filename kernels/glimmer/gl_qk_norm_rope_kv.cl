@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier Register-RoPE QK RMSNorm + BF16 KV Write + Overlapped Gate Reduce.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier Register-RoPE QK RMSNorm + BF16 KV Write + Overlapped Gate Reduce.
  *
  * Splits the 8 SIMD16 subgroups (`local = (128, 1, 1)`):
  *   - `sg 0..3`: owns `(d0, d0 + 64)` of Q (or K) -> in-register NeoX RoPE with ZERO `s_vec` SLM,

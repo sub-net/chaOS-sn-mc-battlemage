@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Split-K GQA FlashAttention-2 Reduce (Part 2).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G21 / BMG-G31) Split-K GQA FlashAttention-2 Reduce (Part 2).
  *
  * Reduces `n_splits` partial `(O_part, m_max, l_sum)` accumulators produced by
  * `flash_attn_splitk_part.cl` into final normalized FP16 output `O[Hq, 128]`.

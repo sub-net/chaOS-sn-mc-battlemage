@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) BF16 SwiGLU kernel (first-half gate).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) BF16 SwiGLU kernel (first-half gate).
  *
  * Computes: out[s, out_off + d] = silu(in[s, in_off + d]) * in[s, in_off + H + d]
  * Supports arbitrary strides/offsets (Qwen3 H=9728, Flux2 double H=9216, Flux2 single in_stride=27648).

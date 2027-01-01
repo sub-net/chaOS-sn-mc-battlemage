@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Vectorized DFlash-2 CandidateSelector Bilinear Pair Scores.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Vectorized DFlash-2 CandidateSelector Bilinear Pair Scores.
  *
  * Computes `scores[e, p, c] = cand_vals[e, c] + dot(pred_cb[pred(e, p)] * sel_h[e], succ_cb[cand_ids[e, c]])`
  * using 256B coalesced `intel_sub_group_block_read_us8` (2 block reads for `rank = 256` instead of 16 32B loads!).

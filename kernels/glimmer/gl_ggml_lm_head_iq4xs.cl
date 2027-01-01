@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG Direct-FP16 IQ4_XS LM Head (`B=1`).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG Direct-FP16 IQ4_XS LM Head (`B=1`).
  *
  * Mirrors `gl_lm_head_part.cl` (`256` threads = 16 SGs, greedy single-`tanh`, exact `gl_lm_head_reduce` ABI)
  * over `IQ4_XS` (`QTYPE=2`) `Tile16x256` SOA `output.weight` (`714.4 MB`).

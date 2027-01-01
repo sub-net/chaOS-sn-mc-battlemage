@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) BF16 XMX DPAS GEMM kernel for FLUX.2-klein-4B & Qwen3-4B.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) BF16 XMX DPAS GEMM kernel for FLUX.2-klein-4B & Qwen3-4B.
  *
  * Computes row-major C[M, N] = A[M, K] * B[K, N] (+ optional C accumulate) using native Xe2
  * BF16 systolic DPAS (`intel_sub_group_bf16_bf16_matrix_mad_k16`) with hardware 2D block reads

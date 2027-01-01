@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Unified-Axis SIMD16 3D Voxel Line-of-Sight DDA Kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G21 / BMG-G31) Unified-Axis SIMD16 3D Voxel Line-of-Sight DDA Kernel.
  *
  * Evaluates up to 2,048 3D integer-DDA line-of-sight rays per submit against a compact
  * 1-bit-per-voxel occupancy grid (`64 x 32 x 64` = 131,072 cells = 16 KiB, 100% L1-resident

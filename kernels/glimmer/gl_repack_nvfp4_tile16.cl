@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) On-GPU Row-Major -> Hardware-Native Tile16 Repacker.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) On-GPU Row-Major -> Hardware-Native Tile16 Repacker.
  *
  * Keeps `CHGL4NV4` v1 100% binary-compatible on disk (zero weight file repack needed!) while
  * transposing all linear + lm_head NVFP4 matrices and DFlash-2 BF16 conv2 projection weights in-place

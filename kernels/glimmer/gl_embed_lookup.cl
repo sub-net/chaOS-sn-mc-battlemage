@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) NVFP4 embed_tokens lookup + scaleless RMSNorm.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) NVFP4 embed_tokens lookup + scaleless RMSNorm.
  *
  * Matches `CHGL4NV4` v1 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`):
  *   - Looks up `tok_ids[r]` in raw ModelOpt NVFP4 `embed_tokens` (`[V, H/2]` E2M1 + `[V, H/16]` FP8 E4M3FN)

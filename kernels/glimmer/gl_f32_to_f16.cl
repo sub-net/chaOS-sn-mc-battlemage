@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Fast FP32 -> FP16 Activation Pack (`gl_f32_to_f16`).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Fast FP32 -> FP16 Activation Pack (`gl_f32_to_f16`).
  *
  * Converts `x_f32[0..total_elems)` multiplied by `x_pre` into `x_f16[0..total_elems)` so Xe2
  * hardware 2D block reads (`intel_sub_group_2d_block_read_16b_8r16x2c`) can stream activations

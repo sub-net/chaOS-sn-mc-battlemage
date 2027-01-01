@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) BF16 RMSNorm kernel (hidden norm & per-head QK-Norm).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) BF16 RMSNorm kernel (hidden norm & per-head QK-Norm).
  *
  * Launch grid:
  *   - Row-wise (H=1, D=2560): groups_x = 1, groups_y = seq_len, local = (16, 4, 1)

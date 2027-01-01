@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) XMX DPAS FP16 GEMM benchmark kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) XMX DPAS FP16 GEMM benchmark kernel.
  *
  * Computes row-major C[M, N] (FP32) = A[M, K] (FP16) * B[K, N] (FP16) using:
  *   - 32 SIMD16 subgroups per workgroup (`local = (16, 8, 4)` -> 256x256 macro-tile filling

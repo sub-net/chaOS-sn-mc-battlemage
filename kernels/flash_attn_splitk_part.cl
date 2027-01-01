@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Split-K GQA FlashAttention-2 Decode (Part 1).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G21 / BMG-G31) Split-K GQA FlashAttention-2 Decode (Part 1).
  *
  * Splits the KV sequence `T` across `n_splits` workgroups while packing 8 SIMD16 subgroups per
  * workgroup (`local = (128, 1, 1)`) so all 8 query heads in a GQA group share K/V in L1/L2 and

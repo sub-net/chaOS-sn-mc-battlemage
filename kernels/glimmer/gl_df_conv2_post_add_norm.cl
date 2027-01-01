@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier 512-Thread DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier 512-Thread DFlash-2 Side-1 Post-Conv + Residual Add + RMSNorm.
  *
  * Keeps SLM-cached `s_c2`/`s_c3` and low-pressure `buf[4]` (avoiding L1 thrashing on `sk=4/6`), while cutting
  * RMS reduction from 2 barriers -> 1 barrier across all 32 SGs (3 -> 2 total WG barriers per launch)!

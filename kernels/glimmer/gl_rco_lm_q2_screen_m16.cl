@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Dual-Tile M=1..16 XMX FP16 DPAS Basalt Q2 LM-Head Screener.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Dual-Tile M=1..16 XMX FP16 DPAS Basalt Q2 LM-Head Screener.
  *
  * Scans `384.6 MiB` `Tile16x256` Q2 LM-head proxy (`46.2%` less GDDR6 bandwidth than `714.4 MiB` IQ4_XS!)
  * across `M = 1..16` rows in ONE pass using zero-LUT `0x64006400u` FP16-magic unpack + XMX DPAS, and

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Transposed XMX FP16 DPAS DFlash-2 CandidateSelector Hidden Projection.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Transposed XMX FP16 DPAS DFlash-2 CandidateSelector Hidden Projection.
  *
  * Computes `out[num_slots, rank] = X_f16[num_slots, H] @ W_bf16[rank, H]^T` via hardware Xe2 XMX FP16 DPAS:
  *   - Transposed formulation `C[2, 16] = W[2, K] @ X^T[K, 16]` maps the 15 draft slots directly onto the

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 100%-Occupancy 256N 2-Tile-Reuse M=1..16 NVFP4 XMX DPAS.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 100%-Occupancy 256N 2-Tile-Reuse M=1..16 NVFP4 XMX DPAS.
  *
  * Contiguous 8-SG bursts (`nt0 = wg_n*16 + sg`, `nt1 = nt0 + 8`), `s_ue4m3[128]` LUT, and `block_write`:
  *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% occupancy = 64 SGs/core!**)

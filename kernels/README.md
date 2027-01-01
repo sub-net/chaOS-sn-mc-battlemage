@@ -1,6 +1,6 @@
 # Precompiled Xe2-HPG (BMG-G31) Compute Kernels
 
-Clean-room MIT OpenCL C compute kernel sources targeting Intel Xe2-HPG (`bmg_g31`, 32 Xe2-cores / 256 XMX engines). Compile and verify all 7 kernels with [`tools/build_kernels.py`](../tools/build_kernels.py).
+Clean-room MITNC-1.1 OpenCL C compute kernel sources targeting Intel Xe2-HPG (`bmg_g31`, 32 Xe2-cores / 256 XMX engines). Compile and verify all 7 kernels with [`tools/build_kernels.py`](../tools/build_kernels.py).
 
 ## Zero-Spill Kernel Table (`bmg_g31`, `0 B` spills, `32 B` inline payload)
 

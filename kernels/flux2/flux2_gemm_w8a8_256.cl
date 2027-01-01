@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) 256x256 Native INT8 W8A8 XMX DPAS GEMM kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) 256x256 Native INT8 W8A8 XMX DPAS GEMM kernel.
  *
  * Implements fused native INT8 tensor-core GEMM (`arxiv:2606.14598`, `arxiv:2606.12280`):
  *   C_bf16[M, N] = bf16( (A_i8[M, K] * B_i8[K, N])_i32 * A_sc[M] * W_sc[N] )

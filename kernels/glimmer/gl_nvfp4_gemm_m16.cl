@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 2x-MLP Ping-Pong M=1..16 NVFP4 XMX DPAS.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 2x-MLP Ping-Pong M=1..16 NVFP4 XMX DPAS.
  *
  * 100%-occupancy `128N` linear kernel for `w_qkvg` (`68` WGs), `df_qkv`, `df_kv`, `fc`:
  *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)` -> **100% Xe2 occupancy = 64 SGs/core!**)

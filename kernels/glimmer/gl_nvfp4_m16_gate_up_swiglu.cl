@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Block-Load Fused M=1..16 Gate+Up+SwiGLU (Direct FP16 Out!).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Block-Load Fused M=1..16 Gate+Up+SwiGLU (Direct FP16 Out!).
  *
  * Writes `half` (`ushort`) directly into `out_f16` (`FFN_ACT` / `DF_FFN_ACT`), eliminating 57 `gl_f32_to_f16`
  * dispatches + 57 `PIPE_CONTROL` barriers + 50% write traffic before `w_down`!

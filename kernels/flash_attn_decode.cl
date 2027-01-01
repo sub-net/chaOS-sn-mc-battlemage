@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) GQA FlashAttention-2 Decode kernel (Milestone 4).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) GQA FlashAttention-2 Decode kernel (Milestone 4).
  *
  * Computes single-token Grouped-Query Attention (D = 128) using online softmax with
  * `sc > m_max` exp2 skip and 256-byte coalesced subgroup block IO (`block_read_us8`):

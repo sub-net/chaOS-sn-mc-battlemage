@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) F32 NCHW GroupNorm + optional SiLU for AlphaVAE.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) F32 NCHW GroupNorm + optional SiLU for AlphaVAE.
  *
  * Computes GroupNorm(num_groups=32, eps=1e-6, affine=True) + optional SiLU on `[C, H, W]` F32.
  * Launch grid: groups_x = num_groups (32), groups_y = 1, local = (16, 4, 1) (64 threads per group).

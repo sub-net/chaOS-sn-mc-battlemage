@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier FP32/FP16/BF16-Aux RMSNorm + Split-K Reduce (`H = 6656`).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier FP32/FP16/BF16-Aux RMSNorm + Split-K Reduce (`H = 6656`).
  *
  * Computes `out[r, i] = sum_s(x[s, r, i]) * rsqrt(mean(sum_s^2) + eps) * w[i]`.
  * - 1-barrier reduction across all 16 SGs + inverted split-K loop (7x MLP on `df_commit_taps` `sk=5`).

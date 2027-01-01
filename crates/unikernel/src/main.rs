@@ -6,7 +6,7 @@
 //! `chaOS` supplies UEFI boot, COM1 serial, ACPI MCFG, Ring-0 IDT fault handling,
 //! PCIe ECAM, physical DMA, ESP file staging, `ivshmem-plain` IPC, raw Layer-2
 //! `0x88B5` fabric (`vmbr3120`, MTU 9000, MSI-X RX wakeup), and the clean-room
-//! MIT `gpu-bmg` driver (`ipv6` is disabled at compile time for a zero-L3 attack surface).
+//! MITNC-1.1 `gpu-bmg` driver (`ipv6` is disabled at compile time for a zero-L3 attack surface).
 
 mod b70_proto;
 mod llm_bench;

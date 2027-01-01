@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF 128x256x32 Prefill GEMM.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF 128x256x32 Prefill GEMM.
  *
  * Breakthrough `Tile16x32` wide-N prefill GEMM (`w_gu`: `N = 39,936 = 156 x 256` -> 97.5% wave balance!):
  *   - **ZERO `s_x` SLM! ZERO `s_w` SLM! ZERO WG BARRIERS IN THE ENTIRE K-LOOP!!**

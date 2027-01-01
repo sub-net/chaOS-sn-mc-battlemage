@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) BF16/F32 Elementwise & Guidance Utility kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) BF16/F32 Elementwise & Guidance Utility kernel.
  *
  * Dispatched by `op`:
  *   op =  0: Gated residual  y[s, d] += gate[d] * x[s, d]   (BF16; groups_x=ceil(dim/128), groups_y=seq_len)

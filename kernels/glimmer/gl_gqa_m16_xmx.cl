@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined 4-Way-Red XMX FP16 DPAS Q=16 Causal GQA.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined 4-Way-Red XMX FP16 DPAS Q=16 Causal GQA.
  *
  * Upgrades over v34 `gl_gqa_m16_xmx.cl`:
  *   - Splits `Q @ K^T` across `sg_m = sg >> 2` (2x8 query rows) x `sg_k = sg & 3` (4x32 dims of D=128):

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Causal GQA Prefill + Fused Gate + FP16 Out.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Causal GQA Prefill + Fused Gate + FP16 Out.
  *
  * Software-pipelines `k_next` / `v_next` `intel_sub_group_block_read_us8` behind current-token dot/softmax/FMA,
  * hiding BF16 KV cache latency across 8 Q-heads sharing 1 KV head!

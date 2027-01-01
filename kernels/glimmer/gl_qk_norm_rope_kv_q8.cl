@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier QK RMSNorm + Q8_0 Global KV Write + Overlapped Gate Reduce.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier QK RMSNorm + Q8_0 Global KV Write + Overlapped Gate Reduce.
  *
  * Splits the 8 SIMD16 subgroups (`local = (128, 1, 1)`):
  *   - `h < 32`: `sg 0..3` reduces/normalizes Q `(d0, d0+64)` while `sg 4..7` reduces Gate concurrently!

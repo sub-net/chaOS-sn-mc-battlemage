@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier-In-Loop 2D-Block-IO Native INT8 QK + FP16 PV XMX DPAS
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier-In-Loop 2D-Block-IO Native INT8 QK + FP16 PV XMX DPAS
  * Q=16 Causal GQA FlashAttention-2 + Split-K on Q8_0 Global-NoPE KV Cache (`Q=32, KV=2, D=128`, `528 B/row`).
  *
  * Splits 8 SGs into `sg_m = sg >> 2` (2x8 Q-rows) x `sg_d = (sg >> 1) & 1` (2x64 D-halves) x `sg_t = sg & 1`

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined Split-K XMX FP16 DPAS Q=16 DFlash-2 Window GQA.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 2-Barrier Pipelined Split-K XMX FP16 DPAS Q=16 DFlash-2 Window GQA.
  *
  * Cuts WG barriers in HALF (`4 -> 2` per 16 tokens), overlaps K+V ring/block loads behind XMX DPAS +
  * softmax via double-buffered `s_v[2][8*128]`, and supports Split-K (`groups_z = n_splits`) over long

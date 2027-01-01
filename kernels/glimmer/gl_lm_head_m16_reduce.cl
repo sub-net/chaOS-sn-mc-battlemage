@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 16-Lane Parallel Batched LM Head Reduce & Exact Top-64 Sampler.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 16-Lane Parallel Batched LM Head Reduce & Exact Top-64 Sampler.
  *
  * Modes (`desc[4] >> 32`):
  *   - mode 0: fast greedy argmax over `part_vals[B, grid_x]`

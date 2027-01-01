@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF Fused Prefill Gate+Up+SwiGLU (FP16 Out).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Zero-Barrier Tile16x32 256-GRF Fused Prefill Gate+Up+SwiGLU (FP16 Out).
  *
  * Eliminates the 40.9 MB/layer FP32 `GATE_UP` GDDR6 round-trip (20.45 MB write + 20.45 MB read),
  * 52 `gl_swiglu` dispatches, and 52 `PIPE_CONTROL` barriers per 128-token prefill chunk!

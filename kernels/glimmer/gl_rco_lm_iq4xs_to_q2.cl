@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) One-Shot Boot Quantizer: IQ4_XS -> Basalt Q2 Tile16x256.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) One-Shot Boot Quantizer: IQ4_XS -> Basalt Q2 Tile16x256.
  *
  * Converts `output.weight` (`IQ4_XS` `Tile16x256` SOA, `714.4 MiB`) on GPU at `ModelFinalize` (~4 ms)
  * into a 2.5-bit symmetric Q2 proxy (`Tile16x256`, `1,280 B/tile`, `384.6 MiB` total — 46.2% less GDDR6

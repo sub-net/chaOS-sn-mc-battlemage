@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier Register-RoPE DFlash-2 QK RMSNorm + BF16 KV Ring.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Barrier Register-RoPE DFlash-2 QK RMSNorm + BF16 KV Ring.
  *
  * Cuts WG barriers 3 -> 1, eliminates `s_vec[128]` SLM (`544 B -> 32 B`), halves RoPE transcendentals
  * (`sg 0..3` own `(d0, d0 + 64)` of Q or K), and overlaps V reduction/write on `sg 4..7`!

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Hardware `dp4a` Split-K GQA Decode Part 1 on Q8_0 Global KV.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Hardware `dp4a` Split-K GQA Decode Part 1 on Q8_0 Global KV.
  *
  * Software-pipelines `K`, `V`, `k_sc`, and `v_sc` loads for token `t + 1` behind current-token `dp4a`/softmax/FMA,
  * hiding DRAM/L2 latency on 64K-256K Q8_0 B=1 decode!

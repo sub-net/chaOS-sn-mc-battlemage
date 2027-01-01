@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) SLM-tiled F32 NCHW Conv2D kernel for AlphaVAE.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) SLM-tiled F32 NCHW Conv2D kernel for AlphaVAE.
  *
  * Optimizations:
  *   - 8 output channels per thread (`groups_z = ceil(C_out / 8)`), cutting input traffic 8x

@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) vector-add compute proof kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) vector-add compute proof kernel.
  *
  * Compile for Intel Arc Pro B70 (`bmg`) with Intel `ocloc` (never commit `.bin`/`.spv`):
  *   ocloc compile -file kernels/vecadd.cl -device bmg \

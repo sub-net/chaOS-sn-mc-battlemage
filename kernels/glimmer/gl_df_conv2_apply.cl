@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-0 Dynamic 2-Tap Group-16 Conv Apply + Optional FP16 Out.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Side-0 Dynamic 2-Tap Group-16 Conv Apply + Optional FP16 Out.
  *
  * Compact `~3.2 KiB` L1-I: inverted 4x-MLP `coeff_part` split-K reduction + rolled `n4` conv loop.
  *

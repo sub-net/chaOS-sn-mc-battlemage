@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) BF16 embed_tokens lookup + scaleless RMSNorm.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) BF16 embed_tokens lookup + scaleless RMSNorm.
  *
  * Used by `CHGL3RCO` (GSQ-RCO GGUF keeps exact BF16 `token_embd.weight [V, H]`).
  * Launch grid: groups_x = B, groups_y = 1, groups_z = 1, local = (256, 1, 1) (128-GRF, 0 B spill).

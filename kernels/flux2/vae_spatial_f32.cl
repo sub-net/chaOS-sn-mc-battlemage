@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) F32 AlphaVAE Spatial Utility kernel (256-GRF, 0 spill).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) F32 AlphaVAE Spatial Utility kernel (256-GRF, 0 spill).
  *
  * Dispatched by `op`:
  *   op = 0: 2x nearest upsample `[C, H, W] -> [C, 2H, 2W]` (F32)

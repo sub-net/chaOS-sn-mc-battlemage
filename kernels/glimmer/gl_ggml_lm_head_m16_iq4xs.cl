@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG M=1..16 XMX DPAS IQ4_XS Batched LM Head.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG M=1..16 XMX DPAS IQ4_XS Batched LM Head.
  *
  * Mirrors `gl_lm_head_m16_part.cl` (`mode == 0` target verify argmax, `mode == 1` DFlash-2 top-16)
  * over `IQ4_XS` (`QTYPE=2`) `Tile16x256` SOA `output.weight` (`714.4 MB`).

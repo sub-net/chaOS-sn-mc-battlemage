@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Direct-FP16 (`uint4` Broadcast) Gate+Up+SwiGLU Decode.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x32 Direct-FP16 (`uint4` Broadcast) Gate+Up+SwiGLU Decode.
  *
  * Reads L1-resident FP16 `x_f16` via `vload4(uint)` (`d32x4` uniform broadcast!) and writes FP16 `out_f16` (`FFN_ACT`):
  *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)`), `1,536 B` SLM (`s_e2m1` + `s_ue4m3`), ZERO epilogue barriers!

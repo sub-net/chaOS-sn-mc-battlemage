@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA GGML Quant Dequantizers.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA GGML Quant Dequantizers.
  *
  * Shared compile-time-specialized header (`-DQTYPE=0..12`) for `gl_ggml_matvec.cl`,
  * `gl_ggml_m16.cl`, `gl_ggml_lm_head_iq4xs.cl`, and `gl_ggml_lm_head_m16_iq4xs.cl`.

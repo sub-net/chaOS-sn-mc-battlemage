@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Dispatch Tree KV & DFlash-2 Tap Compactor.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Dispatch Tree KV & DFlash-2 Tap Compactor.
  *
  * When a Verify-16 speculative tree accepts a non-spine branch `acc_map[0..acc_cnt-1]`
  * (`0 == acc_map[0] < acc_map[1] < ... < acc_map[acc_cnt-1] < 16`, guaranteed strictly increasing

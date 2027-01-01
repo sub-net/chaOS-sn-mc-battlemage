@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Spatial Ecology Step compute kernel (v2: up to 1,024 tiles).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) Spatial Ecology Step compute kernel (v2: up to 1,024 tiles).
  *
  * Exact Q16.16 Filippov-refuge Lotka-Volterra + 4-neighbor spatial dispersal kernel
  * matching `eco_step_cpu_ref` in `crates/unikernel/src/b70_proto.rs` bit-for-bit.

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG 1.5 KiB-SLM Direct-FP16 (`uint4` Broadcast) LM Head.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG 1.5 KiB-SLM Direct-FP16 (`uint4` Broadcast) LM Head.
  *
  * Cuts SLM >10x from `16,384 B` -> **`1,536 B`** (`4 KiB` HW bucket -> **100% occupancy = 64 SGs/core!**):
  *   - Drops `13 KiB` `s_x` SLM: streams `13.3 KiB` L1-resident `x_f16` via `vload4(uint)` (`d32x4` uniform broadcast!)

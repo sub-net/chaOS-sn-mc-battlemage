@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Hardware `dp4a` QuantizedCombatNet Inference Kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G21 / BMG-G31) Hardware `dp4a` QuantizedCombatNet Inference Kernel.
  *
  * Evaluates up to 2,048 NPCs' bit-exact INT8 combat policy MLP (`24 -> 32 -> 24 -> 8`)
  * per submit using native Xe2 signed-int8 dot-product-accumulate (`__builtin_IB_dp4a_ss`)

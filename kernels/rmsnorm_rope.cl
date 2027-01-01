@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Fused RMSNorm + RoPE kernel (Milestone 4).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) Fused RMSNorm + RoPE kernel (Milestone 4).
  *
  * Computes per-row RMSNorm followed by half-split Rotary Position Embedding (RoPE):
  *   x_norm[i] = X[row, i] * rsqrt(mean(X[row, :]^2) + eps) * W[i]

@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Q_TILE=128, K_TILE=32 Pipelined Native BF16 XMX DPAS
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Q_TILE=128, K_TILE=32 Pipelined Native BF16 XMX DPAS
  * Causal GQA FlashAttention-2 + Split-K + Fused Output Gate + FP16/FP32 Output (`Q=32, KV=2, D=128`).
  *
  * Compact L1-I (<32 KiB ok vs 38.9 KiB OVER):

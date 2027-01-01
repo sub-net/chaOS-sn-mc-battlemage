@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Verify-16 ZE + PASTree Draft Tree Builder.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Verify-16 ZE + PASTree Draft Tree Builder.
  *
  * Compact L1-I (<10 KiB vs 35.2 KiB OVER), bank-conflict-free SLM (`stride 17` vs `16`), and dirty-node
  * caching (recomputes only winner `bp` and newly added node `n` each step -> ~4x fewer global loads!).

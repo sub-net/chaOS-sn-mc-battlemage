@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 512-Thread Fused Split-K Reduce + Post-Norm + Residual Add + Pre-Norm.
  *
  * Uses `local = (512, 1, 1)` (`32` SGs/WG -> `buf[4]`), 2-barrier reduction (eliminating broadcast barriers
  * via dual `s_sg0`/`s_sg1` SLM buffers), and inverted split-K loop (4x MLP across `buf[0..3]`).

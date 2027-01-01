@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Exact IQ4_XS Top-128 Rescore + Argmax / Top-16 / Sampler.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Exact IQ4_XS Top-128 Rescore + Argmax / Top-16 / Sampler.
  *
  * Replaces `LM_HEAD_M16_REDUCE` / `LM_HEAD_REDUCE` after the Basalt Q2 screener:
  *   1. Selects the exact global top-128 `(val, id)` candidates per row from `grid_x * 4` (`1,580`)

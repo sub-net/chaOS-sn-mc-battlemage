@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) SwiGLU activation with optional direct FP16 output.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) SwiGLU activation with optional direct FP16 output.
  *
  * Computes `out[r, i] = silu(gate_up[r, i]) * gate_up[r, inter + i]`.
  * High 32b of `desc[2]` selects FP16 direct output (`X_F16`), eliminating 52 `gl_f32_to_f16` dispatches!

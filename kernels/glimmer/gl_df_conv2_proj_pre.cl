@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Zero-SLM Zero-Barrier Tile16x16 BF16 XMX DPAS Conv2 Proj.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Zero-SLM Zero-Barrier Tile16x16 BF16 XMX DPAS Conv2 Proj.
  *
  * Computes `coeff_part[sk, 16, 1664] = X_bf16[16, 6656] @ proj_tile16[1664, 6656]^T` at peak GDDR6 BW:
  *   - **0 B SLM! 0 WG barriers! 100% occupancy (`local = (128, 1, 1)` = 64 SGs/core)!**

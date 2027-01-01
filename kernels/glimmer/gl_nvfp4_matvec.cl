@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 2-Tile-Per-SG (`256N/WG`) Direct-FP16 Split-K Decode Matvec.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 2-Tile-Per-SG (`256N/WG`) Direct-FP16 Split-K Decode Matvec.
  *
  * Mirrors the `566 GB/s` `gl_lm_head_part.cl` staggered `pw0`/`pw1` architecture:
  *   - 8 SIMD16 subgroups per WG (`local = (128, 1, 1)`), 2 contiguous N-tiles (`nt0`, `nt1`) per SG (`256` rows/WG).

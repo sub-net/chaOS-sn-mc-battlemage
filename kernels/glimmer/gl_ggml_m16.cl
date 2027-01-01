@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA M=2..128 XMX FP16 DPAS GGML GEMM.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA M=2..128 XMX FP16 DPAS GGML GEMM.
  *
  * Compiled once per `QTYPE=0..12` via `-DQTYPE=N` (128-GRF, 0 spill, XMX DPAS).
  * Handles both `M=2..16` DFlash-2 verify (`groups_y = 1`) and `M=17..128` prefill (`groups_y = ceil(M/16)`),

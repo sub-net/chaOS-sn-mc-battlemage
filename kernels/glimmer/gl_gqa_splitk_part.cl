@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Split-K GQA Decode Part 1 (`Q=32, KV=2, D=128`).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Software-Pipelined Split-K GQA Decode Part 1 (`Q=32, KV=2, D=128`).
  *
  * Software-pipelines `K` and `V` `intel_sub_group_block_read_us8` for token `t + 1` behind current-token
  * dot/softmax/FMA, eliminating serialized K->V DRAM/L2 stalls on long-context B=1 decode!

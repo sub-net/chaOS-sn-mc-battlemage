@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) ESIMD (`icpx -vc-codegen`, `grf=128, spill=0, scratch=0`)
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) ESIMD (`icpx -vc-codegen`, `grf=128, spill=0, scratch=0`)
  * Drop-in hot inference kernels with explicit hardware LSC cache hints:
  *   - `L1::streaming, L2::uncached` (`ld.st.uc`) on 1-use weights (stops weight sweeps from evicting
  *     hot KV cache, activations, and 66 KiB `RCO_TABLES_FP16` from B70's 18 MiB L2!).

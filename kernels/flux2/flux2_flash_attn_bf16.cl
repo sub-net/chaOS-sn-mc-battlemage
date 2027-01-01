@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) BF16 XMX DPAS FlashAttention-2 kernel (D = 128).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) BF16 XMX DPAS FlashAttention-2 kernel (D = 128).
  *
  * High-occupancy SLM-tiled FlashAttention-2 (`arxiv:2307.08691`) on native Xe2 BF16 XMX engines:
  *   - Q_TILE = 128, K_TILE = 32, D = 128 across 16 SIMD16 subgroups (`local = (16, 16, 1)` = 256 threads)

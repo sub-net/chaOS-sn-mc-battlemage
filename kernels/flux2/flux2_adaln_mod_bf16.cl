@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) Parameter-Free LayerNorm + AdaLN Modulation (BF16).
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) Parameter-Free LayerNorm + AdaLN Modulation (BF16).
  *
  * Computes: out[s, d] = ((x[s, d] - mean) * rsqrt(var + eps)) * (1.0 + scale[d]) + shift[d]
  *

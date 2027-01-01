@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Target Tap Capture (`gl_df_tap_copy`).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 Target Tap Capture (`gl_df_tap_copy`).
  *
  * Copies completed target layer residual `res_in[r, 0..H)` into `taps_out[r, slot_idx * H .. +H)`
  * for `slot_idx in 0..5` (target layers `[1, 13, 25, 37, 49]`).

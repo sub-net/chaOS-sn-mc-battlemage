@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 CandidateSelector Lattice Walk.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) DFlash-2 CandidateSelector Lattice Walk.
  *
  * Walks the `15 x 16 x 16` bilinear score lattice with exact Zero-Entropy coupled Gumbel-Max noise
  * (`base_seed ^ ((base_pos + e) * 0x517CC1B727220A95ul)`) + `top_k`/`min_p`/`top_p` nucleus masking

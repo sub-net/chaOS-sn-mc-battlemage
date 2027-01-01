@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Full-Vocab LM Head Argmax Reduce (Part 2).
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Full-Vocab LM Head Argmax Reduce (Part 2).
  *
  * Reduces `grid_x` `(part_vals, part_ids)` pairs from `gl_lm_head_part.cl` into final winning
  * `out_tok[0]` (uint) and `out_logit[0]` (float).

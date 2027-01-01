@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G21 / BMG-G31) Fused W8A16 Gate+Up + SwiGLU Decode GEMV.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G21 / BMG-G31) Fused W8A16 Gate+Up + SwiGLU Decode GEMV.
  *
  * Computes row-major Y[M, N] (FP16) = SiLU(X[M, K] @ W_gate[N, K]^T) * (X[M, K] @ W_up[N, K]^T)
  * for M = 1..8 in one pass, reading X[M, K] once and avoiding intermediate VRAM write/read traffic

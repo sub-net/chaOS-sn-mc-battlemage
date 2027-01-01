@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 8-SG Multi-Row Split-K GQA Reduce + Fused Gate + FP16 Out.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 8-SG Multi-Row Split-K GQA Reduce + Fused Gate + FP16 Out.
  *
  * Packs 8 Q-heads per WG (`local = (128, 1, 1)` -> `64` WGs = 1 single wave on B70 instead of `512` 1-SG WGs!).
  * Reduces `n_splits` partials from `gl_gqa_splitk_part.cl`, `gl_gqa_m16_xmx.cl`, or `gl_df_window_gqa.cl`

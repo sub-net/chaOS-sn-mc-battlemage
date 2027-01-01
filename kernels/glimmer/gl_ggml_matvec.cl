@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA Direct-FP16 Split-K GGML Decode Matvec.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) Tile16x256 SOA Direct-FP16 Split-K GGML Decode Matvec.
  *
  * Compiled once per `QTYPE=0..12` via `-DQTYPE=N` (zero branch divergence, 128-GRF, 0 spill).
  * Supports `out_col_off` and `out_row_stride` so separate projections (`q/k/v/gate`, `ffn_gate/up`)

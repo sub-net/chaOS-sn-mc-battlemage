@@ -1,4 +1,4 @@
-/* Clean-room MIT Intel Xe2-HPG (BMG-G31) 256x256 BF16 XMX DPAS GEMM kernel.
+/* Clean-room MITNC-1.1 Intel Xe2-HPG (BMG-G31) 256x256 BF16 XMX DPAS GEMM kernel.
  *
  * Ports the proven 119.4 TFLOPS `kernels/xmx_gemm.cl` architecture to BF16 row-major
  * `C[M, N] = A[M, K] * B[K, N]` for all large FLUX.2-klein-4B & Qwen3-4B projections:

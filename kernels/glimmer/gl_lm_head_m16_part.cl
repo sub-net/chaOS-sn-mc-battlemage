@@ -1,4 +1,4 @@
-/* Clean-room MIT Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG 5 KiB-SLM 100%-Occ M=1..16 Batched LM Head.
+/* Clean-room MITNC-1.1 Xe2-HPG (BMG-G21 / BMG-G31) 1-Pass-Per-WG 5 KiB-SLM 100%-Occ M=1..16 Batched LM Head.
  *
  * Cuts SLM from `19.5 KiB` -> `5 KiB` (`4 WGs x 5 KiB = 20 KiB <= 32 KiB` -> **100% Xe2 occupancy = 64 SGs/core!**):
  *   - `mode == 0` (target verify argmax): ZERO `s_tile` transpose! Each SG reduces its 2 N-tiles in registers
